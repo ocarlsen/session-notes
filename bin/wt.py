@@ -171,10 +171,18 @@ def _pages(obj, key):
     return out
 
 
-def consent_refusal(number):
+def consent_refusal(number, orp):
     return ("no user consent for PR #%s: ask the user `merge #%s?` and wait for their yes (or for "
             "them to type `merge #%s`). A yes counts for 30 minutes, for that one PR, once. Do not "
-            "run `wt merge` again until they answer." % (number, number, number))
+            "run `wt merge` again until they answer. If this session's folder is not a checkout of "
+            "%s, ask `merge #%s in %s?` instead." % (number, number, number, orp, number, orp))
+
+
+def null_repo_refusal(number, orp):
+    return ("the user's yes for #%s names no repository (the session was not inside a "
+            "git checkout and the question did not name one), so it is not accepted for %s. "
+            "Ask the user again from inside the repo, or name the repo in the question: "
+            "`merge #%s in %s?`." % (number, orp, number, orp))
 
 
 def newest_own_approve_time(comments, login):
@@ -622,11 +630,8 @@ def cmd_merge(args, cfg):
     grant = merge_consent.find_grant(orp, view["number"])
     if not grant:
         if merge_consent.find_null_repo_grant(view["number"]):
-            raise Die(7, "the user's yes for #%s names no repository (the session was not inside a "
-                         "git checkout and the question did not name one), so it is not accepted for %s. "
-                         "Ask the user again from inside the repo, or name the repo in the question: "
-                         "`merge #%s?` for %s." % (view["number"], orp, view["number"], orp))
-        raise Die(7, consent_refusal(view["number"]))
+            raise Die(7, null_repo_refusal(view["number"], orp))
+        raise Die(7, consent_refusal(view["number"], orp))
     approved_at = newest_own_approve_time(comments if isinstance(comments, list) else [], login)
     # (the verdict gate above guarantees an own APPROVE exists, so None only means "no time to compare")
     if approved_at is not None and approved_at >= float(grant.get("ts") or 0):
@@ -646,7 +651,7 @@ def cmd_merge(args, cfg):
     # Spend the yes first (a failed store write must not leave a comment and an unspent grant),
     # then say so on the PR, then merge.
     if not merge_consent.consume_grant(orp, view["number"], head):
-        raise Die(7, consent_refusal(view["number"]))
+        raise Die(7, consent_refusal(view["number"], orp))
     import tempfile
     note = 'Merge authorized by the user: "%s" (%s)\n' % (
         " ".join(str(grant.get("prompt")).split()), merge_consent.stamp(float(grant["ts"]), cfg))
@@ -1299,6 +1304,16 @@ def selftest():
         rc, out, err = wt(cw, "merge")
         check("consent: APPROVE but no grant is refused with the ask text (7), nothing merged",
               rc == 7 and "ask the user `merge #12?` and wait for their yes" in err and not merges(), (rc, err))
+        check("consent (#120): the refusal tells a session outside the PR's repo to name it",
+              "If this session's folder is not a checkout of example/proj, ask `merge #12 in example/proj?` instead." in err, err)
+        import re as _re
+        asks = []
+        for txt in (consent_refusal(12, "Example/Proj"), null_repo_refusal(12, "Example/Proj")):
+            asks += _re.findall(r"`(merge #[^`]*\?)`", txt)
+        parsed = [merge_consent.parse_ask(a) for a in asks]
+        check("consent (#120): every ask the refusals print parses back to its PR and repo",
+              len(asks) == 3 and all(p_ and p_[0] == 12 for p_ in parsed)
+              and sorted(str(p_[1]).lower() for p_ in parsed) == ["example/proj"] * 2 + ["none"], (asks, parsed))
         grant(13)
         rc, out, err = wt(cw, "merge")
         check("consent: a grant for #13 does not authorize #12", rc == 7 and not merges(), (rc, err))
@@ -1364,6 +1379,30 @@ def selftest():
         grant(12)
         rc, out, err = wt(cw2, "merge")
         check("CI: no checks configured proceeds", rc == 0 and len(merges()) == 1, (rc, out, err))
+
+        # #120: a yes recorded from a session whose folder is ANOTHER repo is accepted for the named repo
+        cw4, cw4_sha = pushed_wt("consentwt4")
+        c4view = dict(cview, headRefOid=cw4_sha)
+        setup_gate([cm("me", verdict_line(APPROVE, cw4_sha), "2026-01-02T00:00:00Z", 2)], v=c4view, consent=False)
+        canned("check_runs.json", {"total_count": 0, "check_runs": []})
+        other_cwd = os.path.join(T, "other-checkout")
+        os.makedirs(other_cwd)
+        g(other_cwd, "init", "-q")
+        g(other_cwd, "remote", "add", "origin", "ssh://host.invalid/other-owner/other-repo.git")
+        ctp = os.path.join(T, "consent-transcript.jsonl")
+        with open(ctp, "w") as fh:
+            fh.write(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+                {"type": "text", "text": "Approved. merge #12 in Example/Proj?"}]}}) + "\n")
+        now_c = time.time()
+        for prompt_c in ("hello", "yes"):
+            hooked = merge_consent.decide({"prompt": prompt_c, "session_id": "other-sess", "cwd": other_cwd,
+                                           "transcript_path": ctp}, now_c, {}, {})
+        check("consent (#120): the hook records (example/proj, 12) from another repo's folder",
+              hooked and hooked["repo"] == "example/proj" and hooked["pr"] == 12, hooked)
+        merge_consent.add_grant(hooked, now_c)
+        rc, out, err = wt(cw4, "merge")
+        check("consent (#120): wt merge accepts that cross-repo yes",
+              rc == 0 and len(merges()) == 1 and cw4_sha in merges()[0], (rc, out, err))
 
         # N1: an APPROVE posted at or after the yes needs a new yes
         cw3, cw3_sha = pushed_wt("consentwt3")

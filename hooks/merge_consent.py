@@ -31,9 +31,12 @@ Grant rules:
   * A human prompt that is not a grant leaves existing grants alone; grants expire after 30
     minutes and are single use (wt marks them used before it merges).
 
-The grant records the repo, resolved in this order: owner/repo of the session cwd's `origin`; the
-one `owner/repo` or github PR URL the reply's final paragraph names; the one git checkout child of
-a configured scope root that the cwd is (its `origin` on github). When none resolves the repo is
+The grant records the repo, resolved in this order: the repo the ask names (`merge #N in
+owner/repo?`) when its N matches the grant's N, even when it differs from the cwd's (two repos
+named, or a different N, grant nothing); else owner/repo of the session cwd's `origin`; else the
+one `owner/repo` or github PR URL the reply's final paragraph names; else the one git checkout
+child of a configured scope root that the cwd is (its `origin` on github). A typed `merge #N`
+uses the reply's repo hints only when the reply asks about that same N. When none resolves the repo is
 null and `wt merge` REFUSES that grant (it never matches by PR number alone). Also the PR number, the time, the user's
 prompt verbatim and the session id, in `~/.local/state/session-notes-consent/grants.json` under the passwd home of the user
 (never $HOME, never the config). checkout_guard refuses the ordinary ways an agent could write it. `wt.py` imports this module for the
@@ -143,8 +146,14 @@ def _matches(g, repo, pr):
 def add_grant(grant, now):
     path = grants_path()
     with _Lock(path):
-        keep = [g for g in _read(path) if now - float(g.get("ts") or 0) <= KEEP
-                and not (_live(g, now) and g.get("pr") == grant["pr"] and g.get("repo") == grant["repo"])]
+        def stale(g):
+            if not (_live(g, now) and g.get("pr") == grant["pr"]):
+                return False
+            if g.get("repo") == grant["repo"]:
+                return True
+            # the same session answering again for the same N: its older grant for another repo goes
+            return bool(grant.get("session")) and g.get("session") == grant["session"]
+        keep = [g for g in _read(path) if now - float(g.get("ts") or 0) <= KEEP and not stale(g)]
         keep.append(grant)
         _write(path, keep)
 
@@ -363,9 +372,34 @@ def repo_from_scope(cwd, cfg):
     return None
 
 
-def resolve_repo(cwd, reply, cfg):
-    """(repo, ok). ok is False when the reply names a repo other than the cwd's origin."""
-    here, named = repo_identity(cwd), explicit_repo(reply)
+def _reply_urls(reply):
+    """The repos (lowercase) of the github PR URLs in the reply's final paragraph."""
+    return {("%s/%s" % m).lower() for m in _PR_URL.findall(_final_para(reply))}
+
+
+def resolve_repo(cwd, reply, cfg, n=None):
+    """(repo, ok) for a grant on PR `n`. ok False means no grant. The one place the rules live.
+
+    The reply's ask is parse_ask(reply). When the ask names a repo (`merge #N in owner/repo?`):
+      * a grant for a different PR number than the ask's grants nothing;
+      * the ask's repo and the PR URLs in the final paragraph must be ONE repo, else nothing;
+      * otherwise the grant's repo is the ask's repo, even when the cwd's origin differs.
+    When the ask names no repo (bare `merge #N?`): the cwd's origin wins; a PR URL naming another
+    repo grants nothing; with no git cwd, the one owner/repo or PR URL in the reply, then the scope
+    root's one child; none resolves to repo null (`wt merge` refuses it). A URL never beats the cwd.
+    A typed `merge #N` when the reply has no ask, or asks about a different PR (bare), ignores the
+    reply's repo hints entirely: the cwd's origin, else the scope root's child, else null."""
+    here = repo_identity(cwd)
+    ask = parse_ask(reply) if reply else None
+    if ask is None or (n is not None and ask[0] != n):
+        if ask and ask[1]:
+            return None, False
+        return here or repo_from_scope(cwd, cfg), True
+    if ask[1]:
+        if len({ask[1]} | _reply_urls(reply)) > 1:
+            return None, False
+        return ask[1], True
+    named = explicit_repo(reply)
     if here and named and here != named:
         return None, False
     return here or repo_from_reply(reply) or repo_from_scope(cwd, cfg), True
@@ -435,7 +469,7 @@ def decide(payload, now, cfg=None, env=None):
         n = asked_pr(reply) if reply else None
     if not n:
         return None
-    repo, ok = resolve_repo(payload.get("cwd") or os.getcwd(), reply, cfg)
+    repo, ok = resolve_repo(payload.get("cwd") or os.getcwd(), reply, cfg, n)
     if not ok:
         return None
     return {"repo": repo, "pr": n, "ts": now,
@@ -688,11 +722,106 @@ def selftest():
         transcript("**Ready: `merge #12 in my-org/my_repo?`**")
         check("N1: bold and code marks are stripped", (at(plain, "", "n1c") or {}).get("repo") == "my-org/my_repo")
 
-        # N2: the reply names another repo than the cwd's origin
+        # N2 (inverted for #120): the ask names another repo than the cwd's origin
         transcript("Ready: merge #12 in other-owner/other-repo?")
-        check("N2: a named repo that differs from the cwd origin grants nothing", prompt("yes", session="n2") is None)
+        g_n2 = prompt("yes", session="n2")
+        check("N2 (#120): the repo named in the ask wins over the cwd origin",
+              (g_n2 or {}).get("repo") == "other-owner/other-repo" and (g_n2 or {}).get("pr") == 12, g_n2)
         transcript("Ready: merge #12 in Example/Proj?")
         check("N2 (control): the same repo as the cwd origin grants", (prompt("yes", session="n2b") or {}).get("repo") == "example/proj")
+
+        # #120: the repo named in the ask, the typed-prompt rules, stale-grant clearing, the decision table
+        solo = os.path.join(T, "scoperoot2")
+        solo_kid = os.path.join(solo, "solo")
+        os.makedirs(solo_kid)
+        subprocess.run(["git", "-C", solo_kid, "init", "-q"], check=True)
+        subprocess.run(["git", "-C", solo_kid, "remote", "add", "origin", "https://github.com/Example/Solo.git"],
+                       check=True)
+        with open(cfgf, "a") as fh:
+            fh.write('[[scopes]]\nname = "s2"\nroot = "%s"\n' % solo)
+        cfg3 = notes_config.load(cfgf)
+
+        def go(cwd, typed, session, use_tp=True):
+            decide({"prompt": "hello", "session_id": session, "cwd": cwd}, 999.0, cfg3, {})
+            p = {"prompt": typed, "session_id": session, "cwd": cwd}
+            if use_tp:
+                p["transcript_path"] = tp
+            return decide(p, 1000.0, cfg3, {})
+
+        OB = "other-owner/other-repo"
+        transcript("Ready: merge #12 in %s?" % OB)
+        g1 = go(repo, "merge #12", "x1")
+        check("#120: typed `merge #12` after an ask naming another repo grants that repo",
+              g1 and g1["repo"] == OB and g1["pr"] == 12, g1)
+        transcript("Ready: merge #12?")
+        g2 = go(repo, "yes", "x2")
+        check("#120 (control): a bare ask from a repo cwd grants the cwd's repo",
+              g2 and g2["repo"] == "example/proj" and g2["pr"] == 12, g2)
+        transcript("See https://github.com/Third/Repo/pull/12. merge #12 in %s?" % OB)
+        check("#120: ask names B, final-paragraph URL names C: nothing (repo cwd)", go(repo, "yes", "x3") is None)
+        check("#120: ask names B, final-paragraph URL names C: nothing (no git cwd)", go(plain, "yes", "x3b") is None)
+        transcript("See https://github.com/Other-Owner/Other-Repo/pull/12. merge #12 in %s?" % OB)
+        g4 = go(repo, "yes", "x4")
+        check("#120: ask and URL naming the same repo grant that repo", g4 and g4["repo"] == OB, g4)
+        transcript("Ready: merge #5 in %s?" % OB)
+        check("#120: typed `merge #7` after an ask for #5 naming a repo: nothing (no git cwd)",
+              go(plain, "merge #7", "x5a") is None)
+        check("#120: typed `merge #7` after an ask for #5 naming a repo: nothing (repo cwd)",
+              go(repo, "merge #7", "x5b") is None)
+        transcript("Ready: merge #5?")
+        g6b = go(repo, "merge #7", "x6a")
+        check("#120: typed `merge #7` after a bare ask for #5 ignores the reply: cwd repo",
+              g6b and g6b["repo"] == "example/proj" and g6b["pr"] == 7, g6b)
+        transcript("See https://github.com/Third/Repo/pull/7. Anything else?")
+        g6c = go(plain, "merge #7", "x6b")
+        check("#120: typed `merge #7`, no ask, a URL in the reply, no git cwd: repo null, not the URL's",
+              g6c and g6c["pr"] == 7 and g6c["repo"] is None, g6c)
+        # stale clearing: one session, same N, a different repo (PR 31: own grant; PR 32: another session's)
+        for pr_, who, rp, ts_ in ((31, "sa", "example/proj", 2000.0), (31, "sa", OB, 2001.0),
+                                  (32, "sb", "example/proj", 2002.0), (32, "sa", "third/repo", 2003.0),
+                                  (32, "sa", OB, 2004.0)):
+            add_grant({"repo": rp, "pr": pr_, "ts": ts_, "session": who, "used": False}, ts_)
+        check("#120: a new grant for another repo drops the same session's older grant for that N",
+              find_grant("example/proj", 31, 2005.0) is None and find_grant(OB, 31, 2005.0) is not None)
+        check("#120: it drops the same session's other-repo grant too, and keeps another session's",
+              find_grant("third/repo", 32, 2005.0) is None and find_grant(OB, 32, 2005.0) is not None
+              and (find_grant("example/proj", 32, 2005.0) or {}).get("session") == "sb")
+
+        # the decision table: cwd kind x prompt kind x reply kind -> repo | "null" (repo null) | None (no grant)
+        NONE = None
+        T3 = "third/repo"
+        replies = {
+            "bare": "Ready: merge #12?",
+            "ask-B": "Ready: merge #12 in %s?" % OB,
+            "ask-B+url-C": "See https://github.com/Third/Repo/pull/12. merge #12 in %s?" % OB,
+            "bare+url-C": "See https://github.com/Third/Repo/pull/12. merge #12?",
+            "no-ask+url-C": "See https://github.com/Third/Repo/pull/12. Anything else?",
+        }
+        cwds = {"repo": repo, "plain": plain, "scope": solo}
+        here = {"repo": "example/proj", "plain": "null", "scope": "example/solo"}
+        table = {}
+        for ck in cwds:
+            for pk in ("yes", "typed-12", "typed-7"):
+                for rk in replies:
+                    if pk in ("yes", "typed-12"):
+                        exp = {"bare": here[ck], "ask-B": OB, "ask-B+url-C": NONE,
+                               "bare+url-C": {"repo": NONE, "plain": T3, "scope": T3}[ck],
+                               "no-ask+url-C": NONE if pk == "yes" else here[ck]}[rk]
+                    else:  # a typed #7 against replies about #12: only a bare/no ask is ignored, a named repo grants nothing
+                        exp = {"bare": here[ck], "ask-B": NONE, "ask-B+url-C": NONE,
+                               "bare+url-C": here[ck], "no-ask+url-C": here[ck]}[rk]
+                    table[(ck, pk, rk)] = exp
+        bad = []
+        for (ck, pk, rk), exp in sorted(table.items()):
+            transcript(replies[rk])
+            typed = {"yes": "yes", "typed-12": "merge #12", "typed-7": "merge #7"}[pk]
+            got = go(cwds[ck], typed, "tbl-%s-%s-%s" % (ck, pk, rk))
+            have = "NONE" if got is None else ("null" if got["repo"] is None else got["repo"])
+            if have != ("NONE" if exp is None else exp):
+                bad.append((ck, pk, rk, "want", exp, "got", have))
+            elif got is not None and got["pr"] != (7 if pk == "typed-7" else 12):
+                bad.append((ck, pk, rk, "pr", got["pr"]))
+        check("#120: decision table (%d cases: cwd x prompt x reply)" % len(table), not bad, bad)
 
         # B2: the grant file never moves with $HOME or SESSION_NOTES_CONFIG
         saved_override, GRANTS_PATH_OVERRIDE = GRANTS_PATH_OVERRIDE, None
