@@ -1,0 +1,517 @@
+#!/usr/bin/env python3
+"""bin/state_home.py and the state home layout, end to end in a temp HOME.
+
+Fixtures: today's layout (an explicit state_dir of ~/.claude/state whose session-bus and bcast.jsonl
+are links into ~/.claude/hooks/state, private Claude-only files beside them, a Codex state dir,
+the live-context file at the root of the state home) and a fresh machine. Covers the migration (an
+allowlist, links resolved, nothing left resolving under an agent home, no compatibility links, a
+second run is a no-op), the refusals (held bus_nudge lock, live reflect lock, working pane: nonzero
+exit, tree byte-identical), --dry-run, the Codex writable_roots rewrite, and the Codex save path
+(codex_save.py stage + commit use codex/reflect.lock and still match the approval rule install.sh
+writes).
+
+Everything runs under a temp HOME with a stubbed launchctl first on PATH. $SN_ROOT (default: this
+checkout) selects the tree under test, so the same file can be run against an older tree to see it
+fail. Nothing here touches the real home, the real launchctl or a real tmux server.
+
+    python3 tests/test_state_home.py
+"""
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.environ.get("SN_ROOT") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+FAILS = []
+
+
+def check(name, ok, detail=""):
+    print("%s %s%s" % ("ok  " if ok else "FAIL", name, "" if ok else "  " + str(detail)[-400:]))
+    if not ok:
+        FAILS.append(name)
+
+
+def write(path, text="x\n", mtime=None):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as fh:
+        fh.write(text)
+    if mtime:
+        os.utime(path, (mtime, mtime))
+
+
+def digest(root):
+    """A digest of every path under root: names, link targets, file bytes and modes."""
+    h = hashlib.sha256()
+    for dp, dn, fn in os.walk(root):
+        dn.sort()
+        for name in sorted(dn + fn):
+            p = os.path.join(dp, name)
+            h.update(os.path.relpath(p, root).encode())
+            if os.path.islink(p):
+                h.update(b"L" + os.readlink(p).encode())
+            elif os.path.isfile(p):
+                with open(p, "rb") as fh:
+                    h.update(fh.read())
+            h.update(b"%o" % os.lstat(p).st_mode)
+    return h.hexdigest()
+
+
+def tree(root):
+    out = set()
+    for dp, dn, fn in os.walk(root):
+        for name in dn + fn:
+            out.add(os.path.relpath(os.path.join(dp, name), root))
+    return out
+
+
+class Box:
+    """One temp machine: HOME, a config file, a stubbed launchctl, the repo under test."""
+
+    def __init__(self, tmp, name):
+        self.root = os.path.join(tmp, name)
+        self.home = os.path.join(self.root, "home")
+        self.stubs = os.path.join(self.root, "stubs")
+        self.calls = os.path.join(self.root, "launchctl-calls.txt")
+        self.cfg = os.path.join(self.root, "config.toml")
+        for d in (self.home, self.stubs):
+            os.makedirs(d)
+        with open(os.path.join(self.stubs, "launchctl"), "w") as fh:
+            fh.write('#!/bin/sh\necho "$@" >> "%s"\nexit 0\n' % self.calls)
+        os.chmod(os.path.join(self.stubs, "launchctl"), 0o755)
+        py = os.path.dirname(shutil.which("python3") or "/usr/bin/python3")
+        self.env = {"HOME": self.home, "PATH": os.pathsep.join([self.stubs, py, "/usr/bin", "/bin"]),
+                    "SESSION_NOTES_CONFIG": self.cfg, "TERM": "dumb", "LANG": "en_US.UTF-8",
+                    "PYTHONDONTWRITEBYTECODE": "1"}
+        assert shutil.which("launchctl", path=self.env["PATH"]) == os.path.join(self.stubs, "launchctl")
+        open(self.cfg, "w").close()
+        self.claude = os.path.join(self.home, ".claude")
+        self.codex = os.path.join(self.home, ".codex")
+        self.sh = os.path.join(self.home, ".local", "state", "session-notes")
+
+    def run(self, *args, script="state_home.py", extra_env=None, stdin=None):
+        env = dict(self.env, **(extra_env or {}))
+        r = subprocess.run([sys.executable, os.path.join(ROOT, "bin", script)] + list(args),
+                           env=env, capture_output=True, text=True, timeout=120, cwd=self.root,
+                           stdin=subprocess.DEVNULL if stdin is None else None, input=stdin)
+        return r.returncode, r.stdout + r.stderr
+
+    def launchctl_calls(self):
+        try:
+            return open(self.calls).read().splitlines()
+        except OSError:
+            return []
+
+    # ---- today's layout
+    def upgrade_layout(self, explicit=True):
+        """What the owner's machine looks like now. Returns {path: sha} of every PRIVATE file."""
+        hooks = os.path.join(self.claude, "hooks", "state")
+        state = os.path.join(self.claude, "state") if explicit else os.path.join(self.claude, "session-notes", "state")
+        if explicit:
+            with open(self.cfg, "w") as fh:
+                fh.write('[time]\nstale_after_minutes = 7\n[paths]\nstate_dir = "%s"\n' % state)
+        # the bus and bcast really live in hooks/state; the state dir holds links to them
+        write(os.path.join(hooks, "session-bus", "bus.jsonl"), '{"from":"a","text":"undelivered"}\n')
+        write(os.path.join(hooks, "session-bus", "seen", "pane1"), "1\n")
+        write(os.path.join(hooks, "bcast.jsonl"), '{"ts":1}\n')
+        os.makedirs(state, exist_ok=True)
+        os.symlink(os.path.join(hooks, "session-bus"), os.path.join(state, "session-bus"))
+        os.symlink(os.path.join(hooks, "bcast.jsonl"), os.path.join(state, "bcast.jsonl"))
+        write(os.path.join(state, "pane_state", "5.json"),
+              json.dumps({"state": "idle", "claude_pid": "1", "ts": time.time()}))
+        write(os.path.join(state, "session_panes.json"), "{}\n")
+        write(os.path.join(state, "session_peers_log.jsonl"), '{"x":1}\n')
+        write(os.path.join(state, "last-check.json"), '{"ok":true}\n')
+        write(os.path.join(state, "bus_nudge.lock"), "")
+        write(os.path.join(state, "review", "o-r-1", "prompt.md"), "p\n")
+        write(os.path.join(state, "time-sense", "sess1"), "123\n")
+        write(os.path.join(state, "errors", "e.txt"), "boom\n")
+        # the Codex side kept its state under its own home
+        write(os.path.join(self.codex, "session-notes", "state", "review", "o-r-2", "prompt.md"), "q\n")
+        write(os.path.join(self.codex, "session-notes", "state", "time-sense", "thr1"), "9\n")
+        write(os.path.join(self.codex, "session-notes", "state", "errors", "c.txt"), "cboom\n")
+        # the live file at the root of the state home
+        write(os.path.join(self.sh, "live-context.md"), "- live line\n")
+        write(os.path.join(self.sh, "live-context.md.lock"), "")
+        # private, not ours: must never move. time-sense in hooks/state is another tool's.
+        priv = {}
+        for p in (os.path.join(state, "filed_items.json"), os.path.join(state, "inbox_seen"),
+                  os.path.join(state, "pdb_walk.json"), os.path.join(state, "personal_brief_x.json"),
+                  os.path.join(state, "reflect_commit"), os.path.join(hooks, "time-sense", "private-stamp"),
+                  os.path.join(hooks, "origin-sense", "o1"), os.path.join(hooks, "uploads-sense", "u1")):
+            write(p, "private %s\n" % os.path.basename(p))
+            priv[p] = hashlib.sha256(open(p, "rb").read()).hexdigest()
+        self.state = state
+        self.hooks = hooks
+        return priv
+
+
+def private_ok(priv):
+    return all(os.path.isfile(p) and hashlib.sha256(open(p, "rb").read()).hexdigest() == h
+               for p, h in priv.items())
+
+
+EXPECTED_NEW = {
+    "shared/session-bus/bus.jsonl", "shared/session-bus/seen/pane1", "shared/bcast.jsonl",
+    "shared/pane_state/5.json", "shared/session_panes.json", "shared/session_peers_log.jsonl",
+    "shared/last-check.json", "shared/bus_nudge.lock",
+    "claude/review/o-r-1/prompt.md", "claude/time-sense/sess1", "claude/errors/e.txt",
+    "codex/review/o-r-2/prompt.md", "codex/time-sense/thr1", "codex/errors/c.txt",
+    "live/live-context.md", "live/live-context.md.lock",
+}
+
+
+def files_under(root):
+    out = set()
+    for dp, dn, fn in os.walk(root):
+        out |= {os.path.relpath(os.path.join(dp, f), root) for f in fn}
+    return out
+
+
+def test_upgrade(tmp):
+    b = Box(tmp, "upgrade")
+    priv = b.upgrade_layout()
+    before_old_real = open(os.path.join(b.hooks, "session-bus", "bus.jsonl")).read()
+    rc, out = b.run("plan")
+    check("plan: exits 0 and lists the moves, naming the real target of a link",
+          rc == 0 and "move " in out and os.path.join(b.hooks, "session-bus") in out
+          and os.path.join(b.sh, "shared", "session-bus") in out, out)
+    d0 = digest(b.root)
+    rc, out = b.run("migrate", "--dry-run")
+    check("--dry-run: exits 0, prints the exact moves, changes nothing anywhere",
+          rc == 0 and "would migrate" in out and "move %s -> %s" % (
+              os.path.join(b.hooks, "session-bus"), os.path.join(b.sh, "shared", "session-bus")) in out
+          and digest(b.root) == d0, out)
+    check("--dry-run: no launchctl call", b.launchctl_calls() == [])
+    rc, out = b.run("migrate")
+    check("migrate: exits 0", rc == 0, out)
+    got = files_under(b.sh)
+    check("migrate: the new home holds exactly the allowlist, every file with its bytes",
+          got == EXPECTED_NEW, sorted(got ^ EXPECTED_NEW))
+    check("migrate: bus mail was carried over byte for byte",
+          open(os.path.join(b.sh, "shared", "session-bus", "bus.jsonl")).read() == before_old_real)
+    check("migrate: the links' real targets moved and bcast.jsonl is a real file, not a link",
+          not os.path.islink(os.path.join(b.sh, "shared", "bcast.jsonl"))
+          and not os.path.lexists(os.path.join(b.hooks, "session-bus"))
+          and not os.path.lexists(os.path.join(b.hooks, "bcast.jsonl")))
+    check("migrate: no compatibility link at an old path",
+          not any(os.path.lexists(os.path.join(b.state, n)) for n in
+                  ("session-bus", "bcast.jsonl", "pane_state", "session_panes.json", "review",
+                   "time-sense", "errors", "last-check.json", "bus_nudge.lock")))
+    check("migrate: private Claude-only files untouched (sha), incl. hooks/state/time-sense",
+          private_ok(priv))
+    bad = []
+    for dp, dn, fn in os.walk(b.sh):
+        for n in dn + fn:
+            real = os.path.realpath(os.path.join(dp, n))
+            if real.startswith(os.path.realpath(b.claude) + os.sep) or real.startswith(os.path.realpath(b.codex) + os.sep):
+                bad.append(real)
+    check("migrate: nothing in the new home resolves under ~/.claude or ~/.codex", not bad, bad)
+    rc, vout = b.run("verify")
+    check("verify: clean", rc == 0 and "clean" in vout, vout)
+    cfg = open(b.cfg).read()
+    check("migrate: the old explicit state_dir is gone from the config, other keys kept, backup written",
+          "state_dir" not in cfg and "stale_after_minutes = 7" in cfg
+          and os.path.exists(b.cfg + ".bak-session-notes"), cfg)
+    rc, nout = b.run(script="notes_config.py")
+    resolved = json.loads(nout)["paths"] if rc == 0 else {}
+    check("migrate: the config now resolves to the state home",
+          resolved.get("state_dir") == os.path.join(b.sh, "claude")
+          and resolved.get("shared_state_dir") == os.path.join(b.sh, "shared"), nout[-300:])
+    d1 = digest(b.root)
+    rc, out = b.run("migrate")
+    check("a second run is a no-op: exits 0, says so, tree identical",
+          rc == 0 and "nothing to migrate" in out and digest(b.root) == d1, out)
+
+
+def test_default_layout_upgrade(tmp):
+    b = Box(tmp, "default-layout")
+    b.upgrade_layout(explicit=False)
+    rc, out = b.run("migrate")
+    check("default-layout upgrade (no explicit state_dir): exits 0 and moves the allowlist",
+          rc == 0 and files_under(b.sh) == EXPECTED_NEW, out + str(sorted(files_under(b.sh) ^ EXPECTED_NEW)))
+    check("default-layout upgrade: the config is not touched", open(b.cfg).read() == "")
+
+
+def test_fresh(tmp):
+    b = Box(tmp, "fresh")
+    d0 = digest(b.root)
+    rc, out = b.run("plan")
+    check("fresh install: plan says there is nothing to migrate", rc == 0 and "nothing to migrate" in out, out)
+    rc, out = b.run("migrate")
+    check("fresh install: migrate is a no-op and creates nothing, no ~/.claude, no launchctl call",
+          rc == 0 and digest(b.root) == d0 and not os.path.exists(b.claude) and b.launchctl_calls() == [], out)
+    rc, nout = b.run(script="notes_config.py")
+    p = json.loads(nout)["paths"]
+    cx = json.loads(b.run(script="notes_config.py", extra_env={"SESSION_NOTES_AGENT": "codex"})[1])
+    check("fresh install: both agents resolve under the state home; shared is common, state is per agent",
+          p["shared_state_dir"] == os.path.join(b.sh, "shared") == cx["paths"]["shared_state_dir"]
+          and p["state_dir"] == os.path.join(b.sh, "claude") and cx["paths"]["state_dir"] == os.path.join(b.sh, "codex")
+          and cx["live"]["path"] == os.path.join(b.sh, "live", "live-context.md"), nout[-300:])
+    rc, out = b.run("roots")
+    check("fresh install: the two Codex roots are codex/ and live/, never shared/",
+          out.split() == [os.path.join(b.sh, "codex"), os.path.join(b.sh, "live")], out)
+
+
+def refusal(tmp, name, setup, expect, teardown=None):
+    b = Box(tmp, name)
+    priv = b.upgrade_layout()
+    handle = setup(b)
+    d0 = digest(b.root)
+    rc, out = b.run("migrate")
+    d1 = digest(b.root)
+    if teardown:
+        teardown(handle)
+    check("refusal: %s: nonzero exit, says why" % name, rc != 0 and expect in out, "rc=%s %s" % (rc, out))
+    check("refusal: %s: the tree is unchanged, private files too" % name, d0 == d1 and private_ok(priv))
+    return b
+
+
+def test_refusals(tmp):
+    # a held bus_nudge lock: a child process flocks the OLD lock file, as the loop does
+    def hold(b):
+        ready = os.path.join(b.root, "ready")
+        code = ("import fcntl,sys,time\nfh=open(sys.argv[1],'a+')\nfcntl.flock(fh,fcntl.LOCK_EX)\n"
+                "open(sys.argv[2],'w').write('1')\ntime.sleep(60)\n")
+        p = subprocess.Popen([sys.executable, "-c", code, os.path.join(b.state, "bus_nudge.lock"), ready])
+        for _ in range(100):
+            if os.path.exists(ready):
+                break
+            time.sleep(0.05)
+        return p
+
+    refusal(tmp, "held bus_nudge.lock", hold, "bus_nudge", teardown=lambda p: (p.kill(), p.wait()))
+
+    def live_reflect(b):
+        write(os.path.join(b.state, "reflect.lock"),
+              json.dumps({"id": "i", "session": "alpha", "pid": os.getpid(), "pid_source": "claude",
+                          "ts": "2026-01-01T00:00:00Z"}))
+
+    refusal(tmp, "live reflect.lock (Claude state)", live_reflect, "reflect is in progress")
+
+    def live_reflect_codex(b):
+        write(os.path.join(b.codex, "session-notes", "state", "reflect.lock"),
+              json.dumps({"id": "i", "session": "beta", "pid": os.getpid(), "pid_source": "claude",
+                          "ts": "2026-01-01T00:00:00Z"}))
+
+    refusal(tmp, "live reflect.lock (Codex state)", live_reflect_codex, "reflect is in progress")
+
+    def working(b):
+        write(os.path.join(b.state, "pane_state", "7.json"),
+              json.dumps({"state": "working", "claude_pid": "1", "ts": time.time()}))
+
+    refusal(tmp, "working pane", working, "a pane is working")
+
+    # controls: a STALE reflect.lock and an old "working" record do not block
+    b = Box(tmp, "stale-controls")
+    b.upgrade_layout()
+    old = time.time() - 3600
+    write(os.path.join(b.state, "reflect.lock"), json.dumps({"id": "i", "session": "gone", "pid": 1,
+                                                              "pid_source": "shell", "ts": "2020-01-01T00:00:00Z"}),
+          mtime=old)
+    write(os.path.join(b.state, "pane_state", "8.json"),
+          json.dumps({"state": "working", "claude_pid": "1", "ts": time.time() - 3 * 3600}))
+    rc, out = b.run("migrate")
+    check("control: a stale reflect.lock and an hours-old working record do not refuse",
+          rc == 0 and os.path.exists(os.path.join(b.sh, "claude", "reflect.lock")), out)
+
+
+def test_launchd(tmp):
+    if sys.platform != "darwin":
+        print("skip launchd order check: not macOS")
+        return
+    b = Box(tmp, "launchd")
+    b.upgrade_layout()
+    plist = os.path.join(b.home, "Library", "LaunchAgents", "com.session-notes.bus-nudge.plist")
+    write(plist, "stale\n")
+    d0 = digest(b.root)
+    rc, out = b.run("migrate", "--dry-run")
+    check("launchd: --dry-run prints bootout first and bootstrap last, calls nothing, changes nothing",
+          rc == 0 and out.index("launchctl bootout") < out.index("bootstrap") and b.launchctl_calls() == []
+          and digest(b.root) == d0, out)
+    rc, out = b.run("migrate")
+    calls = b.launchctl_calls()
+    kinds = [c.split()[0] for c in calls]
+    check("launchd: print, bootout (job stopped before the checks), then bootstrap after the move",
+          rc == 0 and kinds == ["print", "bootout", "bootstrap"], "%s\n%s" % (calls, out))
+    import plistlib
+    try:
+        with open(plist, "rb") as fh:
+            spec = plistlib.load(fh)
+        ok = spec.get("Label") == "com.session-notes.bus-nudge"
+    except Exception:
+        ok = False
+    check("launchd: the plist was rewritten (valid, right label)", ok)
+    # a refusal bootstraps the job back
+    b2 = Box(tmp, "launchd-refuse")
+    b2.upgrade_layout()
+    write(os.path.join(b2.home, "Library", "LaunchAgents", "com.session-notes.bus-nudge.plist"), "stale\n")
+    write(os.path.join(b2.state, "pane_state", "7.json"),
+          json.dumps({"state": "working", "claude_pid": "1", "ts": time.time()}))
+    rc, out = b2.run("migrate")
+    check("launchd: a refusal puts the job back (bootstrap after bootout) and moves nothing",
+          rc != 0 and [c.split()[0] for c in b2.launchctl_calls()] == ["print", "bootout", "bootstrap"]
+          and os.path.isdir(os.path.join(b2.state, "pane_state")), "%s\n%s" % (b2.launchctl_calls(), out))
+
+
+def read_roots(path):
+    sys.path.insert(0, os.path.join(ROOT, "bin"))
+    import notes_config
+    text = open(path).read()
+    v = notes_config.parse_toml(text)
+    return v["sandbox_workspace_write"]["writable_roots"], v
+
+
+def test_writable_roots(tmp):
+    b = Box(tmp, "roots")
+    codex = b.codex
+    ct = os.path.join(codex, "config.toml")
+    managed = [os.path.join(b.sh, "codex"), os.path.join(b.sh, "live")]
+    legacy = [os.path.join(codex, "session-notes"), b.sh]
+    write(ct, 'model = "m"\n\n[sandbox_workspace_write]\nnetwork_access = true\n'
+              'writable_roots = ["/work/mine", "%s", "%s"]\n\n[other]\nk = 1\n' % (legacy[0], legacy[1]))
+    rc, out = b.run("codex-roots", "--codex-dir", codex, "--config", ct)
+    check("writable_roots: the preview shows a diff and changes nothing",
+          rc == 0 and "---" in out and "/work/mine" in open(ct).read() and legacy[0] in open(ct).read(), out)
+    rc, out = b.run("codex-roots", "--codex-dir", codex, "--config", ct, "--apply")
+    roots, v = read_roots(ct)
+    check("writable_roots: a user root is kept, the old managed entries are replaced, shared/ is not listed",
+          rc == 0 and roots == ["/work/mine"] + managed
+          and not any(os.path.join(b.sh, "shared").startswith(r.rstrip("/") + "/") or r == os.path.join(b.sh, "shared")
+                      for r in roots), "%s %s" % (roots, out))
+    check("writable_roots: other keys and tables untouched, backup written, both roots created",
+          v["model"] == "m" and v["sandbox_workspace_write"]["network_access"] is True and v["other"]["k"] == 1
+          and os.path.exists(ct + ".bak-session-notes") and all(os.path.isdir(m) for m in managed))
+    d0 = digest(b.root)
+    rc, out = b.run("codex-roots", "--codex-dir", codex, "--config", ct, "--apply")
+    check("writable_roots: a second run is a no-op", rc == 0 and out.startswith("unchanged") and digest(b.root) == d0, out)
+    # multi-line array with comments; a missing writable_roots key; no table at all
+    write(ct, '[sandbox_workspace_write]\nwritable_roots = [\n  "/a",  # mine\n  \'%s\',\n  "/b",\n]\n' % legacy[0])
+    rc, out = b.run("codex-roots", "--codex-dir", codex, "--config", ct, "--apply")
+    roots, _ = read_roots(ct)
+    check("writable_roots: a multi-line array with comments and a literal string is rewritten, user roots kept",
+          rc == 0 and roots == ["/a", "/b"] + managed, "%s %s" % (roots, out))
+    write(ct, "[sandbox_workspace_write]\nnetwork_access = false\n[x]\ny = 1\n")
+    rc, out = b.run("codex-roots", "--codex-dir", codex, "--config", ct, "--apply")
+    roots, v = read_roots(ct)
+    check("writable_roots: a table without the key gets it", rc == 0 and roots == managed and v["x"]["y"] == 1, out)
+    write(ct, "[x]\ny = 1\n")
+    rc, out = b.run("codex-roots", "--codex-dir", codex, "--config", ct, "--apply")
+    check("writable_roots: no table = no change", rc == 0 and out.startswith("no-table") and open(ct).read() == "[x]\ny = 1\n", out)
+    write(ct, '[sandbox_workspace_write]\nwritable_roots = ["/a", 5]\n')
+    rc, out = b.run("codex-roots", "--codex-dir", codex, "--config", ct, "--apply")
+    check("writable_roots: something it cannot follow is refused with the roots to set by hand, file unchanged",
+          rc != 0 and managed[0] in out and open(ct).read() == '[sandbox_workspace_write]\nwritable_roots = ["/a", 5]\n', out)
+    # a live.path in the state home's root would make shared/ writable: refused
+    with open(b.cfg, "w") as fh:
+        fh.write('[live]\npath = "%s/live-context.md"\n' % b.sh)
+    rc, out = b.run("roots", "--codex-dir", codex)
+    check("writable_roots: a live.path whose directory contains shared/ is refused", rc != 0 and "shared" in out, out)
+
+
+def copy_repo(tmp):
+    repo = os.path.join(tmp, "repo")
+    shutil.copytree(ROOT, repo, ignore=shutil.ignore_patterns(".git", "__pycache__"))
+    return repo
+
+
+def test_install(tmp):
+    """install.sh --codex --yes over today's layout and an existing config.toml table."""
+    b = Box(tmp, "install")
+    b.upgrade_layout()
+    ct = os.path.join(b.codex, "config.toml")
+    write(ct, '[sandbox_workspace_write]\nwritable_roots = ["/work/mine", "%s", "%s"]\n'
+              % (os.path.join(b.codex, "session-notes"), b.sh))
+    repo = copy_repo(tmp)
+    r = subprocess.run(["sh", "install.sh", "--codex", "--yes"], cwd=repo, env=b.env, capture_output=True,
+                       text=True, timeout=180, stdin=subprocess.DEVNULL)
+    out = r.stdout + r.stderr
+    check("install --codex --yes: exits 0", r.returncode == 0, out[-500:])
+    check("install: it moved the old layout into the state home", EXPECTED_NEW <= files_under(b.sh), out[-800:])
+    roots, _ = read_roots(ct)
+    managed = [os.path.join(b.sh, "codex"), os.path.join(b.sh, "live")]
+    check("install: an existing writable_roots table keeps the user's root, gets the two managed roots, "
+          "drops the old entries (the whole state home and ~/.codex/session-notes)",
+          roots == ["/work/mine"] + managed, roots)
+    r = subprocess.run(["sh", "install.sh", "--codex", "--yes"], cwd=repo, env=b.env, capture_output=True,
+                       text=True, timeout=180, stdin=subprocess.DEVNULL)
+    d1 = digest(b.home)
+    r2 = subprocess.run(["sh", "install.sh", "--codex", "--yes"], cwd=repo, env=b.env, capture_output=True,
+                        text=True, timeout=180, stdin=subprocess.DEVNULL)
+    check("install: a rerun succeeds and changes nothing in the state home or config.toml",
+          r.returncode == 0 and r2.returncode == 0 and digest(b.sh) == digest(b.sh)
+          and read_roots(ct)[0] == roots and digest(b.home) == d1, (r2.stdout + r2.stderr)[-400:])
+    # dry run over an old layout
+    b2 = Box(tmp, "install-dry")
+    b2.upgrade_layout()
+    d0 = digest(b2.root)
+    r = subprocess.run(["sh", "install.sh", "--codex", "--dry-run"], cwd=repo, env=b2.env, capture_output=True,
+                       text=True, timeout=120, stdin=subprocess.DEVNULL)
+    check("install --dry-run: shows the moves and changes nothing",
+          r.returncode == 0 and "would migrate" in r.stdout and digest(b2.root) == d0, r.stdout[-500:] + r.stderr[-300:])
+
+
+def test_codex_save(tmp):
+    b = Box(tmp, "codex-save")
+    work = os.path.join(b.root, "work")
+    os.makedirs(work)
+    subprocess.run(["git", "init", "-q", work], check=True)
+    with open(b.cfg, "w") as fh:
+        fh.write('[agent]\ncodex_home = "%s"\n' % b.codex)
+    thread = "sn-test-%d" % os.getpid()
+    env = {"CODEX_THREAD_ID": thread}
+    queue = os.path.join("/tmp", "session-notes-%d" % os.getuid(), thread)
+    try:
+        r = subprocess.run([sys.executable, os.path.join(ROOT, "bin", "codex_save.py"), "stage", "--store", "global",
+                            "--file", "user_x.md"], cwd=work, env=dict(b.env, **env), capture_output=True, text=True,
+                           input="---\nname: x\ndescription: d\nmetadata:\n  type: user\n---\nbody\n", timeout=120)
+        check("codex_save: stage works", r.returncode == 0, r.stdout + r.stderr)
+        # the exact command the approval rule install.sh writes names
+        text = open(os.path.join(ROOT, "install.sh")).read()
+        rule = [ln for ln in text.splitlines() if ln.startswith('prefix_rule(pattern=["python3", "$REPO/bin/codex_save.py"')]
+        argv = json.loads(rule[0].split("pattern=", 1)[1].split(", decision=")[0].replace("$REPO", ROOT)) if rule else None
+        check("codex_save: install.sh writes an approval rule for `python3 <repo>/bin/codex_save.py commit`",
+              argv == ["python3", os.path.join(ROOT, "bin", "codex_save.py"), "commit"], rule)
+        argv[0] = sys.executable
+        r = subprocess.run(argv, cwd=work, env=dict(b.env, **env), capture_output=True, text=True, timeout=120)
+        written = os.path.join(b.codex, "session-notes", "global", "user_x.md")
+        check("codex_save: commit, run as the approval rule's exact argv, writes the store (exit 0)",
+              r.returncode == 0 and os.path.isfile(written), r.stdout + r.stderr)
+        check("codex_save: the reflect lock lives in <state home>/codex (taken and released), "
+              "not in ~/.codex or ~/.claude or shared/",
+              os.path.isdir(os.path.join(b.sh, "codex")) and not os.path.exists(os.path.join(b.sh, "codex", "reflect.lock"))
+              and not os.path.exists(os.path.join(b.codex, "session-notes", "state"))
+              and not os.path.exists(b.claude) and not os.path.exists(os.path.join(b.sh, "shared"))
+              and not os.path.exists(os.path.join(b.sh, "claude")), sorted(tree(b.home)))
+        # the lock path the commit takes, asked of the same code
+        code = ("import sys,os; sys.path.insert(0, sys.argv[1]+'/bin'); os.environ['SESSION_NOTES_AGENT']='codex'\n"
+                "import reflect_lock; print(reflect_lock.lock_path())\n")
+        r = subprocess.run([sys.executable, "-c", code, ROOT], env=dict(b.env, **env), capture_output=True, text=True)
+        check("codex_save: the lock path is <state home>/codex/reflect.lock",
+              r.stdout.strip() == os.path.join(b.sh, "codex", "reflect.lock"), r.stdout + r.stderr)
+    finally:
+        shutil.rmtree(queue, ignore_errors=True)
+
+
+def main():
+    tmp = os.path.realpath(tempfile.mkdtemp(prefix="sn-state-home-"))
+    try:
+        if os.environ.get("HOME") and os.path.realpath(os.environ["HOME"]).startswith(tmp):
+            print("refusing to run: HOME is inside the test dir")
+            return 1
+        if not os.path.isfile(os.path.join(ROOT, "bin", "state_home.py")):
+            check("bin/state_home.py exists in the tree under test (%s)" % ROOT, False)
+            return 1
+        for t in (test_fresh, test_upgrade, test_default_layout_upgrade, test_refusals, test_launchd,
+                  test_writable_roots, test_install, test_codex_save):
+            t(tmp)
+        return 1 if FAILS else 0
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

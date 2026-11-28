@@ -1755,7 +1755,7 @@ def selftest():
                     nr = live.run([sys.executable, os.path.join(live.repo, "bin", "bus_nudge.py"), "--once"],
                                   "probe-nudge.txt", timeout=60)
                     live.stop_tmux()
-                    reg = os.path.join(live.home, ".local", "state", "session-notes", "state", "session_panes.json")
+                    reg = os.path.join(live.home, ".local", "state", "session-notes", "shared", "session_panes.json")
                     check("codex-alone: the SessionStart pane-registry hook ran and wrote its registry outside .claude",
                           os.path.isfile(reg), "no %s" % reg)
                     check("codex-alone: the hook and one bus_nudge pass created no .claude in the sandbox home",
@@ -1768,16 +1768,16 @@ def selftest():
             else:
                 print("skip codex-alone runtime-state check: no tmux")
             # The split repro: something else (the merge grant file) creates ~/.claude/session-notes/state
-            # after install. A process started afterwards must still resolve the pinned dir, so a
-            # long-lived bus_nudge and a new hook never disagree.
-            pinned = os.path.join(live.home, ".local", "state", "session-notes", "state")
+            # after install. A process started afterwards must still resolve the state home's shared
+            # dir (the default, nothing pinned), so a long-lived bus_nudge and a new hook never disagree.
+            pinned = os.path.join(live.home, ".local", "state", "session-notes", "shared")
             os.makedirs(os.path.join(live.claude_dir, "session-notes", "state"))
             r = live.run([sys.executable, os.path.join(live.repo, "bin", "notes_config.py")], "probe-config.txt", timeout=30)
             try:
                 resolved = json.loads(r.stdout)["paths"]["shared_state_dir"]
             except (ValueError, KeyError):
                 resolved = r.stdout[-200:]
-            check("codex-alone: a process started after ~/.claude/session-notes/state appears still resolves the pinned state dir",
+            check("codex-alone: a process started after ~/.claude/session-notes/state appears still resolves the state home's shared dir",
                   resolved == pinned, "resolved %s, pinned %s" % (resolved, pinned))
             shutil.rmtree(live.claude_dir)
             os.makedirs(live.claude_dir)
@@ -2942,7 +2942,7 @@ class Live:
         return st, detail, None
 
     def live_file(self):
-        return os.path.join(self.home, ".local", "state", "session-notes", "live-context.md")
+        return os.path.join(self.home, ".local", "state", "session-notes", "live", "live-context.md")
 
     def row_live(self, cli):
         """The OTHER CLI's pane writes a note with live.py; a FRESH `cli` session then boots and its

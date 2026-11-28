@@ -47,11 +47,16 @@ if out=$(python3 "$ROOT/tests/test_install_codex.py" 2>&1); then
 else
   echo "FAIL tests/test_install_codex.py"; echo "$out" | grep -v '^ok' | sed 's/^/    /'; fail=1
 fi
+if out=$(python3 "$ROOT/tests/test_state_home.py" 2>&1); then
+  echo "PASS tests/test_state_home.py"
+else
+  echo "FAIL tests/test_state_home.py"; echo "$out" | grep -v '^ok' | sed 's/^/    /'; fail=1
+fi
 
-# No test may write into the real home. session-notes' default state lives
-# under ~/.claude/session-notes and its config under ~/.config/session-notes,
+# No test may write into the real home. session-notes' old default state lived
+# under ~/.claude/session-notes and its config lives under ~/.config/session-notes,
 # so anything created or changed there during this run is a leak out of the
-# sandbox. (The private leak-terms file is the user's own and is excluded.)
+# sandbox; the state home is checked below. (The private leak-terms file is the user's own and is excluded.)
 # The consent hook in every LIVE session writes seen/<session uuid> on that
 # session's first prompt, so a marker named like a real session id (and the
 # seen directory's own mtime) is not a leak; any other name there still is.
@@ -64,5 +69,23 @@ for d in "$REAL_HOME/.claude/session-notes" "$REAL_HOME/.config/session-notes" "
     echo "FAIL real HOME touched by the test run:"; echo "$stray" | sed 's/^/    /'; fail=1
   fi
 done
+# The runtime state home (~/.local/state/session-notes) is where a test that writes state would
+# leak now. Live hooks in the owner's own sessions write there all the time (the bus, the pane
+# registry and its pane_state, time-sense stamps, the reflect lock, the live-context file), so
+# those are not leaks; any OTHER file newer than the start marker is. And no file anywhere in the
+# home, live-hook-owned or not, may mention this run's sandbox directory: a live session never
+# does, a test that wrote real state does (issue #127).
+SH="$REAL_HOME/.local/state/session-notes"
+if [ -d "$SH" ]; then
+  stray=$(find "$SH" -newer "$MARK" -type f \
+            ! -path "$SH/shared/*" ! -path "$SH/claude/time-sense/*" ! -path "$SH/claude/reflect.lock*" \
+            ! -path "$SH/codex/reflect.lock*" ! -path "$SH/live/live-context.md*" 2>/dev/null)
+  stray="$stray
+$(find "$SH" -newer "$MARK" -type f -exec grep -lF "$SANDBOX" {} + 2>/dev/null)"
+  stray=$(echo "$stray" | sed '/^$/d' | sort -u)
+  if [ -n "$stray" ]; then
+    echo "FAIL real state home touched by the test run:"; echo "$stray" | sed 's/^/    /'; fail=1
+  fi
+fi
 [ $fail = 0 ] && echo "PASS real HOME untouched"
 exit $fail

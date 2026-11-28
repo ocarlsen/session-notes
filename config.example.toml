@@ -18,12 +18,15 @@ codex_boot_bytes = 12000
 [paths]
 # Claude Code's own directory (transcripts live under projects/).
 claude_home = "~/.claude"
-# Runtime state: bus mailbox, locks, audit logs, pane registry.
-# Never memory content.
-# The bus mailbox, bcast's log and pane state stay here in codex mode too, because
-# every agent on the machine must share them; Codex memory and its other state move
-# under codex_home.
-state_dir = "~/.claude/session-notes/state"
+# Runtime state: bus mailbox, locks, audit logs, pane registry. Never memory content.
+# Empty (the default) = the agent-neutral state home ~/.local/state/session-notes, a fixed
+# path with no environment lookup: shared/ (bus mailbox, bcast log, pane registry, nudge lock,
+# last-check: every agent shares it, and it is NOT a Codex writable root), claude/ and codex/
+# (each agent's reflect lock, review/, time-sense/, errors/), live/ (the live-context file).
+# Removing either agent leaves the rest in place. `python3 bin/state_home.py migrate` moves an
+# older layout there. An explicit path still wins: it holds all of it for Claude and the shared
+# state in codex mode too (Codex's own then stays under codex_home).
+state_dir = ""
 # The global memory store. Empty = ~/.claude/projects/<your encoded home>/memory,
 # the folder Claude Code already uses for sessions started in your home dir.
 global_store = ""
@@ -31,8 +34,8 @@ global_store = ""
 # `shared_store = true`. Data, outside every agent's home.
 shared_stores_dir = "~/.local/share/session-notes/stores"
 # Where nightly_check.py records its last run (read by `nightly_check.py status`).
-# Empty = <state_dir>/last-check.json, which stays put in codex mode so every agent
-# reads the same file.
+# Empty = <state home>/shared/last-check.json (<state_dir>/last-check.json when state_dir is set),
+# the same file for every agent.
 last_check = ""
 
 [time]
@@ -117,9 +120,9 @@ test_globs = []
 [live]
 # bin/live.py: one machine-wide rolling file of what just happened across scopes, read
 # by every session at start (Claude SessionStart hook, Codex start hook, /refresh).
-# Empty = ~/.local/state/session-notes/live-context.md. Both agents write this file and Codex must
-# never touch ~/.claude, so it lives outside both agent homes (install.sh --codex adds its
-# directory to Codex's writable roots).
+# Empty = ~/.local/state/session-notes/live/live-context.md. Both agents write this file and Codex
+# must never touch ~/.claude, so it lives outside both agent homes (install.sh --codex adds its
+# directory to Codex's writable roots; keep it out of the state home's root, which holds shared/).
 path = ""
 # Entries kept, newest first.
 max_lines = 30

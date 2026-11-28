@@ -18,7 +18,7 @@ which side it is on:
 | global store | `~/.claude/projects/<home>/memory` | `~/.codex/session-notes/global` |
 | project store | a configured scope's store | `~/.codex/session-notes/projects/<encoded root>` |
 | project root | the configured scope | the configured scope, else the cwd's git root |
-| reflect lock and state | `paths.state_dir` (see below) | `~/.codex/session-notes/state` |
+| reflect lock and state | `~/.local/state/session-notes/claude` (see below) | `~/.local/state/session-notes/codex` |
 | session id | `CLAUDE_CODE_SESSION_ID` | `CODEX_THREAD_ID` |
 | boot load | `@import` in CLAUDE.md | the SessionStart hook |
 | instruction files | CLAUDE.md | AGENTS.md |
@@ -35,13 +35,20 @@ In codex mode a resolved store under `paths.claude_home` is a config error, not
 a warning. `python3 bin/notes_config.py --stores` prints the stores for the
 current folder.
 
-The tmux-wide runtime state both agents share (bus mailbox, pane registry, nudge lock, last-check
-record) lives in `paths.state_dir`. Unset, it is `~/.claude/session-notes/state`, as it always was.
-`install.sh --codex` on a machine with no `~/.claude` pins `state_dir` to
-`$XDG_STATE_HOME/session-notes/state` (`~/.local/state/session-notes/state`) in the session-notes
-config (`python3 bin/notes_config.py --pin-state-dir`), so a Codex-only machine never gets a
-`~/.claude`. The choice is made once at install, never by looking at the disk at runtime; an
-explicit value is never overwritten, and a machine with a Claude home pins nothing. It holds no memory.
+Runtime state lives in one agent-neutral home, `~/.local/state/session-notes` (a fixed path, no
+`$XDG_STATE_HOME` lookup), so removing either agent cannot take shared state with it:
+
+| directory | holds | Codex may write it |
+|---|---|---|
+| `shared/` | the bus mailbox, bcast's log, pane state, the pane registry, the nudge lock, `last-check.json` | no: a sandboxed Codex command must not be able to forge the bus or a pane's identity |
+| `claude/`, `codex/` | each agent's reflect lock, `review/`, `time-sense/`, `errors/` | `codex/` only |
+| `live/` | `live-context.md` | yes |
+
+`install.sh` offers to move an older layout there (`python3 bin/state_home.py plan` shows the
+moves, `migrate` makes them). It moves a fixed list of session-notes file names, never whole
+directories, follows a link to its real target, and leaves no compatibility link behind. It
+refuses, changing nothing, while the bus_nudge loop holds its lock, a reflect is in progress or a
+pane is working. An explicit `paths.state_dir` in the config still wins, unchanged. It holds no memory.
 
 ## Install
 
@@ -87,7 +94,7 @@ It asks `[y/N]` before each step:
 A machine with Codex and no Claude Code needs nothing else: `install.sh --codex` is a complete
 install. It links the same commands the Claude install links (one shared step in `install.sh`),
 writes nothing under `~/.claude` and never creates it (neither do the hooks, the bus or the nudge
-loop at runtime: their state is in `~/.local/state/session-notes/state`), and offers the nightly memory checks and
+loop at runtime: their state is in `~/.local/state/session-notes`), and offers the nightly memory checks and
 the `bus_nudge` LaunchAgent on macOS. What it does not set up: the Claude-only pieces
 (`~/.claude/settings.json` hooks, the `CLAUDE.md` import, the `/find-session` skill) and the
 tmux itself, which the tmux commands need and you install yourself. `make selftest-watch ARGS="--codex-alone"`
@@ -301,7 +308,7 @@ entries of your environment file added at the end of its `## Environment Profile
   tokens. After the memory files it adds the live-context block (`bin/live.py`, what
   other sessions just did) from whatever is left of that cap. With an empty store
   and no live entries the hook prints nothing. The live file sits outside both agent homes
-  (`~/.local/state/session-notes/` by default), so Codex never reads or writes `~/.claude`.
+  (`~/.local/state/session-notes/live/` by default), so Codex never reads or writes `~/.claude`.
 - **Skills.** `skills/codex/<name>/SKILL.md` reads the shared Claude Code skill
   and applies the substitutions in `skills/codex/ADAPTER.md`, so a fix to
   `/reflect` reaches both agents. Codex skills do not call each other, so

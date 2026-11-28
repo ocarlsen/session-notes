@@ -33,7 +33,6 @@ uses anything fancier fails loudly instead of being half-read.
     python3 notes_config.py            # print the resolved config as JSON
     python3 notes_config.py --stores [--cwd DIR]   # this folder's stores, as JSON
     python3 notes_config.py --live-path           # the live-context file's path
-    python3 notes_config.py --pin-state-dir [--dry-run]   # Codex-only machine: pin state_dir
     python3 notes_config.py --selftest
 """
 import copy
@@ -58,6 +57,16 @@ def encode_project_dir(path):
 AGENTS = ("claude", "codex")
 
 
+# The agent-neutral runtime state home. Fixed on purpose: no $XDG_STATE_HOME or other lookup,
+# so every tool, hook and installer agrees on it without reading a config.
+STATE_HOME = "~/.local/state/session-notes"
+
+
+def state_home():
+    """The expanded state home (HOME-relative, so a sandboxed HOME gets its own)."""
+    return os.path.expanduser(STATE_HOME)
+
+
 DEFAULTS = {
     "agent": {
         # Which agent these tools serve: "claude" or "codex".
@@ -75,9 +84,11 @@ DEFAULTS = {
     "paths": {
         # Where Claude Code itself lives (transcripts under projects/).
         "claude_home": "~/.claude",
-        # Where session-notes keeps its own runtime state: bus mailbox, locks,
-        # audit logs, the pane registry. Never memory content.
-        "state_dir": "~/.claude/session-notes/state",
+        # Where session-notes keeps its own runtime state. Empty = the agent-neutral state
+        # home (~/.local/state/session-notes): shared/ for the tmux-wide state (bus mailbox,
+        # bcast log, pane registry), claude/ or codex/ for the running agent's own (locks,
+        # review, errors). An explicit path is used for all of it, as before. Never memory.
+        "state_dir": "",
         # The global memory store. Empty means "derive it": the projects/
         # folder Claude Code uses for your home directory, plus /memory.
         "global_store": "",
@@ -284,57 +295,6 @@ def config_path(env=None):
     return os.path.expanduser("~/.config/session-notes/config.toml")
 
 
-def pin_state_dir(env=None, dry_run=False):
-    """For a machine with no Claude home (a Codex-only install): write `state_dir` under
-    $XDG_STATE_HOME (default ~/.local/state) into the config file, so the runtime state never
-    lands in a ~/.claude that does not exist. Never overwrites an explicit state_dir, never
-    runs on a machine that has a Claude home, and the default of an unpinned config stays
-    ~/.claude/session-notes/state (no existence check at runtime). Returns a one-line report
-    starting `pinned`, `would pin` or `unchanged`."""
-    env = os.environ if env is None else env
-    path = config_path(env)
-    cfg = load(path, env) if os.path.exists(path) or not env.get("SESSION_NOTES_CONFIG") else None
-    if cfg is None:  # SESSION_NOTES_CONFIG names a file that does not exist: create it
-        cfg = load(None, {k: v for k, v in env.items() if k != "SESSION_NOTES_CONFIG"})
-    home = cfg["paths"]["claude_home"]
-    if os.path.lexists(home):
-        return "unchanged: %s exists (a Claude Code machine keeps the default state_dir)" % home
-    text = ""
-    if os.path.islink(path) and not os.path.exists(path):
-        raise ConfigError("%s: symlink to missing file %s" % (path, os.readlink(path)))
-    if os.path.exists(path):
-        with open(path, encoding="utf-8") as fh:
-            text = fh.read()
-        if "state_dir" in (parse_toml(text).get("paths") or {}):
-            return "unchanged: %s already sets paths.state_dir" % path
-    xdg = (env.get("XDG_STATE_HOME") or "").strip()
-    if not xdg or not os.path.isabs(xdg):
-        xdg = os.path.expanduser("~/.local/state")
-    value = json.dumps(os.path.join(xdg, "session-notes", "state"))
-    line = "state_dir = %s" % value
-    lines = text.splitlines(True)
-    for i, ln in enumerate(lines):
-        if re.match(r"^\s*\[paths\]\s*(#.*)?$", ln):
-            if not ln.endswith("\n"):
-                lines[i] = ln + "\n"
-            lines.insert(i + 1, line + "\n")
-            new = "".join(lines)
-            break
-    else:
-        new = text + ("" if not text or text.endswith("\n") else "\n") + ("\n" if text else "") \
-            + "[paths]\n" + line + "\n"
-    parse_toml(new)  # never write a file the loader would refuse
-    if dry_run:
-        return "would pin %s in %s" % (line, path)
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    if text:
-        with open(path + ".bak-session-notes", "w", encoding="utf-8") as fh:
-            fh.write(text)
-    with open(path, "w", encoding="utf-8") as fh:  # through a symlink, never replacing it
-        fh.write(new)
-    return "pinned %s in %s" % (line, path)
-
-
 def _merge(base, over, where=""):
     for k, v in over.items():
         if k not in base:
@@ -406,13 +366,21 @@ def _resolve(cfg, base=None, env=None):
     if a["codex_boot_bytes"] <= 0:
         raise ConfigError("agent.codex_boot_bytes must be positive, got %r" % a["codex_boot_bytes"])
     p = cfg["paths"]
-    for k in ("claude_home", "state_dir"):
-        p[k] = _abs(p[k], base)
-    # Tmux-wide state that every agent on the machine must agree on (the bus
-    # mailbox, bcast's log, pane state, the pane registry): the configured
-    # state_dir, NOT moved by codex mode. It holds no memory, so the
-    # no-piggyback rule below does not apply to it.
-    p["shared_state_dir"] = p["state_dir"]
+    if not isinstance(p["state_dir"], str):
+        raise ConfigError("paths.state_dir must be a path string, got %r" % (p["state_dir"],))
+    explicit_state = bool(p["state_dir"].strip())
+    p["claude_home"] = _abs(p["claude_home"], base)
+    home = p["state_home"] = state_home()
+    # Tmux-wide state that every agent on the machine must agree on (the bus mailbox,
+    # bcast's log, pane state, the pane registry): <state home>/shared, or an explicit
+    # state_dir, NOT moved by codex mode. It holds no memory, so the no-piggyback rule
+    # below does not apply to it.
+    if explicit_state:
+        p["state_dir"] = _abs(p["state_dir"], base)
+        p["shared_state_dir"] = p["state_dir"]
+    else:
+        p["state_dir"] = os.path.join(home, kind)
+        p["shared_state_dir"] = os.path.join(home, "shared")
     p["last_check"] = (_abs(p["last_check"], base) if p["last_check"].strip()
                        else os.path.join(p["shared_state_dir"], "last-check.json"))
     # A derived store (not named in the config) is created on the first save, so
@@ -420,7 +388,8 @@ def _resolve(cfg, base=None, env=None):
     p["global_store_derived"] = kind == "codex" or not p["global_store"]
     if kind == "codex":
         notes = os.path.join(a["codex_home"], "session-notes")
-        p["state_dir"] = os.path.join(notes, "state")
+        if explicit_state:  # an explicit state_dir describes the Claude side (see above)
+            p["state_dir"] = os.path.join(notes, "state")
         p["global_store"] = os.path.join(notes, "global")
     elif not p["global_store"]:
         p["global_store"] = os.path.join(
@@ -438,8 +407,7 @@ def _resolve(cfg, base=None, env=None):
     if lv["path"].strip():
         lv["path"] = _abs(lv["path"], base)
     else:
-        lv["path"] = os.path.join(os.path.expanduser("~/.local/state"),
-                                  "session-notes", "live-context.md")
+        lv["path"] = os.path.join(home, "live", "live-context.md")
     for k in ("max_lines", "max_chars"):
         if type(lv[k]) is not int or lv[k] <= 0:
             raise ConfigError("live.%s must be a positive integer, got %r" % (k, lv[k]))
@@ -800,45 +768,49 @@ store = "/tmp/beta-store"
             check("non-positive minutes refused", True)
         check("missing file = defaults",
               load(os.path.join(d, "nope.toml"))["scopes"] == [])
-        # pin_state_dir (Codex-only install): pins only with no Claude home and no explicit value.
+        # The state home (was: pin_state_dir pinned a Codex-only machine's state_dir; now the default
+        # IS the agent-neutral state home, so nothing is pinned and loading never writes a config).
         with tempfile.TemporaryDirectory() as hd:
             saved_env = {k: os.environ.get(k) for k in ("HOME", "XDG_STATE_HOME")}
             try:
                 os.environ["HOME"] = hd
-                os.environ.pop("XDG_STATE_HOME", None)
+                os.environ["XDG_STATE_HOME"] = os.path.join(hd, "xdg-ignored")  # no env lookup
                 cp = os.path.join(hd, "cfg", "config.toml")
                 penv = {"SESSION_NOTES_CONFIG": cp}
-                want = os.path.join(hd, ".local", "state", "session-notes", "state")
-                check("unpinned default is the old one, with no existence check",
-                      load(os.path.join(hd, "none.toml"), env={})["paths"]["state_dir"]
-                      == os.path.join(hd, ".claude", "session-notes", "state"))
+                want = os.path.join(hd, ".local", "state", "session-notes", "claude")
+                check("default state_dir is <state home>/claude, with no existence check",
+                      load(os.path.join(hd, "none.toml"), env={})["paths"]["state_dir"] == want)
                 os.makedirs(os.path.dirname(cp))
                 open(cp, "w").close()
-                check("pin: dry run says what it would write and writes nothing",
-                      pin_state_dir(penv, dry_run=True).startswith("would pin") and open(cp).read() == "")
-                check("pin: no Claude home pins ~/.local/state", pin_state_dir(penv).startswith("pinned")
-                      and load(cp, env=penv)["paths"]["state_dir"] == want)
-                check("pin: a second run changes nothing", pin_state_dir(penv).startswith("unchanged"))
-                # a process started after something creates ~/.claude/session-notes/state still gets the pin
+                check("no Claude home: state_dir resolves under ~/.local/state with no config write",
+                      load(cp, env=penv)["paths"]["state_dir"] == want and open(cp).read() == "")
+                check("a second load changes nothing",
+                      load(cp, env=penv)["paths"]["state_dir"] == want and open(cp).read() == "")
+                # something creating ~/.claude/session-notes/state later does not redirect the default
                 os.makedirs(os.path.join(hd, ".claude", "session-notes", "state"))
-                check("pin: the pinned dir holds even once ~/.claude/session-notes/state exists",
+                check("the default holds even once ~/.claude/session-notes/state exists",
                       load(cp, env=penv)["paths"]["state_dir"] == want)
                 with open(cp, "w") as fh:
                     fh.write("# mine\n[paths]\nclaude_home = \"%s/nochome\"\n[time]\nstale_after_minutes = 5\n" % hd)
-                check("pin: an existing [paths] table gets the line, other keys kept",
-                      pin_state_dir(penv).startswith("pinned")
-                      and load(cp, env=penv)["paths"]["state_dir"] == want
+                before = open(cp).read()
+                check("an existing [paths] table without state_dir gets the default, file untouched",
+                      load(cp, env=penv)["paths"]["state_dir"] == want
                       and load(cp, env=penv)["time"]["stale_after_minutes"] == 5
-                      and open(cp).read().startswith("# mine\n[paths]\nstate_dir ="))
+                      and open(cp).read() == before)
+                legacy = os.path.join(hd, ".local", "state", "session-notes", "state")
+                with open(cp, "w") as fh:
+                    fh.write('[paths]\nstate_dir = "%s"\n' % legacy)
+                lp = load(cp, env=penv)["paths"]
+                check("an existing pinned .../session-notes/state value is honored as explicit",
+                      lp["state_dir"] == legacy and lp["shared_state_dir"] == legacy)
                 with open(cp, "w") as fh:
                     fh.write('[paths]\nclaude_home = "%s/nochome"\nstate_dir = "%s/mine"\n' % (hd, hd))
-                check("pin: an explicit state_dir is never overwritten",
-                      pin_state_dir(penv).startswith("unchanged")
-                      and load(cp, env=penv)["paths"]["state_dir"] == os.path.join(hd, "mine"))
+                check("an explicit state_dir is never overridden",
+                      load(cp, env=penv)["paths"]["state_dir"] == os.path.join(hd, "mine"))
                 with open(cp, "w") as fh:
                     fh.write("")
-                check("pin: a machine with a Claude home pins nothing",
-                      pin_state_dir(penv).startswith("unchanged") and open(cp).read() == "")
+                check("a machine with a Claude home gets the same default, config untouched",
+                      load(cp, env=penv)["paths"]["state_dir"] == want and open(cp).read() == "")
             finally:
                 for k, v in saved_env.items():
                     if v is None:
@@ -855,16 +827,21 @@ store = "/tmp/beta-store"
         check("claude mode is the default", cc["agent"]["kind"] == "claude"
               and cc["paths"]["global_store"] == os.path.join(d, "claude/g"))
         cx = load(f, env={"SESSION_NOTES_AGENT": "codex"})
+        sh = state_home()
         check("tmux-wide state is the same dir for both agents (a Codex pane pulls the "
-              "mailbox a Claude loop writes)",
+              "mailbox a Claude loop writes): <state home>/shared; state_dir is <state home>/claude "
+              "or /codex",
               cx["paths"]["shared_state_dir"] == cc["paths"]["shared_state_dir"]
-              == cc["paths"]["state_dir"])
+              == os.path.join(sh, "shared")
+              and cc["paths"]["state_dir"] == os.path.join(sh, "claude")
+              and cx["paths"]["state_dir"] == os.path.join(sh, "codex"))
         check("shared_state_path joins under the shared dir",
               shared_state_path("session-bus", cfg=cx)
-              == os.path.join(cc["paths"]["state_dir"], "session-bus"))
-        cxs = [cx["paths"]["state_dir"], cx["paths"]["global_store"], cx["scopes"][0]["store"]]
-        check("codex mode: all stores under codex_home",
-              all(x.startswith(os.path.join(d, "codex", "session-notes")) for x in cxs))
+              == os.path.join(sh, "shared", "session-bus"))
+        cxs = [cx["paths"]["global_store"], cx["scopes"][0]["store"]]
+        check("codex mode: all stores under codex_home, state under the state home",
+              all(x.startswith(os.path.join(d, "codex", "session-notes")) for x in cxs)
+              and cx["paths"]["state_dir"].startswith(os.path.join(sh, "codex")))
         check("codex mode: agent_home is codex_home",
               cx["paths"]["agent_home"] == os.path.join(d, "codex"))
         os.makedirs(os.path.join(d, "app", "sub"))
@@ -961,7 +938,7 @@ store = "/tmp/beta-store"
         home = os.path.expanduser("~")
         cc = load(f, env={})
         cx = load(f, env={"SESSION_NOTES_AGENT": "codex"})
-        want = os.path.join(home, ".local", "state", "session-notes", "live-context.md")
+        want = os.path.join(home, ".local", "state", "session-notes", "live", "live-context.md")
         check("live.path default, claude and codex mode identical",
               cc["live"]["path"] == cx["live"]["path"] == want)
         check("live.path default is not under claude_home",
@@ -1061,9 +1038,6 @@ if __name__ == "__main__":
             sys.exit(0)
         if "--live-path" in sys.argv:
             print(load()["live"]["path"])
-            sys.exit(0)
-        if "--pin-state-dir" in sys.argv:
-            print(pin_state_dir(dry_run="--dry-run" in sys.argv))
             sys.exit(0)
         print(json.dumps(load(), indent=2))
     except ConfigError as exc:

@@ -6,10 +6,10 @@ read at boot. Live context is the short, recent, cross-scope view: one line per
 event ("merged PR #12: ...", "decided to drop the cache layer"), newest first, so a
 session starting anywhere sees what the others just did. Both Claude Code and Codex
 read the same file, and both can write it. It lives outside both agent homes
-(~/.local/state/session-notes/ by default), because Codex must
+(~/.local/state/session-notes/live/ by default), because Codex must
 never touch ~/.claude.
 
-File format (default ~/.local/state/session-notes/live-context.md, key `live.path`):
+File format (default ~/.local/state/session-notes/live/live-context.md, key `live.path`):
 
     # Live context (newest first; written by live.py, do not hand-edit)
 
@@ -260,7 +260,8 @@ def _trace(where):
     try:
         d = os.path.join(notes_config.load()["paths"]["state_dir"], "errors")
     except Exception:
-        d = os.path.expanduser("~/.claude/session-notes/state/errors")
+        kind = "codex" if os.environ.get("SESSION_NOTES_AGENT", "").strip() == "codex" else "claude"
+        d = os.path.expanduser("~/.local/state/session-notes/%s/errors" % kind)
     try:
         os.makedirs(d, exist_ok=True)
         with open(os.path.join(d, "live_%s.txt" % where), "a") as fh:

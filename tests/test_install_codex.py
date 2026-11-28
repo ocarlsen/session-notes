@@ -72,8 +72,8 @@ def main():
         missing = [c for c in COMMANDS
                    if "would: ln -s %s/bin/%s.py %s/%s" % (repo, c, binx, c) not in out]
         check("dry run: lists a link into --bin-dir for every command", not missing, "missing: %s" % missing)
-        check("dry run: says it would pin state_dir and writes no config",
-              "would pin" in out and open(env["SESSION_NOTES_CONFIG"]).read() == "", out[-300:])
+        check("dry run: reports the state home (nothing to migrate) and writes no config",
+              "nothing to migrate" in out and open(env["SESSION_NOTES_CONFIG"]).read() == "", out[-300:])
         check("dry run: creates no bin dir and no ~/.claude",
               not os.path.exists(binx) and not os.path.exists(os.path.join(home, ".claude")))
 
@@ -85,8 +85,18 @@ def main():
                        and os.readlink(os.path.join(binx, c)) == os.path.join(repo, "bin", c + ".py"))]
         check("--yes install: every command is a symlink to its bin/*.py", not bad, "bad: %s" % bad)
         cfgtxt = open(env["SESSION_NOTES_CONFIG"]).read()
-        check("--yes install: no Claude home, so state_dir is pinned under ~/.local/state in the config",
-              'state_dir = "%s/.local/state/session-notes/state"' % home in cfgtxt, cfgtxt)
+        sh = os.path.join(home, ".local", "state", "session-notes")
+        rs = subprocess.run([sys.executable, os.path.join(repo, "bin", "notes_config.py")],
+                            env=dict(env, SESSION_NOTES_AGENT="codex"), capture_output=True, text=True, timeout=60)
+        resolved = rs.stdout and __import__("json").loads(rs.stdout)["paths"]
+        check("--yes install: no Claude home, so state lives in the state home (~/.local/state/session-notes) "
+              "with nothing pinned in the config",
+              cfgtxt == "" and resolved and resolved["state_dir"] == os.path.join(sh, "codex")
+              and resolved["shared_state_dir"] == os.path.join(sh, "shared"), cfgtxt + rs.stderr)
+        ctoml = open(os.path.join(home, ".codex", "config.toml")).read()
+        check("--yes install: Codex writable_roots are the state home's codex/ and live/, not shared/",
+              'writable_roots = ["%s", "%s"]' % (os.path.join(sh, "codex"), os.path.join(sh, "live")) in ctoml
+              and os.path.isdir(os.path.join(sh, "codex")) and os.path.isdir(os.path.join(sh, "live")), ctoml)
         check("--yes install: no ~/.claude of any kind",
               not os.path.exists(os.path.join(home, ".claude")),
               "found: %s" % [f for f in tree_files(home) if "/.claude" in f][:5])

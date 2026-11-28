@@ -66,9 +66,9 @@ def fallback_errors_dir():
     except Exception:
         try:
             import notes_config
-            root = os.path.expanduser(notes_config.DEFAULTS["paths"]["state_dir"])
+            root = os.path.join(notes_config.state_home(), "shared")
         except Exception:
-            root = os.path.expanduser("~/.claude/session-notes/state")
+            root = os.path.expanduser("~/.local/state/session-notes/shared")
     return os.path.join(root, "session-bus", "errors")
 
 
