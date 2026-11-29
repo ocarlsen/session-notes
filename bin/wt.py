@@ -418,7 +418,10 @@ def ff_main(main, default):
     if is_dirty(main):
         return "main checkout not fast-forwarded: it has uncommitted changes"
     # Fetch again: the merge just landed on the remote, so the origin ref fetched before it is stale.
-    f = git(main, "fetch", "origin", default, check=False)
+    # The explicit refspec updates origin/<default> even when a tag shares the branch's name or
+    # remote.origin.fetch does not cover the branch.
+    f = git(main, "fetch", "origin", "+refs/heads/%s:refs/remotes/origin/%s" % (default, default),
+            check=False)
     if f.returncode != 0:
         return "main checkout not fast-forwarded: git fetch origin %s failed: %s" % (
             default, (f.stderr or f.stdout).strip())
@@ -1304,6 +1307,26 @@ def selftest():
               rc == 0 and g(R, "rev-parse", "HEAD") == tip and "fast-forwarded to origin/main" in out
               and "already up to date" not in out, (rc, out, err, tip, g(R, "rev-parse", "HEAD")))
         os.remove(os.path.join(stubdir, "merge_hook"))
+
+        # #136 review: a remote tag named like the default branch must not defeat the fetch
+        g(clone, "tag", "main", "HEAD~1")
+        g(clone, "push", "-q", "origin", "refs/tags/main")
+        g(clone, "commit", "-q", "--no-verify", "--allow-empty", "-m", "squash2")
+        g(clone, "push", "-q", "origin", "HEAD:refs/heads/main")
+        tip2 = g(os.path.join(T, "proj.git"), "rev-parse", "refs/heads/main")
+        msg = ff_main(R, "main")
+        check("#136: a remote tag named `main` does not stop the fast-forward to the branch tip",
+              g(R, "rev-parse", "HEAD") == tip2 and "fast-forwarded to origin/main" in msg, (msg, tip2))
+        g(clone, "push", "-q", "origin", ":refs/tags/main")
+        sh(["git", "tag", "-d", "main"], R)
+        # #136 review: a failed fetch says so and leaves the checkout where it was
+        good_url = g(R, "remote", "get-url", "origin")
+        g(R, "remote", "set-url", "origin", os.path.join(T, "no-such-remote.git"))
+        before_fail = g(R, "rev-parse", "HEAD")
+        msg = ff_main(R, "main")
+        g(R, "remote", "set-url", "origin", good_url)
+        check("#136: a failed post-merge fetch is reported and moves nothing",
+              "git fetch origin main failed" in msg and g(R, "rev-parse", "HEAD") == before_fail, msg)
 
         # B2: detached HEAD with unpushed commits
         dw, _ = pushed_wt("detwt")
