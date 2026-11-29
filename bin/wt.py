@@ -415,8 +415,8 @@ def ff_main(main, default):
     cur = gout(main, "branch", "--show-current")
     if cur != default:
         return "main checkout not fast-forwarded: it is on %r, not %r" % (cur, default)
-    if is_dirty(main):
-        return "main checkout not fast-forwarded: it has uncommitted changes"
+    # No dirty-tree pre-check: `git merge --ff-only` itself refuses when a local change (a tracked
+    # edit, or an untracked file the merge would add) would be overwritten, and names those files.
     # Fetch again: the merge just landed on the remote, so the origin ref fetched before it is stale.
     # The explicit refspec updates origin/<default> even when a tag shares the branch's name or
     # remote.origin.fetch does not cover the branch.
@@ -674,7 +674,7 @@ def cmd_merge(args, cfg):
         print("  " + shlex.join(merge))
         print("  git worktree remove %s" % shlex.quote(path))
         print("  git branch -D %s" % shlex.quote(branch))
-        print("  fast-forward the main checkout to origin/%s if it is on %s and clean" % (default, default))
+        print("  fast-forward the main checkout to origin/%s if it is on %s and git allows it" % (default, default))
         return 0
     # Spend the yes first (a failed store write must not leave a comment and an unspent grant),
     # then say so on the PR, then merge.
@@ -1229,8 +1229,8 @@ def selftest():
         os.remove(lv)
         os.mkdir(lv)  # the live file path is now a directory: live.add must fail
         rc, out, err = wt(P2, "merge")
-        check("merge leaves a dirty main checkout alone and says so",
-              rc == 0 and "not fast-forwarded" in out, (rc, out, err))
+        check("merge no longer skips the fast-forward for an unrelated untracked file (#141)",
+              rc == 0 and "not fast-forwarded" not in out and "main checkout" in out, (rc, out, err))
         check("a failing live-context write only warns: rc 0, merge output intact",
               "warning: live context not updated" in err and "merged PR #7" in out, (rc, out, err))
         os.rmdir(lv)
@@ -1327,6 +1327,61 @@ def selftest():
         g(R, "remote", "set-url", "origin", good_url)
         check("#136: a failed post-merge fetch is reported and moves nothing",
               "git fetch origin main failed" in msg and g(R, "rev-parse", "HEAD") == before_fail, msg)
+
+        # #141: a dirty main checkout is fast-forwarded unless the merge would overwrite the change
+        g(clone, "pull", "-q", "origin", "main")
+        # (a) dirty tracked file the merge does not touch
+        open(os.path.join(R, "mine.txt"), "w").write("m\n")
+        g(R, "add", "mine.txt")
+        g(R, "commit", "-q", "--no-verify", "-m", "mine")
+        g(R, "push", "-q", "origin", "main")
+        g(clone, "pull", "-q", "origin", "main")
+        open(os.path.join(clone, "new_a.txt"), "w").write("a\n")
+        g(clone, "add", "new_a.txt")
+        g(clone, "commit", "-q", "--no-verify", "-m", "adds a")
+        g(clone, "push", "-q", "origin", "HEAD:main")
+        tip_a = g(clone, "rev-parse", "HEAD")
+        open(os.path.join(R, "mine.txt"), "w").write("dirty edit\n")
+        msg = ff_main(R, "main")
+        check("#141 (a): a dirty tracked file the merge does not touch is fast-forwarded, edit intact",
+              g(R, "rev-parse", "HEAD") == tip_a and "fast-forwarded to origin/main" in msg
+              and open(os.path.join(R, "mine.txt")).read() == "dirty edit\n", (msg, tip_a))
+        g(R, "checkout", "-q", "--", "mine.txt")
+        # (b) dirty tracked file the merge changes
+        open(os.path.join(clone, "mine.txt"), "w").write("upstream change\n")
+        g(clone, "commit", "-q", "--no-verify", "-am", "changes mine")
+        g(clone, "push", "-q", "origin", "HEAD:main")
+        tip_b = g(clone, "rev-parse", "HEAD")
+        open(os.path.join(R, "mine.txt"), "w").write("local edit\n")
+        before_b = g(R, "rev-parse", "HEAD")
+        msg = ff_main(R, "main")
+        check("#141 (b): a dirty tracked file the merge changes is not fast-forwarded, named, edit intact",
+              msg.startswith("main checkout not fast-forwarded:") and "mine.txt" in msg
+              and g(R, "rev-parse", "HEAD") == before_b != tip_b
+              and open(os.path.join(R, "mine.txt")).read() == "local edit\n", (msg, before_b, tip_b))
+        g(R, "checkout", "-q", "--", "mine.txt")
+        g(R, "merge", "-q", "--ff-only", "origin/main")
+        # (c) untracked file at a path the merge adds
+        open(os.path.join(clone, "added_c.txt"), "w").write("upstream\n")
+        g(clone, "add", "added_c.txt")
+        g(clone, "commit", "-q", "--no-verify", "-m", "adds c")
+        g(clone, "push", "-q", "origin", "HEAD:main")
+        open(os.path.join(R, "added_c.txt"), "w").write("local untracked\n")
+        before_c = g(R, "rev-parse", "HEAD")
+        msg = ff_main(R, "main")
+        check("#141 (c): an untracked file where the merge adds one is not fast-forwarded, intact",
+              msg.startswith("main checkout not fast-forwarded:") and "added_c.txt" in msg
+              and g(R, "rev-parse", "HEAD") == before_c
+              and open(os.path.join(R, "added_c.txt")).read() == "local untracked\n", (msg,))
+        os.remove(os.path.join(R, "added_c.txt"))
+        g(R, "merge", "-q", "--ff-only", "origin/main")
+        # (d) on another branch: unchanged
+        g(R, "checkout", "-q", "-b", "elsewhere")
+        msg = ff_main(R, "main")
+        g(R, "checkout", "-q", "main")
+        g(R, "branch", "-q", "-D", "elsewhere")
+        check("#141 (d): a main checkout on another branch is left alone, as before",
+              "not fast-forwarded: it is on 'elsewhere', not 'main'" in msg, msg)
 
         # B2: detached HEAD with unpushed commits
         dw, _ = pushed_wt("detwt")
