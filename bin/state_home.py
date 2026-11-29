@@ -130,12 +130,30 @@ def roots(codex_dir=None, env=None, assume_default=None):
     state = lay["codex"] if assume_default else cfg["paths"]["state_dir"]
     shared = lay["shared"] if assume_default else cfg["paths"]["shared_state_dir"]
     out = [state, os.path.dirname(cfg["live"]["path"])]
+    grants = consent_grant_dir()
     for r in out:
         if notes_config._under(shared, r):
             raise StateError("the writable root %s would contain %s, which a sandboxed Codex must "
                              "not be able to write (the bus and pane registry live there); move "
                              "live.path out of the state home's root" % (r, shared))
+        if grants and notes_config._under(grants, r):
+            raise StateError("the writable root %s would contain %s, where the merge-consent "
+                             "grants are kept; a sandboxed Codex must not be able to write them. "
+                             "Move live.path to a folder of its own" % (r, grants))
     return out
+
+
+def consent_grant_dir():
+    """The directory of the merge-consent grant file (a fixed path under the passwd home, never
+    $HOME), or None when the hook module cannot be imported from this checkout."""
+    hooks = os.path.join(os.path.dirname(HERE), "hooks")
+    if hooks not in sys.path:
+        sys.path.insert(0, hooks)
+    try:
+        import merge_consent
+    except ImportError:
+        return None
+    return os.path.dirname(merge_consent.grants_path())
 
 
 def _config_state_dir(env):

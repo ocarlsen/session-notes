@@ -167,17 +167,24 @@ and Codex) records that human prompt in `~/.local/state/session-notes-consent/gr
 (the passwd home of the user and a fixed path: `$HOME`, `SESSION_NOTES_CONFIG` and the configured
 state dir do not move it): repo, PR number, time, the prompt verbatim, the session. A yes counts
 only when the previous reply's final sentence is that ask and no human prompt came after the
-reply (a "no, rebase first" in between voids it); the previous reply is read from the Claude
+reply (a "no, rebase first" in between voids it; a background task's notification or a message from
+another session in between does not, because Claude Code marks those entries with their own
+`origin.kind`, and an entry with any other or no origin counts as the user); the previous reply is read from the Claude
 transcript or the Codex rollout. The first prompt of a session, bus nudges and bcast lines grant
 nothing. The repo comes from the ask itself when it names one (`merge #N in owner/repo?`, and its N
 matches the grant's N), even when that is not the cwd's repo; else the cwd's `origin`; else the
 one `owner/repo` or PR URL the reply names; else the one github checkout under a configured
-scope root. Conflicts grant nothing: an ask naming one repo with a PR URL for another, or a bare
-ask whose PR URL names a repo other than the cwd's. A typed `merge #N` uses the reply's repo only
+scope root. For a bare ask, when the cwd at the yes is no checkout, the repo of the folder the
+session was in when it wrote the ask (the Claude transcript records it) comes right after the
+cwd's. Conflicts grant nothing: an ask naming one repo with a PR URL for another, a bare
+ask whose PR URL names a repo other than the cwd's, and a bare ask with no checkout at all whose
+last paragraph links PRs in two different repos. A typed `merge #N` uses the reply's repo only
 when the reply asked about that same N; otherwise it takes the cwd's repo or scope child. With no
 repo at all, `merge` refuses the grant. Every refusal that teaches the ask also teaches the
 `merge #N in owner/repo?` form. A PR URL for another repo in the reply's last paragraph grants nothing from a typed
-prompt either (from a scope root, one bare `owner/repo` for another repo there grants nothing too).
+prompt either (from a scope root, any bare `owner/repo` token for another repo there grants nothing
+too; dates like `11/28`, `and/or` and file paths like `bin/wt.py` are not repo names and are ignored, but a name
+ending in `.js` or `.ts` still counts as a repo).
 A yes to a named-repo ask drops that session's other live grants for the same PR number in other repos.
 
 `merge` then requires an unexpired (30 minutes), unused grant for that repo and PR, and a newest
@@ -197,6 +204,8 @@ deliberately forges: any process running as the same user can write the grant fi
 interpreter (`python3 -c`, `node -e`, `rsync`, a variable-built path) and `checkout_guard` is a
 command parser, not a sandbox. Known limits, left open on purpose:
 
+- Grouped short flags before the script (`python3 -BWignore -c ...`, `-Bmmodule`) are not parsed:
+  only a flag standing alone or `-W`/`-X` with its value is. The same spellings pass on `main`.
 - The hook-run check judges one command segment at a time and parses no wrapper. Not seen: copy
   the hook, then run the copy (`cp hooks/merge_consent.py /tmp/x.py && python3 /tmp/x.py`), a
   hook piped or redirected in (`python3 < hook`, `echo ... | python3`), `sh <launcher> hook merge_consent`, and a launcher held
@@ -429,7 +438,8 @@ not seen. Also not caught: `rsync`, `git checkout --`, `patch`, `sort -o`, `spon
 (`shared/`, `claude/`, `codex/`, `live/`; the table is in `docs/codex.md`). It is one fixed path with no
 environment lookup, outside both agents' homes, so uninstalling either agent leaves the other's state and
 the shared bus in place. Codex's `writable_roots` are exactly `<home>/codex` and `<home>/live`: `shared/` is
-never writable from a Codex sandbox. `bin/state_home.py`:
+never writable from a Codex sandbox, and neither is the merge-consent grant directory: a `live.path`
+whose folder is, or contains, `~/.local/state/session-notes-consent` is refused and the default roots are used. `bin/state_home.py`:
 
 | Command | What it does |
 | --- | --- |
