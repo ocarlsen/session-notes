@@ -87,6 +87,10 @@ KEEP_NEW_DIRS = ("pane_state", "time-sense", "primed", "turn")
 JOB = "bus-nudge"
 # Written when a migration completes: from then on the old default dirs are only ever reported.
 MARKER = ".state-home-migrated"
+# `launchctl bootout` returns before the old bus_nudge has exited and dropped its flock: wait this
+# long (polling every LOCK_POLL seconds) for the lock before the blockers look at it.
+LOCK_WAIT = 10.0
+LOCK_POLL = 0.2
 
 
 class StateError(Exception):
@@ -550,6 +554,24 @@ def _flock_held(path):
         fh.close()
 
 
+def _bus_locks(pl):
+    """The bus_nudge.lock files that exist under the plan's sources and the shared dir."""
+    src = pl["sources"]
+    dirs = list(src["claude"]) + list(src["leftovers"]) + [layout(src["home"])["shared"]]
+    return [p for p in (os.path.join(d, "bus_nudge.lock") for d in dirs) if os.path.exists(p)]
+
+
+def wait_for_bus_lock(pl, timeout=LOCK_WAIT, poll=LOCK_POLL, sleep=time.sleep, clock=time.monotonic):
+    """Poll (never writing) until no bus_nudge.lock is held. True when released, False at the timeout."""
+    locks = [os.path.realpath(p) for p in _bus_locks(pl)]
+    end = clock() + timeout
+    while any(_flock_held(p) for p in locks):
+        if clock() >= end:
+            return False
+        sleep(poll)
+    return True
+
+
 def blockers(pl, fix_roots=False, rs=None, codex_dir=None, now=None):
     """Reasons a migration must not run now, from the plan's sources (old paths) and the home."""
     import reflect_lock
@@ -733,7 +755,7 @@ def _launchctl(run, *args):
 
 
 def migrate(env=None, dry_run=False, out=None, run=subprocess.run, platform=None, user_home=None,
-            fix_roots=False, codex_dir=None):
+            fix_roots=False, codex_dir=None, sleep=time.sleep, clock=time.monotonic):
     out = out or sys.stdout
     env = os.environ if env is None else env
     pl = plan(env, codex_dir)
@@ -794,6 +816,8 @@ def migrate(env=None, dry_run=False, out=None, run=subprocess.run, platform=None
                 out.write("refused, nothing changed: could not stop the bus-nudge job (launchctl bootout"
                           " exit %d: %s)\n" % (r.returncode, (r.stderr or "").strip()))
                 return 1
+            if not wait_for_bus_lock(pl, sleep=sleep, clock=clock):
+                out.write("note: the old bus_nudge loop still held its lock %ds after bootout\n" % LOCK_WAIT)
     try:
         rc = _run(pl, rs, env, codex_dir, fix_roots, out)
     except (notes_config.ConfigError, StateError, OSError, ValueError) as exc:
@@ -845,6 +869,7 @@ def _run(pl, rs, env, codex_dir, fix_roots, out):
     out.write("verified: nothing in the state home resolves under an agent home, and no Codex writable"
               " root contains shared/\n")
     if src["after_default"]:
+        os.makedirs(src["home"], exist_ok=True)
         with open(os.path.join(src["home"], MARKER), "w") as fh:
             fh.write("1\n")
     return 0

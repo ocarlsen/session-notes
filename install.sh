@@ -302,6 +302,16 @@ set = { SESSION_NOTES = "$REPO", SESSION_NOTES_AGENT = "codex" }
 writable_roots = ["$STATE_CODEX", "$LIVE_DIR"]
 TOML
 )
+  # The state home was not moved: the roots follow it, so a new config gets no writable_roots yet.
+  if [ "$STATE_OK" = 0 ]; then
+    CODEX_TOML=$(cat <<TOML
+
+# session-notes: the skills find the tools through these.
+[shell_environment_policy]
+set = { SESSION_NOTES = "$REPO", SESSION_NOTES_AGENT = "codex" }
+TOML
+)
+  fi
   HJ="$CODEX_DIR/hooks.json" CT="$CODEX_DIR/config.toml"
   echo
   CH="$REPO/bin/codex_hooks.py"
@@ -363,7 +373,7 @@ TOML
       if [ -e "$CT" ]; then cp "$CT" "$CT.bak-session-notes"; fi
       printf '%s\n' "$CODEX_TOML" >> "$CT"; echo "appended to $(tilde "$CT")"
       # Only now: a writable root must exist before the sandbox can write under it.
-      mkdir -p "$STATE_CODEX" "$LIVE_DIR"
+      [ "$STATE_OK" = 0 ] || mkdir -p "$STATE_CODEX" "$LIVE_DIR"
     else
       echo "Skipped config.toml."
     fi
@@ -396,7 +406,11 @@ TOML
     fi
   else
     echo "Add to $(tilde "$CT") by hand, merging into any table of the same name:"; echo "$CODEX_TOML"
-    echo "Then create those directories (a writable root must exist): mkdir -p $(tilde "$STATE_CODEX") $(tilde "$LIVE_DIR")"
+    if [ "$STATE_OK" = 0 ]; then
+      echo "writable_roots left out: the state home was not moved (see above), and the roots follow it."
+    else
+      echo "Then create those directories (a writable root must exist): mkdir -p $(tilde "$STATE_CODEX") $(tilde "$LIVE_DIR")"
+    fi
   fi
   # The desktop app ignores writable_roots, so each write to the store is an approval prompt.
   # Saves go through one fixed command line; this rule approves exactly that line, nothing else.

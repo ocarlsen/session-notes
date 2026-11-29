@@ -817,6 +817,87 @@ def test_codex_save(tmp):
         shutil.rmtree(queue, ignore_errors=True)
 
 
+def test_lock_wait(tmp):
+    """migrate waits (injected clock and sleep, stubbed launchctl) for the bootout'd loop to drop its flock."""
+    import fcntl
+    import io
+    sys.path.insert(0, os.path.join(ROOT, "bin"))
+    import state_home
+    def setup(name):
+        b = Box(tmp, name)
+        b.upgrade_layout()
+        write(os.path.join(b.home, "Library", "LaunchAgents", "com.session-notes.bus-nudge.plist"), "stale\n")
+        return b
+    def drive(b, release_after):
+        """Hold the flock; release it on the Nth sleep (None = never). Returns rc, output, calls, sleeps."""
+        lock = os.path.join(b.state, "bus_nudge.lock")
+        fh = open(lock, "r")
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        calls, sleeps, now = [], [], [0.0]
+        def run(cmd, **kw):
+            calls.append(cmd[1])
+            class R:
+                returncode = 0
+                stdout = stderr = ""
+            return R()
+        def sleep(d):
+            sleeps.append(d)
+            now[0] += d
+            if release_after is not None and len(sleeps) >= release_after:
+                fcntl.flock(fh, fcntl.LOCK_UN)
+        out = io.StringIO()
+        old = {k: os.environ.get(k) for k in b.env}
+        os.environ.update(b.env)
+        try:
+            rc = state_home.migrate(env=dict(b.env), out=out, run=run, platform="darwin", user_home=b.home,
+                                    sleep=sleep, clock=lambda: now[0])
+        finally:
+            fh.close()
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        return rc, out.getvalue(), calls, sleeps
+    b = setup("lockwait-released")
+    rc, out, calls, sleeps = drive(b, 3)
+    check("lock wait: a lock released after 3 polls lets the migration run, bootstrap last",
+          rc == 0 and len(sleeps) == 3 and calls == ["print", "bootout", "bootstrap"]
+          and os.path.exists(os.path.join(b.sh, "shared", "bus_nudge.lock")), "%s %s\n%s" % (sleeps, calls, out))
+    b = setup("lockwait-never")
+    d0 = digest(b.state)
+    rc, out, calls, sleeps = drive(b, None)
+    check("lock wait: a lock never released refuses with a clear message, moves nothing, still bootstraps",
+          rc != 0 and "the bus_nudge loop is running" in out and "still held its lock" in out
+          and calls == ["print", "bootout", "bootstrap"] and abs(sum(sleeps) - state_home.LOCK_WAIT) < 1
+          and digest(b.state) == d0, "%s %s\n%s" % (sum(sleeps), calls, out))
+
+
+def test_marker_without_state_home(tmp):
+    """Config-only machine: no state dirs at all, only the legacy state_dir key. The marker write must work."""
+    b = Box(tmp, "marker-no-dir")
+    with open(b.cfg, "w") as fh:
+        fh.write('[time]\nstale_after_minutes = 7\n[paths]\nstate_dir = "%s"\n' % os.path.join(b.claude, "state"))
+    check("marker fixture: the state home does not exist", not os.path.exists(b.sh))
+    rc, out = b.run("migrate")
+    check("marker: migrate creates the state home and writes the marker",
+          rc == 0 and os.path.isfile(os.path.join(b.sh, ".state-home-migrated")), out)
+
+
+def test_install_state_not_moved(tmp):
+    """install.sh --codex --dry-run, no config.toml, the state home plan refuses: no writable_roots, no mkdir hint."""
+    b = Box(tmp, "install-nomove")
+    with open(b.cfg, "w") as fh:
+        fh.write("[paths]\nstate_dir = 5\n")   # the plan refuses: STATE_OK=0 with no config.toml table
+    repo = copy_repo(tmp)
+    r = subprocess.run(["sh", "install.sh", "--codex", "--dry-run"], cwd=repo, env=b.env, capture_output=True,
+                       text=True, timeout=120, stdin=subprocess.DEVNULL)
+    out = r.stdout + r.stderr
+    check("install no-table roots: state home not moved -> no writable_roots text, no mkdir hint, says why",
+          r.returncode == 0 and "writable_roots =" not in out and "a writable root must exist" not in out
+          and "writable_roots left out" in out and "shell_environment_policy" in out, out[-900:])
+
+
 def main():
     tmp = os.path.realpath(tempfile.mkdtemp(prefix="sn-state-home-"))
     try:
@@ -829,7 +910,8 @@ def main():
         for t in (test_fresh, test_upgrade, test_default_layout_upgrade, test_refusals, test_launchd,
                   test_merge, test_conflict_and_leftovers, test_live_file_note, test_exposure,
                   test_explicit_state_dir, test_launchctl_failures, test_config_edit_before_move,
-                  test_seen_merge, test_owner_shaped_roots, test_writable_roots, test_install, test_codex_save):
+                  test_seen_merge, test_owner_shaped_roots, test_writable_roots, test_install, test_codex_save, test_lock_wait, test_marker_without_state_home,
+                  test_install_state_not_moved):
             t(tmp)
         test_canary_text()
         return 1 if FAILS else 0
