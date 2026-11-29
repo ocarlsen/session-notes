@@ -417,6 +417,11 @@ def ff_main(main, default):
         return "main checkout not fast-forwarded: it is on %r, not %r" % (cur, default)
     if is_dirty(main):
         return "main checkout not fast-forwarded: it has uncommitted changes"
+    # Fetch again: the merge just landed on the remote, so the origin ref fetched before it is stale.
+    f = git(main, "fetch", "origin", default, check=False)
+    if f.returncode != 0:
+        return "main checkout not fast-forwarded: git fetch origin %s failed: %s" % (
+            default, (f.stderr or f.stdout).strip())
     before = gout(main, "rev-parse", "HEAD")
     r = git(main, "merge", "--ff-only", "origin/" + default, check=False)
     if r.returncode != 0:
@@ -1283,6 +1288,21 @@ def selftest():
         check("merge pins the gated head with --match-head-commit",
               any(e["argv"][:2] == ["pr", "merge"] and e["argv"][e["argv"].index("--match-head-commit") + 1] == rw_sha
                   for e in log()))
+        os.remove(os.path.join(stubdir, "merge_hook"))
+
+        # #135: the merge lands on the remote's default branch; the main checkout must end at it
+        fw, fw_sha = pushed_wt("ffwt")
+        setup_gate([cm("me", verdict_line(APPROVE, fw_sha), "2026-01-02T00:00:00Z", 2)],
+                   v=dict(view, headRefOid=fw_sha))
+        clone = os.path.join(T, "squash-clone")
+        canned("merge_hook", "git clone -q -b main %s %s && git -C %s "
+                             "commit -q --no-verify --allow-empty -m squash && git -C %s push -q origin HEAD:main"
+               % tuple(shlex.quote(x) for x in (os.path.join(T, "proj.git"), clone, clone, clone)))
+        rc, out, err = wt(fw, "merge")
+        tip = g(os.path.join(T, "proj.git"), "rev-parse", "main")
+        check("#135: merge fetches after the merge and fast-forwards the main checkout to the new tip",
+              rc == 0 and g(R, "rev-parse", "HEAD") == tip and "fast-forwarded to origin/main" in out
+              and "already up to date" not in out, (rc, out, err, tip, g(R, "rev-parse", "HEAD")))
         os.remove(os.path.join(stubdir, "merge_hook"))
 
         # B2: detached HEAD with unpushed commits
