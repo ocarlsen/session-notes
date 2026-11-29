@@ -83,8 +83,10 @@ REPLACEABLE = ("session_panes.json", "last-check.json", "bus_nudge.lock", "refle
                "reflect.lock.breaking", "live-context.md.lock")
 # One small per-pane or per-session record per file: the same name in both places means the new
 # one is current. (errors/ files are append-only traces and merge like ledgers.)
-KEEP_NEW_DIRS = ("pane_state", "time-sense", "seen", "primed", "turn")
+KEEP_NEW_DIRS = ("pane_state", "time-sense", "primed", "turn")
 JOB = "bus-nudge"
+# Written when a migration completes: from then on the old default dirs are only ever reported.
+MARKER = ".state-home-migrated"
 
 
 class StateError(Exception):
@@ -111,10 +113,13 @@ def _codex_cfg(env, codex_dir=None):
     return cfg
 
 
-def roots(codex_dir=None, env=None, assume_default=False):
-    """The two Codex writable roots: the resolved Codex state dir (<home>/codex unless an explicit
-    state_dir keeps it under codex_home; `assume_default` = as it will be once the config's legacy
-    state_dir is removed) and the live file's directory."""
+def roots(codex_dir=None, env=None, assume_default=None):
+    """The two Codex writable roots, for the layout the config will resolve to once any legacy
+    state_dir is removed (`assume_default`, by default read from the config): <home>/codex, or
+    the resolved Codex state dir when a custom explicit state_dir keeps it under codex_home; and
+    the live file's directory."""
+    if assume_default is None:
+        assume_default = sources(env, codex_dir)["after_default"]
     cfg = _codex_cfg(env, codex_dir)
     lay = layout(cfg["paths"]["state_home"])
     state = lay["codex"] if assume_default else cfg["paths"]["state_dir"]
@@ -167,9 +172,13 @@ def sources(env=None, codex_dir=None):
             notes.append("paths.state_dir = %s is an explicit location outside every agent home;"
                          " left alone (remove it from the config to use %s)" % (explicit, home))
     after_default = raw is None or legacy_value is not None
-    if raw is None:
+    migrated = os.path.exists(os.path.join(home, MARKER))
+    if raw is None and not migrated:
         claude = defaults
         leftovers = []
+    elif raw is None:
+        claude = []
+        leftovers = defaults
     elif legacy_value is not None:
         claude = [explicit]
         leftovers = [d for d in defaults if _norm(d) != _norm(explicit)]
@@ -179,8 +188,8 @@ def sources(env=None, codex_dir=None):
     for d in leftovers:
         names = _has_names(d)
         if names:
-            notes.append("%s still holds %s from an older layout; paths.state_dir is set, so it is"
-                         " reported, not migrated" % (d, ", ".join(names)))
+            notes.append("%s still holds %s from an older layout; it was not the live state dir, so it is"
+                         " reported, never migrated" % (d, ", ".join(names)))
     codex = [os.path.join(codex_home, "session-notes", "state")] if after_default else []
     live = []
     if _norm(cfg["live"]["path"]) == _norm(os.path.join(layout(home)["live"], "live-context.md")):
@@ -231,6 +240,9 @@ def _merge(s, d, ops, conflicts):
     name = os.path.basename(d)
     if _same_bytes(s, d):
         ops.append(("drop", s, "identical to " + d))
+    elif os.path.basename(os.path.dirname(d)) == "seen" and not name.endswith(".lock"):
+        # the per-session delivery ledger ("<msg id> <offers>"): losing the old one re-delivers mail
+        ops.append(("seenmerge", s, d))
     elif name in LEDGERS or os.path.basename(os.path.dirname(d)) == "errors":
         have = set(_lines(d))
         extra = [ln for ln in _lines(s) if ln not in have]
@@ -436,7 +448,7 @@ def _containing(rs, shared):
     return [r for r in rs if notes_config._under(shared, os.path.expanduser(r))]
 
 
-def roots_status(env=None, codex_dir=None, assume_default=False, config=None):
+def roots_status(env=None, codex_dir=None, assume_default=None, config=None):
     """What the Codex config.toml says about writable roots, against the shared dir:
     {"config", "text", "new", "status", "managed", "legacy", "exposed" (roots that contain shared/
     now), "unfixable" (those still containing it after the managed rewrite: the user's own),
@@ -445,10 +457,12 @@ def roots_status(env=None, codex_dir=None, assume_default=False, config=None):
     lay = layout(cfg["paths"]["state_home"])
     codex_home = cfg["agent"]["codex_home"]
     path = config or os.path.join(codex_home, "config.toml")
+    if assume_default is None:
+        assume_default = sources(env, codex_dir)["after_default"]
     managed = roots(codex_dir, env, assume_default)
-    # shared/ as the config WILL resolve it: a legacy explicit state_dir is about to be removed, so
-    # the roots are checked against <home>/shared, not against the old dir it still names
-    future = assume_default or sources(env, codex_dir)["after_default"]
+    # Everything is judged as the config WILL resolve: a legacy explicit state_dir is about to be
+    # removed, so the managed roots and the shared/ check use <home>/codex and <home>/shared
+    future = assume_default
     legacy = [r for r in (os.path.join(codex_home, "session-notes"), lay["home"])
               if _norm(r) not in {_norm(m) for m in managed}]
     shared = lay["shared"] if future else cfg["paths"]["shared_state_dir"]
@@ -468,12 +482,16 @@ def roots_status(env=None, codex_dir=None, assume_default=False, config=None):
     return res
 
 
-def _fix_hint(codex_dir):
-    return "python3 %s codex-roots%s --apply" % (os.path.join(HERE, "state_home.py"),
-                                                 " --codex-dir %s" % codex_dir if codex_dir else "")
+def _fix_hint(codex_dir, migrating=False):
+    """The command that repairs an exposing root: while a legacy state_dir is still to be
+    migrated, `migrate --fix-roots` (it fixes the roots and moves the state together); after that,
+    `codex-roots --apply`."""
+    sub = "migrate --fix-roots" if migrating else "codex-roots --apply"
+    return "python3 %s %s%s" % (os.path.join(HERE, "state_home.py"), sub,
+                                " --codex-dir %s" % codex_dir if codex_dir else "")
 
 
-def codex_roots(config, codex_dir, apply=False, out=None, env=None, assume_default=False):
+def codex_roots(config, codex_dir, apply=False, out=None, env=None, assume_default=None):
     out = out or sys.stdout
     st = roots_status(env, codex_dir, assume_default, config)
     if st["status"] == "no-file":
@@ -586,8 +604,8 @@ def blockers(pl, fix_roots=False, rs=None, codex_dir=None, now=None):
         fixable = [r for r in rs["exposed"] if r not in rs["unfixable"]]
         for r in fixable:
             out.append("the Codex writable root %s contains %s (a sandboxed Codex could write the bus);"
-                       " run `%s` first, or migrate with --fix-roots"
-                       % (json.dumps(r), rs["shared"], _fix_hint(codex_dir)))
+                       " run `%s`"
+                       % (json.dumps(r), rs["shared"], _fix_hint(codex_dir, migrating=True)))
     return out
 
 
@@ -630,6 +648,8 @@ def _apply(op):
                 fh.write(b"\n")
             fh.write(("\n".join(extra) + "\n" if extra else "").encode("utf-8", "surrogateescape"))
         os.unlink(op[1])
+    elif kind == "seenmerge":
+        _merge_seen(op[1], op[2])
     elif kind == "rmdir":
         try:
             os.rmdir(op[1])
@@ -637,11 +657,41 @@ def _apply(op):
             pass
 
 
+def _read_seen(path):
+    """{msg id: offers} from a seen ledger; a bare id line is the old boolean format and reads as
+    fully delivered (session_bus._ledger's rule)."""
+    from session_bus import DELIVERIES
+    out = {}
+    with open(path, encoding="utf-8", errors="surrogateescape") as fh:
+        for line in fh:
+            parts = line.split()
+            if parts:
+                out[parts[0]] = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else DELIVERIES
+    return out
+
+
+def _merge_seen(src, dst):
+    import fcntl as _f
+    import tempfile
+    with open(dst + ".lock", "w") as lock:
+        _f.flock(lock, _f.LOCK_EX)
+        led = _read_seen(dst)
+        for i, c in _read_seen(src).items():
+            led[i] = max(led.get(i, 0), c)
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(dst), prefix=".seen_", suffix=".tmp")
+        with os.fdopen(fd, "w") as fh:
+            fh.write("\n".join("%s %d" % (i, c) for i, c in sorted(led.items())) + "\n")
+        os.replace(tmp, dst)
+    os.unlink(src)
+
+
 def _describe(op):
     kind = op[0]
     if kind == "move":
         extra = "  (real target of the link %s)" % op[1] if op[1] != op[2] else ""
         return "move %s -> %s%s" % (op[2], op[3], extra)
+    if kind == "seenmerge":
+        return "merge the delivery ledger %s into %s (union of ids, the higher offer count each)" % (op[1], op[2])
     if kind == "append":
         return "merge %s into %s (append %d line%s it lacks, in order)" % (
             op[1], op[2], op[3], "" if op[3] == 1 else "s")
@@ -673,7 +723,8 @@ def verify(env=None, codex_dir=None):
     for r in rs["exposed"]:
         problems.append("the Codex writable root %s in %s contains %s, so a sandboxed Codex could write"
                         " the bus and the pane registry; fix: %s (a root of your own: remove it by hand)"
-                        % (json.dumps(r), rs["config"], rs["shared"], _fix_hint(codex_dir)))
+                        % (json.dumps(r), rs["config"], rs["shared"],
+                           _fix_hint(codex_dir, migrating=sources(env, codex_dir)["config"][1] is not None)))
     return problems
 
 
@@ -731,6 +782,8 @@ def migrate(env=None, dry_run=False, out=None, run=subprocess.run, platform=None
     if dry_run:
         for b in blocked:
             out.write("would refuse: %s\n" % b)
+        if rs["exposed"] and fix_roots and not blocked:
+            codex_roots(rs["config"], codex_dir, apply=False, out=out, env=env, assume_default=src["after_default"])
         return 0
     loaded = False
     if on_mac:
@@ -791,6 +844,9 @@ def _run(pl, rs, env, codex_dir, fix_roots, out):
         return 1
     out.write("verified: nothing in the state home resolves under an agent home, and no Codex writable"
               " root contains shared/\n")
+    if src["after_default"]:
+        with open(os.path.join(src["home"], MARKER), "w") as fh:
+            fh.write("1\n")
     return 0
 
 
@@ -800,6 +856,7 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("plan")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--fix-roots", action="store_true")
     p.add_argument("--codex-dir")
     p = sub.add_parser("migrate")
     p.add_argument("--dry-run", action="store_true")
@@ -821,7 +878,7 @@ def main(argv=None):
                 print(json.dumps({"ops": pl["ops"], "conflicts": pl["conflicts"],
                                   "blockers": blockers(pl, codex_dir=a.codex_dir)}, indent=2))
                 return 0
-            return migrate(dry_run=True, codex_dir=a.codex_dir)
+            return migrate(dry_run=True, fix_roots=a.fix_roots, codex_dir=a.codex_dir)
         if a.cmd == "migrate":
             return migrate(dry_run=a.dry_run, fix_roots=a.fix_roots, codex_dir=a.codex_dir)
         if a.cmd == "verify":

@@ -188,7 +188,7 @@ offer_state_home() {
   [ "$CODEX" = 1 ] && SH_FLAGS="$SH_FLAGS --fix-roots"
   STATE_OK=1   # 0 = the state home was not moved: the writable_roots step below then stays out of it
   echo
-  if ! PLAN=$(python3 "$REPO/bin/state_home.py" plan --codex-dir "$SH_DIR" 2>&1); then
+  if ! PLAN=$(python3 "$REPO/bin/state_home.py" plan --codex-dir "$SH_DIR" $([ "$CODEX" = 1 ] && echo --fix-roots) 2>&1); then
     echo "State home: skipped"; echo "$PLAN"; STATE_OK=0; return 0
   fi
   echo "State home (~/.local/state/session-notes):"

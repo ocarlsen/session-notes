@@ -163,6 +163,7 @@ EXPECTED_NEW = {
     "claude/review/o-r-1/prompt.md", "claude/time-sense/sess1", "claude/errors/e.txt",
     "codex/review/o-r-2/prompt.md", "codex/time-sense/thr1", "codex/errors/c.txt",
     "live/live-context.md", "live/live-context.md.lock",
+    ".state-home-migrated",
 }
 
 
@@ -419,6 +420,12 @@ def test_conflict_and_leftovers(tmp):
     check("leftovers: an explicit state_dir is migrated; the default dir's leftovers are reported, untouched",
           rc == 0 and "note: " + left in out and "still holds" in out and digest(left) == dl
           and EXPECTED_NEW <= files_under(b2.sh), out)
+    d2 = digest(b2.root)
+    b2.calls and os.path.exists(b2.calls) and os.unlink(b2.calls)
+    rc, out = b2.run("migrate")
+    check("leftovers: a SECOND run is a no-op: it still reports them but never claims them (tree identical, "
+          "no launchctl call)", rc == 0 and "nothing to migrate" in out and "note: " + left in out
+          and digest(b2.root) == d2 and b2.launchctl_calls() == [], out)
 
 
 def test_live_file_note(tmp):
@@ -444,11 +451,11 @@ def test_exposure(tmp):
     ct = codex_cfg(b, ["/work/mine", os.path.join(b.codex, "session-notes"), b.sh])
     rc, vout = b.run("verify")
     check("exposure: verify fails on a root that contains shared/ and names the fix",
-          rc != 0 and b.sh in vout and "codex-roots" in vout, vout)
+          rc != 0 and b.sh in vout and "migrate --fix-roots" in vout, vout)
     d0 = digest(b.root)
     rc, out = b.run("migrate")
-    check("exposure: migrate alone refuses, names `codex-roots --apply` and --fix-roots, tree unchanged",
-          rc != 0 and "codex-roots" in out and "--fix-roots" in out and digest(b.root) == d0, out)
+    check("exposure: migrate alone refuses and names `migrate --fix-roots` (not codex-roots as a first step), tree unchanged",
+          rc != 0 and "migrate --fix-roots" in out and "codex-roots --apply" not in out and digest(b.root) == d0, out)
     rc, out = b.run("migrate", "--dry-run")
     check("exposure: --dry-run says it would refuse", rc == 0 and "would refuse" in out and digest(b.root) == d0, out)
     rc, out = b.run("migrate", "--fix-roots")
@@ -568,6 +575,105 @@ def test_canary_text():
     sh = open(os.path.join(ROOT, "tests", "run_selftests.sh")).read()
     check("canary: the state-home block exempts codex/time-sense and the review dirs (live hooks write them)",
           all(x in sh for x in ('$SH/codex/time-sense/*', '$SH/claude/review/*', '$SH/codex/review/*')))
+
+
+
+def test_seen_merge(tmp):
+    """Round 3, finding 1: a delivery ledger merges with the higher offer count per id."""
+    b = Box(tmp, "seen")
+    b.upgrade_layout(explicit=False)
+    old_bus = os.path.join(b.state, "session-bus", "bus.jsonl")
+    old_seen = os.path.join(b.state, "session-bus", "seen")
+    code = ("import os, sys, time\nsys.path.insert(0, sys.argv[1]); import session_bus as sb\n"
+            "mode = sys.argv[2]\nnow = time.time()\n"
+            "if mode == 'old':\n"
+            "    sb.append({'id': 'm1', 'from': 'x', 'to': '174', 'text': 'one', 'ts': now}, sys.argv[3])\n"
+            "    for _ in range(sb.DELIVERIES): sb.record_offer('174', ['m1'], sys.argv[4], sys.argv[3])\n"
+            "elif mode == 'new':\n"
+            "    sb.append({'id': 'm2', 'from': 'x', 'to': '174', 'text': 'two', 'ts': now})\n"
+            "    sb.record_offer('174', ['m2'])\n"
+            "else:\n"
+            "    print(' '.join(sorted(m['id'] for m in sb.undelivered('174'))))\n")
+
+    def drive(*args):
+        r = subprocess.run([sys.executable, "-c", code, os.path.join(ROOT, "bin")] + list(args), env=b.env,
+                           capture_output=True, text=True, timeout=60, cwd=b.root, stdin=subprocess.DEVNULL)
+        return r.returncode, r.stdout.strip(), r.stderr
+
+    check("seen: setup, m1 offered and retired in the OLD dir", drive("old", old_bus, old_seen)[0] == 0)
+    check("seen: setup, m2 arrives and is read in the NEW dir", drive("new")[0] == 0)
+    rc, out = b.run("migrate")
+    check("seen: migrate exits 0 and merges the ledger (not 'kept the new')",
+          rc == 0 and "delivery ledger" in out and "seen/174 (kept the new" not in out, out)
+    rc, ids, err = drive("undelivered")
+    check("seen: after migrate, session_bus.undelivered does NOT return the already-retired m1 "
+          "(m2, offered once, is still due)", rc == 0 and ids == "m2", "%r %s" % (ids, err))
+
+
+def test_owner_shaped_roots(tmp):
+    """Round 3, finding 2: the printed hint, followed, ends with the right Codex roots."""
+    def fixture(name):
+        b = Box(tmp, name)
+        b.upgrade_layout()  # state_dir = ~/.claude/state, explicit and legacy
+        ct = codex_cfg(b, [os.path.join(b.codex, "session-notes"), b.sh])
+        return b, ct
+
+    def end_state(b, ct):
+        roots_now, _ = read_roots(ct)
+        rc, nout = b.run(script="notes_config.py", extra_env={"SESSION_NOTES_AGENT": "codex"})
+        paths = json.loads(nout)["paths"]
+        sd, shared = paths["state_dir"], paths["shared_state_dir"]
+        inside = lambda p: any(p == r or p.startswith(r.rstrip("/") + "/") for r in roots_now)
+        return roots_now, sd, shared, inside(sd), inside(shared)
+
+    b, ct = fixture("owner-hint")
+    rc, out = b.run("migrate")
+    hint = [ln for ln in out.splitlines() if "run `" in ln]
+    cmd = hint[0].split("run `", 1)[1].rsplit("`", 1)[0].split() if hint else []
+    check("owner roots: the refusal names exactly `migrate --fix-roots`", rc != 0 and cmd[2:4] == ["migrate", "--fix-roots"], out)
+    if cmd[2:3] == ["migrate"]:
+        r = subprocess.run([sys.executable] + cmd[1:], env=b.env, capture_output=True, text=True, timeout=120,
+                           cwd=b.root, stdin=subprocess.DEVNULL)
+        roots_now, sd, shared, sd_in, shared_in = end_state(b, ct)
+        check("owner roots: following the hint ends with Codex's resolved state_dir inside a writable root and shared/ not",
+              r.returncode == 0 and sd == os.path.join(b.sh, "codex") and sd_in and not shared_in, "%s %s %s" % (r.stdout, roots_now, sd))
+    # the other direction: codex-roots --apply BEFORE migrating must also aim at the end layout
+    b2, ct2 = fixture("owner-codexroots")
+    rc, out = b2.run("codex-roots", "--codex-dir", b2.codex, "--apply")
+    roots2, _ = read_roots(ct2)
+    check("owner roots: codex-roots on a legacy explicit state_dir writes the POST-migration roots",
+          rc == 0 and os.path.join(b2.sh, "codex") in roots2 and os.path.join(b2.codex, "session-notes", "state") not in roots2, out + str(roots2))
+    rc, rout = b2.run("roots")
+    check("owner roots: `roots` prints the post-migration roots",
+          rout.split() == [os.path.join(b2.sh, "codex"), os.path.join(b2.sh, "live")], rout)
+    rc, out = b2.run("migrate")
+    roots_now, sd, shared, sd_in, shared_in = end_state(b2, ct2)
+    check("owner roots: codex-roots first, then migrate, still ends right (no stale root kept)",
+          rc == 0 and sd_in and not shared_in, out + str(roots_now))
+    # the preview matches the real run and shows the config.toml rewrite
+    b3, ct3 = fixture("owner-plan")
+    d0 = digest(b3.root)
+    rc, out = b3.run("plan", "--fix-roots")
+    check("owner roots: `plan --fix-roots` previews the config.toml rewrite and does not say it would refuse",
+          rc == 0 and "would refuse" not in out and "writable_roots" in out and os.path.join(b3.sh, "codex") in out
+          and digest(b3.root) == d0, out)
+    rc, out = b3.run("plan")
+    check("owner roots: plain `plan` still says it would refuse", rc == 0 and "would refuse" in out, out)
+    # install.sh --codex --dry-run previews the real end roots
+    repo = copy_repo(tmp)
+    b4, ct4 = fixture("owner-install-dry")
+    d0 = digest(b4.root)
+    r = subprocess.run(["sh", "install.sh", "--codex", "--dry-run"], cwd=repo, env=b4.env, capture_output=True,
+                       text=True, timeout=120, stdin=subprocess.DEVNULL)
+    check("owner roots: install.sh --codex --dry-run previews the end roots (<home>/codex, <home>/live), "
+          "not 'would refuse', and changes nothing",
+          r.returncode == 0 and "would refuse" not in r.stdout and os.path.join(b4.sh, "codex") in r.stdout
+          and digest(b4.root) == d0, r.stdout[-900:])
+    r = subprocess.run(["sh", "install.sh", "--codex", "--yes"], cwd=repo, env=b4.env, capture_output=True,
+                       text=True, timeout=180, stdin=subprocess.DEVNULL)
+    roots_now, sd, shared, sd_in, shared_in = end_state(b4, ct4)
+    check("owner roots: the real install.sh --codex --yes ends with state_dir inside a writable root, shared/ not",
+          r.returncode == 0 and sd == os.path.join(b4.sh, "codex") and sd_in and not shared_in, (r.stdout + r.stderr)[-500:])
 
 
 
@@ -723,7 +829,7 @@ def main():
         for t in (test_fresh, test_upgrade, test_default_layout_upgrade, test_refusals, test_launchd,
                   test_merge, test_conflict_and_leftovers, test_live_file_note, test_exposure,
                   test_explicit_state_dir, test_launchctl_failures, test_config_edit_before_move,
-                  test_writable_roots, test_install, test_codex_save):
+                  test_seen_merge, test_owner_shaped_roots, test_writable_roots, test_install, test_codex_save):
             t(tmp)
         test_canary_text()
         return 1 if FAILS else 0
