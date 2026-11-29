@@ -487,6 +487,7 @@ def scan_roots(real_home):
     j = os.path.join
     roots = [j(real_home, ".claude", n) for n in ("settings.json", "CLAUDE.md", "skills", "session-notes",
                                                     "state", "skill-feedback")]
+    roots.append(j(real_home, ".local", "state", "session-notes"))  # the state home (bus, registry, locks)
     roots += glob.glob(j(real_home, ".claude", "projects", "*", "memory"))
     roots += [j(real_home, ".codex", n) for n in ("hooks.json", "config.toml", "AGENTS.md", "rules",
                                                     "skills", "session-notes")]
@@ -1152,7 +1153,7 @@ def selftest():
               len(fat) == 3 and not ben, str((fat, ben)))
         with open(os.path.join(h, ".claude", "settings.json"), "w") as fh:
             fh.write('{"x":2}')
-        bus = os.path.join(h, ".claude", "session-notes", "state", "session-bus")
+        bus = os.path.join(h, ".local", "state", "session-notes", "shared", "session-bus")
         os.makedirs(bus)
         with open(os.path.join(bus, "bus.jsonl"), "w") as fh:
             fh.write(json.dumps({"from": "x", "text": "sent TOK12345"}) + "\n")
@@ -1867,7 +1868,7 @@ class Live:
         j = lambda *p: os.path.join(self.root, *p)
         self.home, self.bin, self.tmuxd, self.repo, self.work, self.logs = (
             j("home"), j("bin"), j("tmux"), j("repo"), j("work"), j("logs"))
-        self.ghdir = os.path.join(self.home, ".local", "state", "session-notes", "ghstub")
+        self.ghdir = os.path.join(self.home, ".local", "state", "session-notes", "codex", "ghstub")
         self.claude_dir = os.path.join(self.home, ".claude")
         self.codex_dir = os.path.join(self.home, ".codex")
         self.cfg = j("config.toml")
@@ -2342,7 +2343,7 @@ class Live:
         with open(os.path.join(self.bin, "launchctl"), "w") as fh:
             fh.write('#!/bin/sh\necho "$@" >> "%s/launchctl-calls.txt"\nexit 0\n' % self.logs)
         # The gh stub keeps its state (call log, scenario, posted comments) beside itself, in a dir
-        # Codex's workspace-write sandbox may write (install.sh grants the session-notes state dir);
+        # Codex's workspace-write sandbox may write (install.sh grants <state home>/codex and <state home>/live);
         # bin/gh is a symlink to it, which is what WT_GH and PATH name.
         os.makedirs(self.ghdir, exist_ok=True)
         with open(os.path.join(self.ghdir, "gh"), "w") as fh:

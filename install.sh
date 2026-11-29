@@ -181,19 +181,29 @@ offer() {
 # An install over an older layout offers to move it: the plan first, one [y/N], and the mover
 # itself refuses (changing nothing) while a loop, a reflect or a working pane would be disturbed.
 offer_state_home() {
+  # --fix-roots (--codex only): the migration itself rewrites Codex's writable_roots first, so a
+  # root that contains shared/ is never left behind; the Claude install only refuses on one.
+  SH_DIR="${CODEX_DIR:-${CODEX_HOME:-$HOME/.codex}}"
+  SH_FLAGS="--codex-dir $(shq "$SH_DIR")"
+  [ "$CODEX" = 1 ] && SH_FLAGS="$SH_FLAGS --fix-roots"
+  STATE_OK=1   # 0 = the state home was not moved: the writable_roots step below then stays out of it
   echo
-  if ! PLAN=$(python3 "$REPO/bin/state_home.py" plan 2>&1); then
-    echo "State home: skipped"; echo "$PLAN"; return 0
+  if ! PLAN=$(python3 "$REPO/bin/state_home.py" plan --codex-dir "$SH_DIR" 2>&1); then
+    echo "State home: skipped"; echo "$PLAN"; STATE_OK=0; return 0
   fi
   echo "State home (~/.local/state/session-notes):"
   echo "$PLAN"
-  case $PLAN in "nothing to migrate"*) return 0 ;; esac
+  if printf '%s\n' "$PLAN" | grep -q '^nothing to migrate'; then return 0; fi
   if [ "$DRY" = 1 ]; then :
   elif [ "$ASK" = 1 ]; then
     if ask "Move the runtime state into the state home?"; then
-      python3 "$REPO/bin/state_home.py" migrate || echo "Not moved (see above); run it again when that is resolved."
-    else echo "Skipped; the old layout stays until you run: python3 $(shq "$REPO/bin/state_home.py") migrate"; fi
-  else echo "To apply: python3 $(shq "$REPO/bin/state_home.py") migrate"; fi
+      if ! eval "python3 $(shq "$REPO/bin/state_home.py") migrate $SH_FLAGS"; then
+        STATE_OK=0; echo "Not moved (see above); run it again when that is resolved."
+      fi
+    else STATE_OK=0; echo "Skipped; the old layout stays until you run: python3 $(shq "$REPO/bin/state_home.py") migrate $SH_FLAGS"; fi
+  else
+    STATE_OK=0; echo "To apply: python3 $(shq "$REPO/bin/state_home.py") migrate $SH_FLAGS"
+  fi
 }
 
 # Background jobs as macOS LaunchAgents (bin/launch_agents.py), one [y/N] each:
@@ -357,6 +367,8 @@ TOML
     else
       echo "Skipped config.toml."
     fi
+  elif grep -q '^\[sandbox_workspace_write\]' "$CT" 2>/dev/null && [ "$STATE_OK" = 0 ]; then
+    echo "writable_roots left as they are: the state home was not moved (see above), and the roots follow it."
   elif grep -q '^\[sandbox_workspace_write\]' "$CT" 2>/dev/null; then
     # The table exists: rewrite only the managed writable_roots entries, keep yours.
     if ! RO=$(python3 "$REPO/bin/state_home.py" codex-roots --codex-dir "$CODEX_DIR" --config "$CT" 2>&1); then
@@ -368,7 +380,10 @@ TOML
         *)
           if [ "$ASK" = 1 ]; then
             if ask "Update writable_roots (keeping a .bak-session-notes copy)?"; then
-              python3 "$REPO/bin/state_home.py" codex-roots --codex-dir "$CODEX_DIR" --config "$CT" --apply | tail -n 1
+              if python3 "$REPO/bin/state_home.py" codex-roots --codex-dir "$CODEX_DIR" --config "$CT" --apply > "$CT.roots-out" 2>&1; then
+                tail -n 1 "$CT.roots-out"
+              else cat "$CT.roots-out"; echo "writable_roots NOT updated (see above)."; fi
+              command rm -f "$CT.roots-out"
             else echo "Skipped writable_roots."; fi
           else
             echo "To apply: python3 $(shq "$REPO/bin/state_home.py") codex-roots --codex-dir $(shq "$CODEX_DIR") --apply"

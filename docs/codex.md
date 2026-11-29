@@ -74,8 +74,12 @@ It asks `[y/N]` before each step:
 4. Append two tables to `~/.codex/config.toml` (keeping a `.bak-session-notes`
    copy). `shell_environment_policy.set` gives the skills `SESSION_NOTES` and
    `SESSION_NOTES_AGENT`. `sandbox_workspace_write.writable_roots` lets
-   `$reflect` write `~/.codex/session-notes` from the CLI's default sandbox.
-   If either table already exists, the text is printed instead.
+   `$reflect` write its state (`~/.local/state/session-notes/codex`) and the live file
+   (`.../live`) from the CLI's default sandbox, and never the shared dir. If the
+   `[sandbox_workspace_write]` table already exists, only those two managed entries are
+   rewritten (preview and `[y/N]` first; the old session-notes entries go, yours stay); a root
+   of your own that contains `shared/` is refused and named, never edited. If
+   `[shell_environment_policy]` is missing, its text is printed.
 5. Write a marked block (`<!-- session-notes:begin ... -->` to
    `<!-- session-notes:end -->`) into `~/.codex/AGENTS.md`, rewritten on every
    install so an older install gets the newer sections too. It holds

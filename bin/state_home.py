@@ -13,12 +13,15 @@ The home is ~/.local/state/session-notes (notes_config.STATE_HOME, a fixed path)
 Removing either agent then cannot take shared state with it. Memory stores are not state and do
 not move here.
 
-    python3 state_home.py plan [--json]            what a migration would move (changes nothing)
-    python3 state_home.py migrate [--dry-run]      move an older layout into the home
-    python3 state_home.py verify                   check the home (nothing resolves into an agent home)
-    python3 state_home.py roots --codex-dir DIR    the two Codex writable roots, one per line
-    python3 state_home.py codex-roots --codex-dir DIR [--config FILE] [--apply]
+    python3 state_home.py plan [--json]            what a migration would do (changes nothing)
+    python3 state_home.py migrate [--dry-run] [--fix-roots]
+                                                    move an older layout into the home
+    python3 state_home.py verify                   nothing resolves into an agent home, and no
+                                                    Codex writable root contains shared/
+    python3 state_home.py roots                    the two Codex writable roots, one per line
+    python3 state_home.py codex-roots [--config FILE] [--apply]
                                                     preview (or apply) the managed writable_roots
+    (plan, migrate, verify, roots and codex-roots take --codex-dir DIR, default agent.codex_home)
 
 MIGRATION moves by an ALLOWLIST of session-notes file names, never whole directories: a Claude
 state dir also holds files that are not ours. A symlink at an old path is followed and the REAL
@@ -26,14 +29,32 @@ target moves; the link itself is removed. No compatibility links are left behind
 replaces files with os.replace, which would fork a link from its target). Old directories stay
 in place, empty of the moved files, so a second run has nothing to do.
 
-It REFUSES (exit 1, saying why, changing nothing) only when the bus_nudge lock is held, a
-non-stale reflect.lock exists in either agent's state, or a pane is "working". Undelivered or
-staged bus mail is carried over, not a reason to refuse.
+A destination that already exists is MERGED, entry by entry, because ordinary use creates it
+between a pull and the migration (a hook writes shared/pane_state, a note creates live/): per-file
+directories (pane_state, time-sense, review, errors, session-bus) merge their entries; the append
+only ledgers (bus.jsonl, bcast.jsonl, session_peers_log.jsonl, live-context.md) get the old
+file's missing lines appended in order; state files that are rebuilt anyway (session_panes.json,
+last-check.json, locks) keep the new one. Two files of the same name with different content
+that are none of those are a true conflict: migrate refuses and prints the next step.
 
-Order, as `migrate --dry-run` prints it: launchctl bootout of the bus-nudge job, the checks (the
-job is stopped first because it holds the lock), the moves, the config edit (an explicit
-`state_dir` that names an old location is removed so the default applies), verification, then
-the job's plist is rewritten and bootstrapped again. A refusal bootstraps the job back.
+An explicit `paths.state_dir` under an agent home (or the old `.../session-notes/state` pin) is
+legacy: its line is removed from the config so the default applies. Any other explicit location
+is the user's own and is left alone, as is the default dir's leftovers when an explicit dir is
+set: those are reported, never claimed. Codex state moves only when the config will resolve to
+<home>/codex afterwards.
+
+It REFUSES (exit 1, saying why, changing nothing) when the bus_nudge lock is held, a non-stale
+reflect.lock exists in either agent's state, a pane is "working", a true conflict exists, the
+config edit would not apply, or a Codex writable root contains shared/ (a sandboxed Codex could
+then forge the bus). `--fix-roots` (install.sh --codex) rewrites the managed roots first;
+a root of the user's own that contains shared/ is never edited, only named.
+Undelivered or staged bus mail is carried over, not a reason to refuse.
+
+Order, as `migrate --dry-run` prints it: launchctl bootout of the bus-nudge job (only if it is
+loaded; the loop holds the lock), the checks, the roots fix, the moves and merges, the config edit
+(computed before anything moves), verification, then launchctl bootstrap of the job (only if it
+was loaded). The job's plist is not touched: nothing in it names a state path. Every early exit
+bootstraps the job back, and a launchctl failure is reported with a nonzero exit.
 """
 import argparse
 import difflib
@@ -55,6 +76,14 @@ SHARED_NAMES = ("session-bus", "bcast.jsonl", "pane_state", "session_panes.json"
                 "session_peers_log.jsonl", "bus_nudge.lock", "last-check.json")
 AGENT_NAMES = ("reflect.lock", "reflect.lock.breaking", "review", "time-sense", "errors")
 LIVE_NAMES = ("live-context.md", "live-context.md.lock")
+# Same-name files that merge when both exist: append-only ledgers (the old file's lines the new
+# one lacks are appended, in order), and files rebuilt anyway (the new one is kept).
+LEDGERS = ("bus.jsonl", "bcast.jsonl", "session_peers_log.jsonl", "live-context.md")
+REPLACEABLE = ("session_panes.json", "last-check.json", "bus_nudge.lock", "reflect.lock",
+               "reflect.lock.breaking", "live-context.md.lock")
+# One small per-pane or per-session record per file: the same name in both places means the new
+# one is current. (errors/ files are append-only traces and merge like ledgers.)
+KEEP_NEW_DIRS = ("pane_state", "time-sense", "seen", "primed", "turn")
 JOB = "bus-nudge"
 
 
@@ -70,22 +99,33 @@ def layout(home=None):
             "live": os.path.join(home, "live")}
 
 
-def roots(codex_dir=None, env=None):
-    """The two Codex writable roots: <home>/codex and the live file's directory."""
-    env = os.environ if env is None else env
-    cfg = notes_config.load(None, dict(env, SESSION_NOTES_AGENT="codex"))
-    lay = layout(cfg["paths"]["state_home"])
-    out = [lay["codex"], os.path.dirname(cfg["live"]["path"])]
-    for r in out:
-        if notes_config._under(lay["shared"], r):
-            raise StateError("the writable root %s would contain %s, which a sandboxed Codex must "
-                             "not be able to write (the bus and pane registry live there); move "
-                             "live.path out of the state home's root" % (r, lay["shared"]))
-    return out
-
-
 def _norm(p):
     return os.path.normpath(os.path.expanduser(p))
+
+
+def _codex_cfg(env, codex_dir=None):
+    env = dict(os.environ if env is None else env, SESSION_NOTES_AGENT="codex")
+    cfg = notes_config.load(None, env)
+    if codex_dir:
+        cfg["agent"]["codex_home"] = os.path.expanduser(codex_dir)
+    return cfg
+
+
+def roots(codex_dir=None, env=None, assume_default=False):
+    """The two Codex writable roots: the resolved Codex state dir (<home>/codex unless an explicit
+    state_dir keeps it under codex_home; `assume_default` = as it will be once the config's legacy
+    state_dir is removed) and the live file's directory."""
+    cfg = _codex_cfg(env, codex_dir)
+    lay = layout(cfg["paths"]["state_home"])
+    state = lay["codex"] if assume_default else cfg["paths"]["state_dir"]
+    shared = lay["shared"] if assume_default else cfg["paths"]["shared_state_dir"]
+    out = [state, os.path.dirname(cfg["live"]["path"])]
+    for r in out:
+        if notes_config._under(shared, r):
+            raise StateError("the writable root %s would contain %s, which a sandboxed Codex must "
+                             "not be able to write (the bus and pane registry live there); move "
+                             "live.path out of the state home's root" % (r, shared))
+    return out
 
 
 def _config_state_dir(env):
@@ -101,299 +141,187 @@ def _config_state_dir(env):
     return path, None, text
 
 
-def sources(env=None):
-    """What an older layout looks like on this machine: {"claude": [dirs], "codex": [dirs],
-    "live": [dirs], "notes": [lines about explicit settings left alone], "config": (path,
-    legacy state_dir value or None)}."""
+def _has_names(d):
+    return [n for n in SHARED_NAMES + AGENT_NAMES if os.path.lexists(os.path.join(d, n))]
+
+
+def sources(env=None, codex_dir=None):
+    """What an older layout looks like on this machine."""
     env = os.environ if env is None else env
     cfg = notes_config.load(None, env)
     home = cfg["paths"]["state_home"]
     claude_home = cfg["paths"]["claude_home"]
-    codex_home = cfg["agent"]["codex_home"]
+    codex_home = os.path.expanduser(codex_dir) if codex_dir else cfg["agent"]["codex_home"]
     cpath, raw, _ = _config_state_dir(env)
     notes = []
-    claude = [os.path.join(claude_home, "session-notes", "state"),
-              os.path.join(home, "state")]  # the old Codex-only pin
+    defaults = [os.path.join(claude_home, "session-notes", "state"),
+                os.path.join(home, "state")]  # the old default, and the old Codex-only pin
     legacy_value = None
+    explicit = None
     if raw is not None:
-        d = notes_config._abs(raw, os.path.dirname(cpath))
-        if (notes_config._under(d, claude_home) or notes_config._under(d, codex_home)
-                or _norm(d) == _norm(os.path.join(home, "state"))):
-            claude.insert(0, d)
+        explicit = notes_config._abs(raw, os.path.dirname(cpath))
+        if (notes_config._under(explicit, claude_home) or notes_config._under(explicit, codex_home)
+                or _norm(explicit) == _norm(os.path.join(home, "state"))):
             legacy_value = raw
-        elif not notes_config._under(d, home):
+        elif not notes_config._under(explicit, home):
             notes.append("paths.state_dir = %s is an explicit location outside every agent home;"
-                         " left alone (remove it from the config to use %s)" % (d, home))
-    seen, ordered = set(), []
-    for d in claude:
-        if _norm(d) not in seen:
-            seen.add(_norm(d))
-            ordered.append(d)
-    codex = [os.path.join(codex_home, "session-notes", "state")]
+                         " left alone (remove it from the config to use %s)" % (explicit, home))
+    after_default = raw is None or legacy_value is not None
+    if raw is None:
+        claude = defaults
+        leftovers = []
+    elif legacy_value is not None:
+        claude = [explicit]
+        leftovers = [d for d in defaults if _norm(d) != _norm(explicit)]
+    else:
+        claude = []
+        leftovers = defaults
+    for d in leftovers:
+        names = _has_names(d)
+        if names:
+            notes.append("%s still holds %s from an older layout; paths.state_dir is set, so it is"
+                         " reported, not migrated" % (d, ", ".join(names)))
+    codex = [os.path.join(codex_home, "session-notes", "state")] if after_default else []
     live = []
     if _norm(cfg["live"]["path"]) == _norm(os.path.join(layout(home)["live"], "live-context.md")):
         live.append(home)  # the old default: live-context.md at the root of the state home
-    return {"claude": ordered, "codex": codex, "live": live, "notes": notes,
-            "config": (cpath, legacy_value), "home": home,
+    for s in cfg["scopes"]:
+        lf = s.get("live_file")
+        if lf and _norm(os.path.dirname(lf)) == _norm(home):
+            notes.append("scope %s: live_file %s sits in the state home's root, which is not a Codex"
+                         " writable root and is not migrated; move it (for example into %s/live) and"
+                         " update the config" % (s["name"], lf, home))
+    return {"claude": claude, "leftovers": leftovers, "codex": codex, "live": live, "notes": notes,
+            "config": (cpath, legacy_value), "home": home, "after_default": after_default,
             "claude_home": claude_home, "codex_home": codex_home}
 
 
-def plan(env=None):
-    """The moves, in the order they run: [{"src", "real", "dst", "link"}], plus conflicts."""
-    src = sources(env)
-    lay = layout(src["home"])
-    moves, conflicts, claimed = [], [], {}
-
-    def want(d, names, dst_dir):
-        for name in names:
-            p = os.path.join(d, name)
-            if not os.path.lexists(p):
-                continue
-            real = os.path.realpath(p)
-            dst = os.path.join(dst_dir, name)
-            link = os.path.islink(p)
-            if link and not os.path.exists(p):
-                moves.append({"src": p, "real": None, "dst": dst, "link": True, "dangling": True})
-                continue
-            if any(notes_config._under(real, v) for v in
-                   (lay["shared"], lay["claude"], lay["codex"], lay["live"])):
-                continue  # already inside the new layout
-            if dst in claimed:
-                conflicts.append("%s and %s both want %s" % (claimed[dst], p, dst))
-                continue
-            if os.path.lexists(dst):
-                conflicts.append("%s exists already (from %s)" % (dst, p))
-                continue
-            claimed[dst] = p
-            moves.append({"src": p, "real": real, "dst": dst, "link": link, "dangling": False})
-
-    for d in src["claude"]:
-        want(d, SHARED_NAMES, lay["shared"])
-        want(d, AGENT_NAMES, lay["claude"])
-    for d in src["codex"]:
-        want(d, AGENT_NAMES, lay["codex"])
-    for d in src["live"]:
-        want(d, LIVE_NAMES, lay["live"])
-    return {"moves": moves, "conflicts": conflicts, "sources": src}
+# ------------------------------------------------------------------ the plan: moves and merges
+def _lines(path):
+    with open(path, encoding="utf-8", errors="surrogateescape") as fh:
+        return fh.read().splitlines()
 
 
-# ------------------------------------------------------------------ checks
-def _flock_held(path):
-    """True when another process holds the flock bus_nudge takes on `path`. A probe that never
-    writes (bus_nudge.acquire_single_instance truncates and rewrites the pid), so a refusal
-    leaves the file byte-identical."""
+def _same_bytes(a, b):
     try:
-        fh = open(path, "r")
+        with open(a, "rb") as fa, open(b, "rb") as fb:
+            return fa.read() == fb.read()
     except OSError:
         return False
-    try:
-        try:
-            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            return True
-        fcntl.flock(fh, fcntl.LOCK_UN)
-        return False
-    finally:
-        fh.close()
 
 
-def blockers(pl, now=None):
-    """Reasons a migration must not run now, from the plan's sources (old paths) and the home."""
-    import reflect_lock
-    import session_peers
-    now = now or time.time()
-    src = pl["sources"]
-    lay = layout(src["home"])
-    out = []
-    shared_dirs = list(src["claude"]) + [lay["shared"]]
-    for d in shared_dirs:
-        p = os.path.join(d, "bus_nudge.lock")
-        if os.path.exists(p) and _flock_held(os.path.realpath(p)):
-            out.append("the bus_nudge loop is running (it holds %s)" % p)
-    agent_dirs = list(src["claude"]) + list(src["codex"]) + [lay["claude"], lay["codex"]]
-    for d in agent_dirs:
-        p = os.path.join(d, "reflect.lock")
-        if not os.path.exists(p):
-            continue
-        with reflect_lock._using(os.path.realpath(p)):
-            holder, age = reflect_lock.read_lock()
-            if holder is not None and not reflect_lock.break_reason(holder, age):
-                out.append("a reflect is in progress (%s held by %s, %ds old)"
-                           % (p, holder.get("session"), int(age or 0)))
-    for d in shared_dirs:
-        ps = os.path.join(d, "pane_state")
-        if not os.path.isdir(ps):
-            continue
-        for name in sorted(os.listdir(ps)):
-            if not name.endswith(".json"):
-                continue
-            try:
-                with open(os.path.join(ps, name)) as fh:
-                    rec = json.load(fh)
-            except (OSError, ValueError):
-                continue
-            ts = rec.get("ts")
-            if (rec.get("state") == "working" and isinstance(ts, (int, float))
-                    and now - ts < session_peers.WORKING_MAX_S):
-                out.append("a pane is working (%s)" % os.path.join(ps, name))
-    for c in pl["conflicts"]:
-        out.append("conflict: " + c)
-    return out
-
-
-# ------------------------------------------------------------------ the move
-def _move(m):
-    os.makedirs(os.path.dirname(m["dst"]), exist_ok=True)
-    if m["dangling"]:
-        os.unlink(m["src"])
+def _merge(s, d, ops, conflicts):
+    """Plan merging the existing path s (a real path) into the existing destination d."""
+    if os.path.realpath(s) == os.path.realpath(d):
         return
-    real = m["real"] if m["link"] else m["src"]
-    if _same_fs(real, m["dst"]):
-        os.replace(real, m["dst"])
+    sdir, ddir = os.path.isdir(s), os.path.isdir(d)
+    if sdir and ddir:
+        for name in sorted(os.listdir(s)):
+            cs, cd = os.path.join(s, name), os.path.join(d, name)
+            if not os.path.lexists(cd):
+                ops.append(("move", cs, cs, cd))
+            else:
+                _merge(cs, cd, ops, conflicts)
+        ops.append(("rmdir", s))
+        return
+    if sdir != ddir:
+        conflicts.append("%s is a %s but %s is a %s; keep one and remove the other, then re-run"
+                         % (s, "directory" if sdir else "file", d, "directory" if ddir else "file"))
+        return
+    name = os.path.basename(d)
+    if _same_bytes(s, d):
+        ops.append(("drop", s, "identical to " + d))
+    elif name in LEDGERS or os.path.basename(os.path.dirname(d)) == "errors":
+        have = set(_lines(d))
+        extra = [ln for ln in _lines(s) if ln not in have]
+        ops.append(("append", s, d, len(extra)))
+    elif name in REPLACEABLE or os.path.basename(os.path.dirname(d)) in KEEP_NEW_DIRS:
+        ops.append(("drop", s, "kept the new %s" % d))
     else:
-        _copy_move(real, m["dst"])
-    if m["link"]:
-        os.unlink(m["src"])  # the link now dangles; no compatibility link is left in its place
+        conflicts.append("%s and %s differ and are not mergeable; keep one (delete the other, or move"
+                         " it aside) and run migrate again" % (s, d))
 
 
-def _same_fs(a, b):
-    try:
-        return os.stat(a).st_dev == os.stat(os.path.dirname(b)).st_dev
-    except OSError:
-        return False
-
-
-def _copy_move(src, dst):
-    import shutil
-    shutil.move(src, dst)
-
-
-def verify(env=None):
-    """Problems with the home: anything in it that resolves under an agent home. [] = clean."""
-    env = os.environ if env is None else env
-    cfg = notes_config.load(None, env)
-    home = cfg["paths"]["state_home"]
-    homes = [cfg["paths"]["claude_home"], cfg["agent"]["codex_home"]]
-    problems = []
-    if not os.path.isdir(home):
-        return problems
-    for dp, dn, fn in os.walk(home):
-        for name in dn + fn:
-            p = os.path.join(dp, name)
-            real = os.path.realpath(p)
-            for h in homes:
-                if notes_config._under(real, h):
-                    problems.append("%s resolves to %s, under %s" % (p, real, h))
-    return problems
+def _plan_name(d, name, dst_dir, lay, ops, conflicts, planned):
+    p = os.path.join(d, name)
+    if not os.path.lexists(p):
+        return
+    dst = os.path.join(dst_dir, name)
+    if os.path.islink(p) and not os.path.exists(p):
+        ops.append(("dangle", p))
+        return
+    real = os.path.realpath(p)
+    if any(notes_config._under(real, v) for v in (lay["shared"], lay["claude"], lay["codex"], lay["live"])):
+        return  # already inside the new layout
+    if dst in planned:
+        conflicts.append("%s and %s both want %s; keep one and remove the other, then re-run"
+                         % (planned[dst], p, dst))
+        return
+    planned[dst] = p
+    if not os.path.lexists(dst):
+        ops.append(("move", p, real, dst))
+    else:
+        _merge(real, dst, ops, conflicts)
+        if real != p:
+            ops.append(("unlink", p))
 
 
 def _strip_state_dir(text, legacy_value):
-    """The config text without its `state_dir = <legacy value>` line (in [paths])."""
+    """The config text without its `state_dir = <legacy value>` line (in [paths]), and whether a
+    line was removed. The value is read with a regex, not the TOML parser, so what is removed is
+    exactly the line that was matched."""
     out, in_paths, removed = [], False, False
     for ln in text.splitlines(True):
         if re.match(r"^\s*\[", ln):
             in_paths = bool(re.match(r"^\s*\[paths\]\s*(#.*)?$", ln))
-        elif in_paths and not removed and re.match(r"^\s*state_dir\s*=", ln):
-            try:
-                val = notes_config.parse_toml(ln.strip() + "\n").get("state_dir")
-            except notes_config.ConfigError:
-                val = None
-            if val == legacy_value:
-                removed = True
-                continue
+        elif in_paths and not removed:
+            m = re.match(r"""^\s*state_dir\s*=\s*("(?:[^"\\]|\\.)*"|'[^']*')\s*(#.*)?$""", ln.rstrip("\r\n"))
+            if m:
+                tok = m.group(1)
+                try:
+                    val = json.loads(tok) if tok[0] == '"' else tok[1:-1]
+                except ValueError:
+                    val = None
+                if val == legacy_value:
+                    removed = True
+                    continue
         out.append(ln)
     return "".join(out), removed
 
 
-def _launchctl(run, *args):
-    return run(["launchctl"] + list(args), capture_output=True, text=True)
-
-
-def migrate(env=None, dry_run=False, out=None, run=subprocess.run, platform=None, user_home=None):
-    out = out or sys.stdout
-    env = os.environ if env is None else env
-    pl = plan(env)
-    cpath, legacy_value = pl["sources"]["config"]
-    for n in pl["sources"]["notes"]:
-        out.write("note: %s\n" % n)
-    todo = bool(pl["moves"]) or legacy_value is not None
-    if not todo and not pl["conflicts"]:
-        out.write("nothing to migrate: %s is already the state home\n" % pl["sources"]["home"])
-        return 0
-    user_home = user_home or os.path.expanduser("~")
-    plat = platform or sys.platform
-    import launch_agents as launch
-    on_mac = plat == "darwin" and launch.installed(JOB, user_home)
-    target = "gui/%d/%s" % (os.getuid(), launch.label(JOB))
-    plist = launch.plist_path(JOB, user_home)
-    out.write("%s: state home %s\n" % ("would migrate" if dry_run else "migrating", pl["sources"]["home"]))
-    step = 1
-    if on_mac:
-        out.write("%d. launchctl bootout %s   (stops the bus_nudge loop, which holds its lock)\n" % (step, target))
-        step += 1
-    out.write("%d. refuse if the bus_nudge lock is held, a reflect.lock is live or a pane is working\n" % step)
-    step += 1
-    for m in pl["moves"]:
-        what = "drop the dangling link %s" % m["src"] if m["dangling"] else (
-            "move %s -> %s%s" % (m["real"], m["dst"], "  (real target of the link %s)" % m["src"] if m["link"] else ""))
-        out.write("%d. %s\n" % (step, what))
-        step += 1
-    if legacy_value is not None:
-        out.write("%d. remove `state_dir = %s` from %s (the default is the state home)\n"
-                  % (step, json.dumps(legacy_value), cpath))
-        step += 1
-    out.write("%d. verify that nothing in %s resolves under an agent home\n" % (step, pl["sources"]["home"]))
-    step += 1
-    if on_mac:
-        out.write("%d. rewrite %s and launchctl bootstrap gui/%d it\n" % (step, plist, os.getuid()))
-    blocked = blockers(pl)
-    if dry_run:
-        for b in blocked:
-            out.write("would refuse: %s\n" % b)
-        return 0
-    was_loaded = False
-    if on_mac:
-        was_loaded = _launchctl(run, "print", target).returncode == 0
-        if was_loaded:
-            _launchctl(run, "bootout", target)
-    blocked = blockers(pl)
-    if blocked:
-        out.write("refused, nothing changed:\n")
-        for b in blocked:
-            out.write("  - %s\n" % b)
-        if was_loaded:
-            _launchctl(run, "bootstrap", "gui/%d" % os.getuid(), plist)
-        return 1
-    for m in pl["moves"]:
-        _move(m)
-        out.write("moved %s\n" % m["dst"])
+def plan(env=None, codex_dir=None):
+    """{"ops": [...], "conflicts": [...], "sources": {...}, "config_edit": (path, old, new) or None,
+    "config_problem": str or None}. An op is one of ("move", src_path, real, dst), ("append", src,
+    dst, n_lines), ("drop", src, why), ("rmdir", dir), ("unlink", link), ("dangle", link)."""
+    src = sources(env, codex_dir)
+    lay = layout(src["home"])
+    ops, conflicts, planned = [], [], {}
+    for d in src["claude"]:
+        for name in SHARED_NAMES:
+            _plan_name(d, name, lay["shared"], lay, ops, conflicts, planned)
+        for name in AGENT_NAMES:
+            _plan_name(d, name, lay["claude"], lay, ops, conflicts, planned)
+    for d in src["codex"]:
+        for name in AGENT_NAMES:
+            _plan_name(d, name, lay["codex"], lay, ops, conflicts, planned)
+    for d in src["live"]:
+        for name in LIVE_NAMES:
+            _plan_name(d, name, lay["live"], lay, ops, conflicts, planned)
+    cpath, legacy_value = src["config"]
+    edit, problem = None, None
     if legacy_value is not None:
         with open(cpath, encoding="utf-8") as fh:
             text = fh.read()
         new, removed = _strip_state_dir(text, legacy_value)
-        if removed:
-            notes_config.parse_toml(new)  # never write a file the loader would refuse
-            with open(cpath + ".bak-session-notes", "w", encoding="utf-8") as fh:
-                fh.write(text)
-            with open(cpath, "w", encoding="utf-8") as fh:  # through a symlink, never replacing it
-                fh.write(new)
-            out.write("removed state_dir from %s (backup %s.bak-session-notes)\n" % (cpath, cpath))
-    problems = verify(env)
-    if problems:
-        out.write("verify FAILED:\n")
-        for p in problems:
-            out.write("  - %s\n" % p)
-        return 1
-    out.write("verified: nothing in the state home resolves under an agent home\n")
-    if on_mac:
-        import plistlib
-        import shutil
-        python = shutil.which("python3") or sys.executable
-        with open(plist, "wb") as fh:
-            fh.write(plistlib.dumps(launch.job_spec(JOB, python, user_home)))
-        _launchctl(run, "bootstrap", "gui/%d" % os.getuid(), plist)
-        out.write("rewrote %s and bootstrapped it\n" % plist)
-    return 0
+        if not removed:
+            problem = ("cannot find the line `state_dir = %s` in %s to remove (it is set in a form this"
+                       " tool will not edit); remove it by hand, then run migrate again"
+                       % (json.dumps(legacy_value), cpath))
+        else:
+            notes_config.parse_toml(new)  # never plan a file the loader would refuse
+            edit = (cpath, text, new)
+    return {"ops": ops, "conflicts": conflicts, "sources": src, "config_edit": edit,
+            "config_problem": problem}
 
 
 # ------------------------------------------------------------------ Codex writable_roots
@@ -456,6 +384,19 @@ def _array_items(text):
     return items
 
 
+def current_roots(text):
+    """The writable_roots list in the [sandbox_workspace_write] table, or None (no table or key)."""
+    lines = text.splitlines(True)
+    h = next((i for i, ln in enumerate(lines) if _TABLE.match(ln)), None)
+    if h is None:
+        return None
+    end = next((i for i in range(h + 1, len(lines)) if _HEADER.match(lines[i])), len(lines))
+    r = next((i for i in range(h + 1, end) if re.match(r"^\s*writable_roots\s*=", lines[i])), None)
+    if r is None:
+        return None
+    return _array_items("".join(lines[r:_array_end(lines, r) + 1]).split("=", 1)[1])
+
+
 def rewrite_roots(text, managed, legacy):
     """(new text, status). Only the managed entries change: entries naming a `legacy` path are
     dropped, missing `managed` ones appended, everything else the user wrote kept in order.
@@ -490,40 +431,366 @@ def rewrite_roots(text, managed, legacy):
     return "".join(lines), "changed"
 
 
-def codex_roots(config, codex_dir, apply=False, out=None, env=None):
+def _containing(rs, shared):
+    """The roots in `rs` that contain the shared dir (a sandboxed Codex could write the bus)."""
+    return [r for r in rs if notes_config._under(shared, os.path.expanduser(r))]
+
+
+def roots_status(env=None, codex_dir=None, assume_default=False, config=None):
+    """What the Codex config.toml says about writable roots, against the shared dir:
+    {"config", "text", "new", "status", "managed", "legacy", "exposed" (roots that contain shared/
+    now), "unfixable" (those still containing it after the managed rewrite: the user's own),
+    "shared"}. A missing config or table exposes nothing."""
+    cfg = _codex_cfg(env, codex_dir)
+    lay = layout(cfg["paths"]["state_home"])
+    codex_home = cfg["agent"]["codex_home"]
+    path = config or os.path.join(codex_home, "config.toml")
+    managed = roots(codex_dir, env, assume_default)
+    # shared/ as the config WILL resolve it: a legacy explicit state_dir is about to be removed, so
+    # the roots are checked against <home>/shared, not against the old dir it still names
+    future = assume_default or sources(env, codex_dir)["after_default"]
+    legacy = [r for r in (os.path.join(codex_home, "session-notes"), lay["home"])
+              if _norm(r) not in {_norm(m) for m in managed}]
+    shared = lay["shared"] if future else cfg["paths"]["shared_state_dir"]
+    res = {"config": path, "text": "", "new": "", "status": "no-table", "managed": managed,
+           "legacy": legacy, "exposed": [], "unfixable": [], "shared": shared}
+    if not os.path.exists(path):
+        res["status"] = "no-file"
+        return res
+    with open(path, encoding="utf-8") as fh:
+        res["text"] = fh.read()
+    try:
+        res["new"], res["status"] = rewrite_roots(res["text"], managed, legacy)
+        res["exposed"] = _containing(current_roots(res["text"]) or [], shared)
+        res["unfixable"] = _containing(current_roots(res["new"]) or [], shared)
+    except ValueError as exc:
+        res["status"], res["error"] = "unparseable", str(exc)
+    return res
+
+
+def _fix_hint(codex_dir):
+    return "python3 %s codex-roots%s --apply" % (os.path.join(HERE, "state_home.py"),
+                                                 " --codex-dir %s" % codex_dir if codex_dir else "")
+
+
+def codex_roots(config, codex_dir, apply=False, out=None, env=None, assume_default=False):
     out = out or sys.stdout
-    managed = roots(codex_dir, env)
-    legacy = [os.path.join(codex_dir, "session-notes"), layout()["home"]]
-    if not os.path.exists(config):
+    st = roots_status(env, codex_dir, assume_default, config)
+    if st["status"] == "no-file":
         out.write("no-table: %s does not exist; install.sh creates it with the managed roots\n" % config)
         return 0
-    with open(config, encoding="utf-8") as fh:
-        text = fh.read()
-    try:
-        new, status = rewrite_roots(text, managed, legacy)
-    except ValueError as exc:
-        out.write("cannot edit writable_roots in %s (%s); set it by hand to include:\n" % (config, exc))
-        for m in managed:
-            out.write("  %s\n" % json.dumps(m))
-        return 1
-    if status == "no-table":
+    if st["status"] == "no-table":
         out.write("no-table: %s has no [sandbox_workspace_write] table\n" % config)
         return 0
-    if status == "unchanged":
-        out.write("unchanged: writable_roots already holds %s\n" % ", ".join(managed))
+    if st["status"] == "unparseable":
+        out.write("cannot edit writable_roots in %s (%s); set it by hand to include:\n" % (config, st["error"]))
+        for m in st["managed"]:
+            out.write("  %s\n" % json.dumps(m))
+        return 1
+    if st["unfixable"]:
+        out.write("refused: these writable_roots in %s contain %s, so a sandboxed Codex could write the bus"
+                  " and the pane registry; they are yours, so remove them by hand:\n" % (config, st["shared"]))
+        for r in st["unfixable"]:
+            out.write("  %s\n" % json.dumps(r))
+        return 1
+    if st["status"] == "unchanged":
+        out.write("unchanged: writable_roots already holds %s\n" % ", ".join(st["managed"]))
         return 0
     out.write("writable_roots in %s: replaces the old session-notes entries with the managed ones"
-              " (%s), keeps yours\n" % (config, ", ".join(managed)))
-    for ln in difflib.unified_diff(text.splitlines(), new.splitlines(), "before", "after", lineterm="", n=1):
+              " (%s), keeps yours\n" % (config, ", ".join(st["managed"])))
+    for ln in difflib.unified_diff(st["text"].splitlines(), st["new"].splitlines(), "before", "after",
+                                   lineterm="", n=1):
         out.write(ln + "\n")
     if apply:
         with open(config + ".bak-session-notes", "w", encoding="utf-8") as fh:
-            fh.write(text)
+            fh.write(st["text"])
         with open(config, "w", encoding="utf-8") as fh:
-            fh.write(new)
-        for m in managed:
+            fh.write(st["new"])
+        for m in st["managed"]:
             os.makedirs(m, exist_ok=True)
         out.write("wrote %s (backup %s.bak-session-notes); created the roots\n" % (config, config))
+    return 0
+
+
+# ------------------------------------------------------------------ checks
+def _flock_held(path):
+    """True when another process holds the flock bus_nudge takes on `path`. A probe that never
+    writes (bus_nudge.acquire_single_instance truncates and rewrites the pid), so a refusal
+    leaves the file byte-identical."""
+    try:
+        fh = open(path, "r")
+    except OSError:
+        return False
+    try:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return True
+        fcntl.flock(fh, fcntl.LOCK_UN)
+        return False
+    finally:
+        fh.close()
+
+
+def blockers(pl, fix_roots=False, rs=None, codex_dir=None, now=None):
+    """Reasons a migration must not run now, from the plan's sources (old paths) and the home."""
+    import reflect_lock
+    import session_peers
+    now = now or time.time()
+    src = pl["sources"]
+    lay = layout(src["home"])
+    out = []
+    old = list(src["claude"]) + list(src["leftovers"])
+    shared_dirs = old + [lay["shared"]]
+    for d in shared_dirs:
+        p = os.path.join(d, "bus_nudge.lock")
+        if os.path.exists(p) and _flock_held(os.path.realpath(p)):
+            out.append("the bus_nudge loop is running (it holds %s)" % p)
+    agent_dirs = old + list(src["codex"]) + [lay["claude"], lay["codex"]]
+    for d in agent_dirs:
+        p = os.path.join(d, "reflect.lock")
+        if not os.path.exists(p):
+            continue
+        with reflect_lock._using(os.path.realpath(p)):
+            holder, age = reflect_lock.read_lock()
+            if holder is not None and not reflect_lock.break_reason(holder, age):
+                out.append("a reflect is in progress (%s held by %s, %ds old)"
+                           % (p, holder.get("session"), int(age or 0)))
+    for d in shared_dirs:
+        ps = os.path.join(d, "pane_state")
+        if not os.path.isdir(ps):
+            continue
+        for name in sorted(os.listdir(ps)):
+            if not name.endswith(".json"):
+                continue
+            try:
+                with open(os.path.join(ps, name)) as fh:
+                    rec = json.load(fh)
+            except (OSError, ValueError):
+                continue
+            ts = rec.get("ts")
+            if (rec.get("state") == "working" and isinstance(ts, (int, float))
+                    and now - ts < session_peers.WORKING_MAX_S):
+                out.append("a pane is working (%s)" % os.path.join(ps, name))
+    for c in pl["conflicts"]:
+        out.append("conflict: " + c)
+    if pl["config_problem"]:
+        out.append(pl["config_problem"])
+    rs = rs or roots_status(None, codex_dir, assume_default=src["after_default"])
+    if rs["status"] == "unparseable":
+        out.append("cannot read writable_roots in %s (%s); fix it by hand" % (rs["config"], rs["error"]))
+    for r in rs["unfixable"]:
+        out.append("your Codex writable root %s contains %s (a sandboxed Codex could write the bus); "
+                   "remove it from %s by hand" % (json.dumps(r), rs["shared"], rs["config"]))
+    if not fix_roots:
+        fixable = [r for r in rs["exposed"] if r not in rs["unfixable"]]
+        for r in fixable:
+            out.append("the Codex writable root %s contains %s (a sandboxed Codex could write the bus);"
+                       " run `%s` first, or migrate with --fix-roots"
+                       % (json.dumps(r), rs["shared"], _fix_hint(codex_dir)))
+    return out
+
+
+# ------------------------------------------------------------------ doing it
+def _same_fs(a, b):
+    try:
+        return os.stat(a).st_dev == os.stat(os.path.dirname(b)).st_dev
+    except OSError:
+        return False
+
+
+def _do_move(real, dst):
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    if _same_fs(real, dst):
+        os.replace(real, dst)
+    else:
+        import shutil
+        shutil.move(real, dst)
+
+
+def _apply(op):
+    kind = op[0]
+    if kind == "move":
+        top_link = op[1] != op[2]  # a link at an old path: move its real target, then drop the link
+        _do_move(op[2], op[3])
+        if top_link:
+            os.unlink(op[1])  # the link now dangles; no compatibility link is left in its place
+    elif kind in ("dangle", "unlink"):
+        os.unlink(op[1])
+    elif kind == "drop":
+        os.unlink(op[1])
+    elif kind == "append":
+        dst = op[2]
+        have = set(_lines(dst))
+        extra = [ln for ln in _lines(op[1]) if ln not in have]
+        with open(dst, "rb") as fh:
+            body = fh.read()
+        with open(dst, "ab") as fh:
+            if body and not body.endswith(b"\n"):
+                fh.write(b"\n")
+            fh.write(("\n".join(extra) + "\n" if extra else "").encode("utf-8", "surrogateescape"))
+        os.unlink(op[1])
+    elif kind == "rmdir":
+        try:
+            os.rmdir(op[1])
+        except OSError:
+            pass
+
+
+def _describe(op):
+    kind = op[0]
+    if kind == "move":
+        extra = "  (real target of the link %s)" % op[1] if op[1] != op[2] else ""
+        return "move %s -> %s%s" % (op[2], op[3], extra)
+    if kind == "append":
+        return "merge %s into %s (append %d line%s it lacks, in order)" % (
+            op[1], op[2], op[3], "" if op[3] == 1 else "s")
+    if kind == "drop":
+        return "drop %s (%s)" % (op[1], op[2])
+    if kind in ("dangle", "unlink"):
+        return "remove the %s link %s" % ("dangling" if kind == "dangle" else "now-merged", op[1])
+    return "remove the emptied %s" % op[1]
+
+
+def verify(env=None, codex_dir=None):
+    """Problems with the home: anything in it that resolves under an agent home, and any Codex
+    writable root that contains shared/. [] = clean."""
+    env = os.environ if env is None else env
+    cfg = notes_config.load(None, env)
+    home = cfg["paths"]["state_home"]
+    codex_home = os.path.expanduser(codex_dir) if codex_dir else cfg["agent"]["codex_home"]
+    homes = [cfg["paths"]["claude_home"], codex_home]
+    problems = []
+    if os.path.isdir(home):
+        for dp, dn, fn in os.walk(home):
+            for name in dn + fn:
+                p = os.path.join(dp, name)
+                real = os.path.realpath(p)
+                for h in homes:
+                    if notes_config._under(real, h):
+                        problems.append("%s resolves to %s, under %s" % (p, real, h))
+    rs = roots_status(env, codex_dir)
+    for r in rs["exposed"]:
+        problems.append("the Codex writable root %s in %s contains %s, so a sandboxed Codex could write"
+                        " the bus and the pane registry; fix: %s (a root of your own: remove it by hand)"
+                        % (json.dumps(r), rs["config"], rs["shared"], _fix_hint(codex_dir)))
+    return problems
+
+
+def _launchctl(run, *args):
+    return run(["launchctl"] + list(args), capture_output=True, text=True)
+
+
+def migrate(env=None, dry_run=False, out=None, run=subprocess.run, platform=None, user_home=None,
+            fix_roots=False, codex_dir=None):
+    out = out or sys.stdout
+    env = os.environ if env is None else env
+    pl = plan(env, codex_dir)
+    src = pl["sources"]
+    cpath, legacy_value = src["config"]
+    for n in src["notes"]:
+        out.write("note: %s\n" % n)
+    rs = roots_status(env, codex_dir, assume_default=src["after_default"])
+    nothing = not pl["ops"] and legacy_value is None
+    if nothing and not pl["conflicts"] and not rs["exposed"]:
+        if src["after_default"]:
+            out.write("nothing to migrate: %s already holds the state\n" % src["home"])
+        else:
+            out.write("nothing to migrate: paths.state_dir is set explicitly, so the state home %s is not"
+                      " in use\n" % src["home"])
+        return 0
+    user_home = user_home or os.path.expanduser("~")
+    plat = platform or sys.platform
+    import launch_agents as launch
+    on_mac = plat == "darwin" and launch.installed(JOB, user_home)
+    target = "gui/%d/%s" % (os.getuid(), launch.label(JOB))
+    plist = launch.plist_path(JOB, user_home)
+    out.write("%s: state home %s\n" % ("would migrate" if dry_run else "migrating", src["home"]))
+    steps = []
+    if on_mac:
+        steps.append("launchctl bootout %s   (only if it is loaded; the bus_nudge loop holds its lock)" % target)
+    steps.append("refuse if the bus_nudge lock is held, a reflect.lock is live, a pane is working, a"
+                 " file conflicts, or a Codex writable root contains shared/")
+    if rs["exposed"] and fix_roots:
+        steps.append("rewrite writable_roots in %s: the managed entries replace the old ones, yours stay"
+                     % rs["config"])
+    for op in pl["ops"]:
+        if op[0] != "rmdir":
+            steps.append(_describe(op))
+    if legacy_value is not None:
+        steps.append("remove `state_dir = %s` from %s (the default is the state home)"
+                     % (json.dumps(legacy_value), cpath))
+    steps.append("verify that nothing in %s resolves under an agent home and no Codex root contains shared/"
+                 % src["home"])
+    if on_mac:
+        steps.append("launchctl bootstrap gui/%d %s   (only if it was loaded; the plist is not changed)"
+                     % (os.getuid(), plist))
+    for i, s in enumerate(steps, 1):
+        out.write("%d. %s\n" % (i, s))
+    blocked = blockers(pl, fix_roots, rs, codex_dir)
+    if dry_run:
+        for b in blocked:
+            out.write("would refuse: %s\n" % b)
+        return 0
+    loaded = False
+    if on_mac:
+        loaded = _launchctl(run, "print", target).returncode == 0
+        if loaded:
+            r = _launchctl(run, "bootout", target)
+            if r.returncode != 0:
+                out.write("refused, nothing changed: could not stop the bus-nudge job (launchctl bootout"
+                          " exit %d: %s)\n" % (r.returncode, (r.stderr or "").strip()))
+                return 1
+    try:
+        rc = _run(pl, rs, env, codex_dir, fix_roots, out)
+    except (notes_config.ConfigError, StateError, OSError, ValueError) as exc:
+        out.write("migrate FAILED: %s\n" % exc)
+        rc = 1
+    if loaded:
+        r = _launchctl(run, "bootstrap", "gui/%d" % os.getuid(), plist)
+        if r.returncode != 0:
+            out.write("WARNING: the bus-nudge job is NOT running: launchctl bootstrap exit %d (%s). Start it"
+                      " with: launchctl bootstrap gui/%d %s\n"
+                      % (r.returncode, (r.stderr or "").strip(), os.getuid(), plist))
+            rc = rc or 1
+        else:
+            out.write("bootstrapped %s again\n" % launch.label(JOB))
+    return rc
+
+
+def _run(pl, rs, env, codex_dir, fix_roots, out):
+    """The checks, then the changes, with the bus-nudge job already stopped. Returns the rc."""
+    blocked = blockers(pl, fix_roots, rs, codex_dir)
+    if blocked:
+        out.write("refused, nothing changed:\n")
+        for b in blocked:
+            out.write("  - %s\n" % b)
+        return 1
+    src = pl["sources"]
+    if rs["exposed"] and fix_roots:
+        rc = codex_roots(rs["config"], codex_dir, apply=True, out=out, env=env, assume_default=src["after_default"])
+        if rc != 0:
+            out.write("refused, nothing moved: the Codex writable_roots could not be fixed\n")
+            return 1
+    for op in pl["ops"]:
+        _apply(op)
+        if op[0] != "rmdir":
+            out.write("%s\n" % _describe(op))
+    if pl["config_edit"]:
+        cpath, text, new = pl["config_edit"]
+        with open(cpath + ".bak-session-notes", "w", encoding="utf-8") as fh:
+            fh.write(text)
+        with open(cpath, "w", encoding="utf-8") as fh:  # through a symlink, never replacing it
+            fh.write(new)
+        out.write("removed state_dir from %s (backup %s.bak-session-notes)\n" % (cpath, cpath))
+    problems = verify(env, codex_dir)
+    if problems:
+        out.write("verify FAILED:\n")
+        for p in problems:
+            out.write("  - %s\n" % p)
+        return 1
+    out.write("verified: nothing in the state home resolves under an agent home, and no Codex writable"
+              " root contains shared/\n")
     return 0
 
 
@@ -533,28 +800,32 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("plan")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--codex-dir")
     p = sub.add_parser("migrate")
     p.add_argument("--dry-run", action="store_true")
-    sub.add_parser("verify")
+    p.add_argument("--fix-roots", action="store_true")
+    p.add_argument("--codex-dir")
+    p = sub.add_parser("verify")
+    p.add_argument("--codex-dir")
     p = sub.add_parser("roots")
     p.add_argument("--codex-dir")
     p = sub.add_parser("codex-roots")
-    p.add_argument("--codex-dir", required=True)
+    p.add_argument("--codex-dir")
     p.add_argument("--config")
     p.add_argument("--apply", action="store_true")
     a = ap.parse_args(argv)
     try:
         if a.cmd == "plan":
-            pl = plan()
+            pl = plan(codex_dir=a.codex_dir)
             if a.json:
-                print(json.dumps({"moves": pl["moves"], "conflicts": pl["conflicts"],
-                                  "blockers": blockers(pl)}, indent=2))
+                print(json.dumps({"ops": pl["ops"], "conflicts": pl["conflicts"],
+                                  "blockers": blockers(pl, codex_dir=a.codex_dir)}, indent=2))
                 return 0
-            return migrate(dry_run=True)
+            return migrate(dry_run=True, codex_dir=a.codex_dir)
         if a.cmd == "migrate":
-            return migrate(dry_run=a.dry_run)
+            return migrate(dry_run=a.dry_run, fix_roots=a.fix_roots, codex_dir=a.codex_dir)
         if a.cmd == "verify":
-            problems = verify()
+            problems = verify(codex_dir=a.codex_dir)
             for x in problems:
                 print(x)
             print("clean" if not problems else "%d problem(s)" % len(problems))
@@ -564,7 +835,9 @@ def main(argv=None):
                 print(r)
             return 0
         if a.cmd == "codex-roots":
-            return codex_roots(a.config or os.path.join(a.codex_dir, "config.toml"), a.codex_dir, apply=a.apply)
+            codex_dir = a.codex_dir or _codex_cfg(None)["agent"]["codex_home"]
+            return codex_roots(a.config or os.path.join(os.path.expanduser(codex_dir), "config.toml"),
+                               a.codex_dir, apply=a.apply)
     except (notes_config.ConfigError, StateError, OSError) as exc:
         print("state_home: %s" % exc, file=sys.stderr)
         return 2

@@ -71,15 +71,17 @@ for d in "$REAL_HOME/.claude/session-notes" "$REAL_HOME/.config/session-notes" "
 done
 # The runtime state home (~/.local/state/session-notes) is where a test that writes state would
 # leak now. Live hooks in the owner's own sessions write there all the time (the bus, the pane
-# registry and its pane_state, time-sense stamps, the reflect lock, the live-context file), so
+# registry and its pane_state, time-sense stamps in both agents' dirs, review prompts, the reflect
+# lock, the live-context file), so
 # those are not leaks; any OTHER file newer than the start marker is. And no file anywhere in the
 # home, live-hook-owned or not, may mention this run's sandbox directory: a live session never
 # does, a test that wrote real state does (issue #127).
 SH="$REAL_HOME/.local/state/session-notes"
 if [ -d "$SH" ]; then
   stray=$(find "$SH" -newer "$MARK" -type f \
-            ! -path "$SH/shared/*" ! -path "$SH/claude/time-sense/*" ! -path "$SH/claude/reflect.lock*" \
-            ! -path "$SH/codex/reflect.lock*" ! -path "$SH/live/live-context.md*" 2>/dev/null)
+            ! -path "$SH/shared/*" ! -path "$SH/claude/time-sense/*" ! -path "$SH/codex/time-sense/*" \
+            ! -path "$SH/claude/review/*" ! -path "$SH/codex/review/*" \
+            ! -path "$SH/claude/reflect.lock*" ! -path "$SH/codex/reflect.lock*" ! -path "$SH/live/live-context.md*" 2>/dev/null)
   stray="$stray
 $(find "$SH" -newer "$MARK" -type f -exec grep -lF "$SANDBOX" {} + 2>/dev/null)"
   stray=$(echo "$stray" | sed '/^$/d' | sort -u)

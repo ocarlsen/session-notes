@@ -80,7 +80,9 @@ class Box:
         for d in (self.home, self.stubs):
             os.makedirs(d)
         with open(os.path.join(self.stubs, "launchctl"), "w") as fh:
-            fh.write('#!/bin/sh\necho "$@" >> "%s"\nexit 0\n' % self.calls)
+            fh.write('#!/bin/sh\necho "$@" >> "%s"\ncase "$1" in print) exit ${LC_PRINT_RC:-0};;'
+                     ' bootout) exit ${LC_BOOTOUT_RC:-0};; bootstrap) exit ${LC_BOOTSTRAP_RC:-0};; esac\nexit 0\n'
+                     % self.calls)
         os.chmod(os.path.join(self.stubs, "launchctl"), 0o755)
         py = os.path.dirname(shutil.which("python3") or "/usr/bin/python3")
         self.env = {"HOME": self.home, "PATH": os.pathsep.join([self.stubs, py, "/usr/bin", "/bin"]),
@@ -337,14 +339,8 @@ def test_launchd(tmp):
     kinds = [c.split()[0] for c in calls]
     check("launchd: print, bootout (job stopped before the checks), then bootstrap after the move",
           rc == 0 and kinds == ["print", "bootout", "bootstrap"], "%s\n%s" % (calls, out))
-    import plistlib
-    try:
-        with open(plist, "rb") as fh:
-            spec = plistlib.load(fh)
-        ok = spec.get("Label") == "com.session-notes.bus-nudge"
-    except Exception:
-        ok = False
-    check("launchd: the plist was rewritten (valid, right label)", ok)
+    with open(plist) as fh:
+        check("launchd: the plist is NOT rewritten (nothing in it names a state path)", fh.read() == "stale\n")
     # a refusal bootstraps the job back
     b2 = Box(tmp, "launchd-refuse")
     b2.upgrade_layout()
@@ -355,6 +351,224 @@ def test_launchd(tmp):
     check("launchd: a refusal puts the job back (bootstrap after bootout) and moves nothing",
           rc != 0 and [c.split()[0] for c in b2.launchctl_calls()] == ["print", "bootout", "bootstrap"]
           and os.path.isdir(os.path.join(b2.state, "pane_state")), "%s\n%s" % (b2.launchctl_calls(), out))
+
+
+def lines_of(path):
+    return open(path).read().splitlines()
+
+
+def test_merge(tmp):
+    """Findings 1 and 2: destinations that ordinary use creates are merged, not refused."""
+    b = Box(tmp, "merge")
+    b.upgrade_layout(explicit=False)
+    old = os.path.join(b.claude, "session-notes", "state")
+    # what a hook / a note wrote into the new home between the pull and the migration
+    write(os.path.join(b.sh, "live", "live-context.md"), "- new note\n- live line\n")
+    write(os.path.join(b.sh, "live", "live-context.md.lock"), "")
+    write(os.path.join(b.sh, "shared", "pane_state", "5.json"), json.dumps({"state": "idle", "claude_pid": "9", "ts": time.time()}))
+    write(os.path.join(b.sh, "claude", "time-sense", "newsess"), "7\n")
+    write(os.path.join(b.sh, "claude", "time-sense", "sess1"), "newer\n")
+    write(os.path.join(b.sh, "shared", "session-bus", "errors", "p1"), "new trace\n")
+    write(os.path.join(old, "session-bus", "errors", "p1"), "old trace\n")
+    write(os.path.join(b.sh, "shared", "session-bus", "bus.jsonl"), '{"from":"n","text":"new"}\n{"from":"a","text":"undelivered"}\n')
+    write(os.path.join(b.sh, "shared", "session_panes.json"), '{"new": 1}\n')
+    d0 = digest(b.root)
+    rc, out = b.run("migrate", "--dry-run")
+    check("merge: --dry-run says what it would merge and changes nothing",
+          rc == 0 and "merge " in out and "would refuse" not in out and digest(b.root) == d0, out)
+    rc, out = b.run("migrate")
+    check("merge: migrate exits 0 over destinations that already exist", rc == 0 and "refused" not in out, out)
+    check("merge: live-context.md keeps the new lines and gains the old file's missing line, in order",
+          lines_of(os.path.join(b.sh, "live", "live-context.md")) == ["- new note", "- live line"],
+          lines_of(os.path.join(b.sh, "live", "live-context.md")))
+    bus = lines_of(os.path.join(b.sh, "shared", "session-bus", "bus.jsonl"))
+    check("merge: bus.jsonl keeps the new lines and appends the old undelivered line the new one lacks, once",
+          bus == ['{"from":"n","text":"new"}', '{"from":"a","text":"undelivered"}'], bus)
+    check("merge: per-file directories merge entry by entry: old pane 6? time-sense/sess1 kept new, "
+          "old errors trace appended, new entries intact",
+          lines_of(os.path.join(b.sh, "claude", "time-sense", "sess1")) == ["newer"]
+          and os.path.isfile(os.path.join(b.sh, "claude", "time-sense", "newsess"))
+          and lines_of(os.path.join(b.sh, "shared", "session-bus", "errors", "p1")) == ["new trace", "old trace"]
+          and os.path.isfile(os.path.join(b.sh, "shared", "pane_state", "5.json")), "")
+    check("merge: session_panes.json keeps the new file, the old one is gone, nothing left behind in the old dir",
+          lines_of(os.path.join(b.sh, "shared", "session_panes.json")) == ['{"new": 1}']
+          and not any(os.path.lexists(os.path.join(old, n)) for n in
+                      ("session_panes.json", "session-bus", "pane_state", "time-sense", "bcast.jsonl")))
+    d1 = digest(b.root)
+    rc, out = b.run("migrate")
+    check("merge: a second run is a no-op", rc == 0 and "nothing to migrate" in out and digest(b.root) == d1, out)
+
+
+def test_conflict_and_leftovers(tmp):
+    b = Box(tmp, "conflict")
+    priv = b.upgrade_layout(explicit=False)
+    old = os.path.join(b.claude, "session-notes", "state")
+    write(os.path.join(b.sh, "claude", "review", "o-r-1", "prompt.md"), "DIFFERENT\n")
+    d0 = digest(b.root)
+    rc, out = b.run("migrate")
+    check("conflict: two same-name files with different content that are not mergeable refuse, with a next step",
+          rc != 0 and "differ" in out and "keep one" in out and digest(b.root) == d0 and private_ok(priv), out)
+    # explicit state_dir plus leftovers in the default dir: reported, never claimed
+    b2 = Box(tmp, "leftovers")
+    b2.upgrade_layout(explicit=True)
+    left = os.path.join(b2.claude, "session-notes", "state")
+    write(os.path.join(left, "session-bus", "bus.jsonl"), '{"left":1}\n')
+    write(os.path.join(left, "last-check.json"), "{}\n")
+    dl = digest(left)
+    rc, out = b2.run("migrate")
+    check("leftovers: an explicit state_dir is migrated; the default dir's leftovers are reported, untouched",
+          rc == 0 and "note: " + left in out and "still holds" in out and digest(left) == dl
+          and EXPECTED_NEW <= files_under(b2.sh), out)
+
+
+def test_live_file_note(tmp):
+    b = Box(tmp, "livefile")
+    with open(b.cfg, "w") as fh:
+        fh.write('[[scopes]]\nname = "s"\nroot = "%s/s"\nlive = "own"\nlive_file = "%s/scope-live.md"\n' % (b.home, b.sh))
+    write(os.path.join(b.sh, "scope-live.md"), "- x\n")
+    rc, out = b.run("plan")
+    check("scope live_file in the state home's root is reported (not migrated, not Codex-writable)",
+          rc == 0 and "live_file" in out and "scope-live.md" in out, out)
+
+
+def codex_cfg(b, roots_list, extra=""):
+    ct = os.path.join(b.codex, "config.toml")
+    write(ct, '[sandbox_workspace_write]\nwritable_roots = [%s]\n%s' % (", ".join(json.dumps(r) for r in roots_list), extra))
+    return ct
+
+
+def test_exposure(tmp):
+    """Finding 3: a Codex writable root that contains shared/ is refused, fixed only on request."""
+    b = Box(tmp, "exposure")
+    priv = b.upgrade_layout()
+    ct = codex_cfg(b, ["/work/mine", os.path.join(b.codex, "session-notes"), b.sh])
+    rc, vout = b.run("verify")
+    check("exposure: verify fails on a root that contains shared/ and names the fix",
+          rc != 0 and b.sh in vout and "codex-roots" in vout, vout)
+    d0 = digest(b.root)
+    rc, out = b.run("migrate")
+    check("exposure: migrate alone refuses, names `codex-roots --apply` and --fix-roots, tree unchanged",
+          rc != 0 and "codex-roots" in out and "--fix-roots" in out and digest(b.root) == d0, out)
+    rc, out = b.run("migrate", "--dry-run")
+    check("exposure: --dry-run says it would refuse", rc == 0 and "would refuse" in out and digest(b.root) == d0, out)
+    rc, out = b.run("migrate", "--fix-roots")
+    roots_now, _ = read_roots(ct)
+    check("exposure: migrate --fix-roots rewrites the managed roots first, keeps the user's, then moves",
+          rc == 0 and roots_now == ["/work/mine", os.path.join(b.sh, "codex"), os.path.join(b.sh, "live")]
+          and EXPECTED_NEW <= files_under(b.sh) and private_ok(priv), out + str(roots_now))
+    rc, vout = b.run("verify")
+    check("exposure: verify is clean afterwards", rc == 0 and "clean" in vout, vout)
+    # a root of the user's own that contains shared/ is never edited, only named
+    b2 = Box(tmp, "exposure-user")
+    b2.upgrade_layout()
+    codex_cfg(b2, [os.path.dirname(b2.sh)])
+    d0 = digest(b2.root)
+    rc, out = b2.run("migrate", "--fix-roots")
+    check("exposure: a user's ancestor root is refused even with --fix-roots, named, nothing moved",
+          rc != 0 and os.path.dirname(b2.sh) in out and "by hand" in out and digest(b2.root) == d0, out)
+    rc, out = b2.run("codex-roots", "--codex-dir", b2.codex, "--apply")
+    check("exposure: codex-roots refuses to keep that root and writes nothing",
+          rc != 0 and "by hand" in out and digest(b2.root) == d0, out)
+    # nothing to move, but the root exposes shared/ anyway
+    b3 = Box(tmp, "exposure-fresh")
+    ct3 = codex_cfg(b3, [b3.sh])
+    rc, out = b3.run("migrate")
+    check("exposure: even with nothing to move, migrate fails on an exposing root", rc != 0 and "contains" in out, out)
+    rc, out = b3.run("migrate", "--fix-roots")
+    check("exposure: --fix-roots fixes it", rc == 0 and read_roots(ct3)[0] == [os.path.join(b3.sh, "codex"), os.path.join(b3.sh, "live")], out)
+
+
+def test_explicit_state_dir(tmp):
+    """Finding 4: roots and moves follow what the config will resolve to."""
+    b = Box(tmp, "explicit")
+    elsewhere = os.path.join(b.root, "elsewhere")
+    with open(b.cfg, "w") as fh:
+        fh.write('[paths]\nstate_dir = "%s"\n' % elsewhere)
+    write(os.path.join(b.codex, "session-notes", "state", "review", "o-r-7", "prompt.md"), "p\n")
+    d0 = digest(b.root)
+    rc, out = b.run("migrate")
+    check("explicit custom state_dir: nothing moves, Codex state included (the config still reads it there)",
+          rc == 0 and "set explicitly" in out and digest(b.root) == d0, out)
+    rc, out = b.run("roots")
+    check("explicit custom state_dir: the Codex root is the resolved codex state dir, not <home>/codex",
+          out.split()[0] == os.path.join(b.codex, "session-notes", "state"), out)
+    codex_cfg(b, ["/u", os.path.join(b.codex, "session-notes")])
+    rc, out = b.run("codex-roots", "--codex-dir", b.codex, "--apply")
+    roots_now, _ = read_roots(os.path.join(b.codex, "config.toml"))
+    check("explicit custom state_dir: codex-roots keeps <state_dir> writable so a sandboxed review can write it",
+          rc == 0 and os.path.join(b.codex, "session-notes", "state") in roots_now and "/u" in roots_now, out + str(roots_now))
+    # install.sh must not rewrite the roots after a refused migrate
+    b2 = Box(tmp, "install-refused")
+    b2.upgrade_layout()
+    write(os.path.join(b2.state, "pane_state", "7.json"), json.dumps({"state": "working", "claude_pid": "1", "ts": time.time()}))
+    legacy_roots = ["/work/mine", os.path.join(b2.codex, "session-notes"), b2.sh]
+    ct = codex_cfg(b2, legacy_roots)
+    repo = copy_repo(tmp)
+    r = subprocess.run(["sh", "install.sh", "--codex", "--yes"], cwd=repo, env=b2.env, capture_output=True,
+                       text=True, timeout=180, stdin=subprocess.DEVNULL)
+    check("install: after a REFUSED migrate the writable_roots are left exactly as they were, and nothing moved",
+          read_roots(ct)[0] == legacy_roots and os.path.isdir(os.path.join(b2.state, "pane_state"))
+          and "pane is working" in r.stdout, (r.stdout + r.stderr)[-600:])
+
+
+def test_launchctl_failures(tmp):
+    if sys.platform != "darwin":
+        print("skip launchctl failure checks: not macOS")
+        return
+    def box(name):
+        b = Box(tmp, name)
+        b.upgrade_layout()
+        write(os.path.join(b.home, "Library", "LaunchAgents", "com.session-notes.bus-nudge.plist"), "stale\n")
+        return b
+    b = box("lc-bootstrap-fails")
+    rc, out = b.run("migrate", extra_env={"LC_BOOTSTRAP_RC": "5"})
+    check("launchctl: a failing bootstrap is reported, not claimed, with a nonzero exit",
+          rc != 0 and "NOT running" in out and "bootstrapped" not in out and EXPECTED_NEW <= files_under(b.sh), out)
+    b = box("lc-not-loaded")
+    rc, out = b.run("migrate", extra_env={"LC_PRINT_RC": "113"})
+    check("launchctl: a job that was not loaded is neither booted out nor bootstrapped",
+          rc == 0 and [c.split()[0] for c in b.launchctl_calls()] == ["print"], str(b.launchctl_calls()) + out)
+    b = box("lc-bootout-fails")
+    d0 = digest(b.home)
+    rc, out = b.run("migrate", extra_env={"LC_BOOTOUT_RC": "3"})
+    check("launchctl: a failing bootout refuses before anything changes",
+          rc != 0 and "could not stop" in out and digest(b.home) == d0, out)
+    b = box("lc-verify-fails")
+    code = ("import sys; sys.path.insert(0, sys.argv[1]); import state_home\n"
+            "state_home.verify = lambda env=None, codex_dir=None: ['forced problem']\n"
+            "sys.exit(state_home.main(['migrate']))\n")
+    r = subprocess.run([sys.executable, "-c", code, os.path.join(ROOT, "bin")], env=b.env, capture_output=True,
+                       text=True, timeout=120, cwd=b.root, stdin=subprocess.DEVNULL)
+    check("launchctl: a verify failure still bootstraps the job back, and exits nonzero",
+          r.returncode != 0 and "verify FAILED" in r.stdout and [c.split()[0] for c in b.launchctl_calls()]
+          == ["print", "bootout", "bootstrap"], r.stdout + r.stderr + str(b.launchctl_calls()))
+
+
+def test_config_edit_before_move(tmp):
+    """Finding 6: a config edit that would not apply refuses before any file moves."""
+    b = Box(tmp, "config-edit")
+    b.upgrade_layout()
+    d0 = digest(b.root)
+    code = ("import sys; sys.path.insert(0, sys.argv[1]); import state_home\n"
+            "state_home._strip_state_dir = lambda t, v: (t, False)\n"
+            "sys.exit(state_home.main(['migrate']))\n")
+    r = subprocess.run([sys.executable, "-c", code, os.path.join(ROOT, "bin")], env=b.env, capture_output=True,
+                       text=True, timeout=120, cwd=b.root, stdin=subprocess.DEVNULL)
+    check("config edit: if the state_dir line cannot be removed, migrate refuses BEFORE moving anything",
+          r.returncode != 0 and "by hand" in r.stdout and digest(b.root) == d0, r.stdout + r.stderr)
+    # the real stripper handles the forms a config really has
+    sys.path.insert(0, os.path.join(ROOT, "bin"))
+    import state_home as sh
+    forms = ['[paths]\nstate_dir = "/x/y" # c\n', "[paths]\nstate_dir = '/x/y'\n", '[paths]\r\nstate_dir="/x/y"\r\n']
+    check("config edit: the stripper removes the line in quoted, literal, commented and CRLF forms",
+          all(sh._strip_state_dir(f, "/x/y")[1] and "state_dir" not in sh._strip_state_dir(f, "/x/y")[0] for f in forms))
+
+
+def test_canary_text():
+    sh = open(os.path.join(ROOT, "tests", "run_selftests.sh")).read()
+    check("canary: the state-home block exempts codex/time-sense and the review dirs (live hooks write them)",
+          all(x in sh for x in ('$SH/codex/time-sense/*', '$SH/claude/review/*', '$SH/codex/review/*')))
+
 
 
 def read_roots(path):
@@ -414,6 +628,8 @@ def test_writable_roots(tmp):
 
 def copy_repo(tmp):
     repo = os.path.join(tmp, "repo")
+    if os.path.isdir(repo):
+        return repo
     shutil.copytree(ROOT, repo, ignore=shutil.ignore_patterns(".git", "__pycache__"))
     return repo
 
@@ -442,8 +658,7 @@ def test_install(tmp):
     r2 = subprocess.run(["sh", "install.sh", "--codex", "--yes"], cwd=repo, env=b.env, capture_output=True,
                         text=True, timeout=180, stdin=subprocess.DEVNULL)
     check("install: a rerun succeeds and changes nothing in the state home or config.toml",
-          r.returncode == 0 and r2.returncode == 0 and digest(b.sh) == digest(b.sh)
-          and read_roots(ct)[0] == roots and digest(b.home) == d1, (r2.stdout + r2.stderr)[-400:])
+          r.returncode == 0 and r2.returncode == 0 and read_roots(ct)[0] == roots and digest(b.home) == d1, (r2.stdout + r2.stderr)[-400:])
     # dry run over an old layout
     b2 = Box(tmp, "install-dry")
     b2.upgrade_layout()
@@ -506,8 +721,11 @@ def main():
             check("bin/state_home.py exists in the tree under test (%s)" % ROOT, False)
             return 1
         for t in (test_fresh, test_upgrade, test_default_layout_upgrade, test_refusals, test_launchd,
+                  test_merge, test_conflict_and_leftovers, test_live_file_note, test_exposure,
+                  test_explicit_state_dir, test_launchctl_failures, test_config_edit_before_move,
                   test_writable_roots, test_install, test_codex_save):
             t(tmp)
+        test_canary_text()
         return 1 if FAILS else 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
