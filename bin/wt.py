@@ -171,11 +171,33 @@ def _pages(obj, key):
     return out
 
 
+def ask_hint(number, orp):
+    """The sentence every refusal that teaches the bare ask appends, so the in-repo form is taught too."""
+    return ("If this session's folder is not a checkout of %s, ask `merge #%s in %s?` instead."
+            % (orp, number, orp))
+
+
 def consent_refusal(number, orp):
     return ("no user consent for PR #%s: ask the user `merge #%s?` and wait for their yes (or for "
             "them to type `merge #%s`). A yes counts for 30 minutes, for that one PR, once. Do not "
-            "run `wt merge` again until they answer. If this session's folder is not a checkout of "
-            "%s, ask `merge #%s in %s?` instead." % (number, number, number, orp, number, orp))
+            "run `wt merge` again until they answer. %s"
+            % (number, number, number, ask_hint(number, orp)))
+
+
+def stale_approve_refusal(number, orp):
+    return ("the newest APPROVE verdict on PR #%s was posted at or after the user's yes "
+            "(a push or a new review since). The user said yes to an earlier state: ask the "
+            "user `merge #%s?` again and wait for their yes. %s" % (number, number, ask_hint(number, orp)))
+
+
+def comment_failed_refusal(number, orp, exc):
+    return ("could not post the authorization comment (%s); not merging. The user's yes is "
+            "spent: ask `merge #%s?` again. %s" % (exc, number, ask_hint(number, orp)))
+
+
+def merge_failed_refusal(number, orp, exc):
+    return ("gh pr merge failed (the user's yes is spent; ask `merge #%s?` again after "
+            "fixing it): %s. %s" % (number, exc, ask_hint(number, orp)))
 
 
 def null_repo_refusal(number, orp):
@@ -635,9 +657,7 @@ def cmd_merge(args, cfg):
     approved_at = newest_own_approve_time(comments if isinstance(comments, list) else [], login)
     # (the verdict gate above guarantees an own APPROVE exists, so None only means "no time to compare")
     if approved_at is not None and approved_at >= float(grant.get("ts") or 0):
-        raise Die(7, "the newest APPROVE verdict on PR #%s was posted at or after the user's yes "
-                     "(a push or a new review since). The user said yes to an earlier state: ask the "
-                     "user `merge #%s?` again and wait for their yes." % (view["number"], view["number"]))
+        raise Die(7, stale_approve_refusal(view["number"], orp))
     print("user consent found: %r" % grant.get("prompt"))
     merge = ["gh", "pr", "merge", str(view["number"]), "--squash", "--delete-branch",
              "--match-head-commit", head, "-R", "%s/%s" % (owner, repo)]
@@ -661,15 +681,13 @@ def cmd_merge(args, cfg):
             fh.write(note)
         gh.run(["pr", "comment", str(view["number"]), "-R", orp, "--body-file", tmp], main)
     except GhError as exc:
-        raise Die(1, "could not post the authorization comment (%s); not merging. The user's yes is "
-                     "spent: ask `merge #%s?` again" % (exc, view["number"]))
+        raise Die(1, comment_failed_refusal(view["number"], orp, exc))
     finally:
         os.unlink(tmp)
     try:
         gh.run(merge[1:], main)
     except GhError as exc:
-        raise Die(1, "gh pr merge failed (the user's yes is spent; ask `merge #%s?` again after "
-                     "fixing it): %s" % (view["number"], exc))
+        raise Die(1, merge_failed_refusal(view["number"], orp, exc))
     now = git(path, "rev-parse", "HEAD", check=False).stdout.strip()
     if now != head or is_dirty(path):
         print("merged PR #%s, but %s was NOT removed: it has new work since the gated head "
@@ -1308,12 +1326,18 @@ def selftest():
               "If this session's folder is not a checkout of example/proj, ask `merge #12 in example/proj?` instead." in err, err)
         import re as _re
         asks = []
-        for txt in (consent_refusal(12, "Example/Proj"), null_repo_refusal(12, "Example/Proj")):
-            asks += _re.findall(r"`(merge #[^`]*\?)`", txt)
+        for txt in (consent_refusal(12, "Example/Proj"), null_repo_refusal(12, "Example/Proj"),
+                    stale_approve_refusal(12, "Example/Proj"),
+                    comment_failed_refusal(12, "Example/Proj", "boom"),
+                    merge_failed_refusal(12, "Example/Proj", "boom")):
+            found = _re.findall(r"`(merge #[^`]*\?)`", txt)
+            check("consent (#120): refusal text %r teaches the in-repo form" % txt[:30],
+                  any(" in Example/Proj?" in a for a in found), found)
+            asks += found
         parsed = [merge_consent.parse_ask(a) for a in asks]
-        check("consent (#120): every ask the refusals print parses back to its PR and repo",
-              len(asks) == 3 and all(p_ and p_[0] == 12 for p_ in parsed)
-              and sorted(str(p_[1]).lower() for p_ in parsed) == ["example/proj"] * 2 + ["none"], (asks, parsed))
+        check("consent (#120): every ask the five refusals print parses back to its PR and repo",
+              len(asks) == 9 and all(p_ and p_[0] == 12 for p_ in parsed)
+              and sorted(str(p_[1]).lower() for p_ in parsed) == ["example/proj"] * 5 + ["none"] * 4, (asks, parsed))
         grant(13)
         rc, out, err = wt(cw, "merge")
         check("consent: a grant for #13 does not authorize #12", rc == 7 and not merges(), (rc, err))

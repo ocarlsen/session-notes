@@ -175,7 +175,9 @@ one `owner/repo` or PR URL the reply names; else the one github checkout under a
 scope root. Conflicts grant nothing: an ask naming one repo with a PR URL for another, or a bare
 ask whose PR URL names a repo other than the cwd's. A typed `merge #N` uses the reply's repo only
 when the reply asked about that same N; otherwise it takes the cwd's repo or scope child. With no
-repo at all, `merge` refuses the grant; every refusal now names the `merge #N in owner/repo?` form.
+repo at all, `merge` refuses the grant. Every refusal that teaches the ask also teaches the
+`merge #N in owner/repo?` form. A PR URL for another repo in the reply grants nothing from a typed
+prompt either. A yes to a named-repo ask drops that session's other live grants for the same PR.
 
 `merge` then requires an unexpired (30 minutes), unused grant for that repo and PR, and a newest
 APPROVE verdict whose GitHub `created_at` is EARLIER than the yes (a push after the yes needs a
