@@ -51,7 +51,8 @@ a root of the user's own that contains shared/ is never edited, only named.
 Undelivered or staged bus mail is carried over, not a reason to refuse.
 
 Order, as `migrate --dry-run` prints it: launchctl bootout of the bus-nudge job (only if it is
-loaded; the loop holds the lock), the checks, the roots fix, the moves and merges, the config edit
+loaded; the loop holds the lock), a wait of up to LOCK_WAIT seconds for that lock to be released,
+the checks, the roots fix, the moves and merges, the config edit
 (computed before anything moves), verification, then launchctl bootstrap of the job (only if it
 was loaded). The job's plist is not touched: nothing in it names a state path. Every early exit
 bootstraps the job back, and a launchctl failure is reported with a nonzero exit.
@@ -582,9 +583,8 @@ def blockers(pl, fix_roots=False, rs=None, codex_dir=None, now=None):
     out = []
     old = list(src["claude"]) + list(src["leftovers"])
     shared_dirs = old + [lay["shared"]]
-    for d in shared_dirs:
-        p = os.path.join(d, "bus_nudge.lock")
-        if os.path.exists(p) and _flock_held(os.path.realpath(p)):
+    for p in _bus_locks(pl):
+        if _flock_held(os.path.realpath(p)):
             out.append("the bus_nudge loop is running (it holds %s)" % p)
     agent_dirs = old + list(src["codex"]) + [lay["claude"], lay["codex"]]
     for d in agent_dirs:
@@ -782,6 +782,8 @@ def migrate(env=None, dry_run=False, out=None, run=subprocess.run, platform=None
     steps = []
     if on_mac:
         steps.append("launchctl bootout %s   (only if it is loaded; the bus_nudge loop holds its lock)" % target)
+    if on_mac:
+        steps.append("wait up to %ds for the old bus_nudge loop to release its lock" % LOCK_WAIT)
     steps.append("refuse if the bus_nudge lock is held, a reflect.lock is live, a pane is working, a"
                  " file conflicts, or a Codex writable root contains shared/")
     if rs["exposed"] and fix_roots:
@@ -816,22 +818,30 @@ def migrate(env=None, dry_run=False, out=None, run=subprocess.run, platform=None
                 out.write("refused, nothing changed: could not stop the bus-nudge job (launchctl bootout"
                           " exit %d: %s)\n" % (r.returncode, (r.stderr or "").strip()))
                 return 1
-            if not wait_for_bus_lock(pl, sleep=sleep, clock=clock):
-                out.write("note: the old bus_nudge loop still held its lock %ds after bootout\n" % LOCK_WAIT)
+    rc = 1
+    boot_failed = False
     try:
-        rc = _run(pl, rs, env, codex_dir, fix_roots, out)
-    except (notes_config.ConfigError, StateError, OSError, ValueError) as exc:
-        out.write("migrate FAILED: %s\n" % exc)
-        rc = 1
-    if loaded:
-        r = _launchctl(run, "bootstrap", "gui/%d" % os.getuid(), plist)
-        if r.returncode != 0:
-            out.write("WARNING: the bus-nudge job is NOT running: launchctl bootstrap exit %d (%s). Start it"
-                      " with: launchctl bootstrap gui/%d %s\n"
-                      % (r.returncode, (r.stderr or "").strip(), os.getuid(), plist))
-            rc = rc or 1
-        else:
-            out.write("bootstrapped %s again\n" % launch.label(JOB))
+        if loaded and not wait_for_bus_lock(pl, sleep=sleep, clock=clock):
+            out.write("note: a bus_nudge lock was still held %ds after bootout (the old loop, or another"
+                      " process)\n" % LOCK_WAIT)
+        try:
+            rc = _run(pl, rs, env, codex_dir, fix_roots, out)
+        except (notes_config.ConfigError, StateError, OSError, ValueError) as exc:
+            out.write("migrate FAILED: %s\n" % exc)
+            rc = 1
+    finally:
+        # Even a Ctrl-C (re-raised after this) puts the job back.
+        if loaded:
+            r = _launchctl(run, "bootstrap", "gui/%d" % os.getuid(), plist)
+            if r.returncode != 0:
+                boot_failed = True
+                out.write("WARNING: the bus-nudge job is NOT running: launchctl bootstrap exit %d (%s). Start"
+                          " it with: launchctl bootstrap gui/%d %s\n"
+                          % (r.returncode, (r.stderr or "").strip(), os.getuid(), plist))
+            else:
+                out.write("bootstrapped %s again\n" % launch.label(JOB))
+    if boot_failed:
+        rc = rc or 1
     return rc
 
 
