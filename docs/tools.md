@@ -162,7 +162,9 @@ rerun when CI finishes.
 authorize a merge. The session ends its reply with a final sentence that IS the ask:
 `merge #N?`, optionally after a short lead-in ending in `:` or followed by ` in owner/repo`, with
 no other `#N` and no negation in it. The user answers a bare yes (yes, y, yep, yeah, ok, go, do
-it, merge it) or types `merge #N`. The `hooks/merge_consent.py` UserPromptSubmit hook (Claude Code
+it, merge it) or types `merge #N`. Either may carry follow-on instructions after a separator
+(`merge #N, then deploy`, `yes. also file the issue`) as long as they name no other `#M` and hold
+no hold or condition word (wait, not, after, if, ...). The `hooks/merge_consent.py` UserPromptSubmit hook (Claude Code
 and Codex) records that human prompt in `~/.local/state/session-notes-consent/grants.json`
 (the passwd home of the user and a fixed path: `$HOME`, `SESSION_NOTES_CONFIG` and the configured
 state dir do not move it): repo, PR number, time, the prompt verbatim, the session. A yes counts
