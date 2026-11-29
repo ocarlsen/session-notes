@@ -141,10 +141,15 @@ The memory loop also runs in OpenAI Codex, in the CLI and the desktop app.
 and RESUME (startup, resume, compaction) plus the per-prompt hooks Claude Code gets (time
 sense, pane registry, bus mail, em-dash guard). Trust them once in `/hooks`. Codex keeps its own store
 under `~/.codex/session-notes`, separate from Claude's, and the tools refuse a
-Codex path under `~/.claude`. Opt-in and still being tested: a project with
-`shared_store = true` gets one store that Claude Code and Codex both read and write, so work
-saved in one agent loads in the other (see "Shared store (opt-in)" in
-[docs/codex.md](docs/codex.md)). The default stays two separate stores. The three tmux commands are Claude Code only for now, but
+Codex path under `~/.claude`.
+
+Opt-in and still being tested: a scope whose `[[scopes]]` entry sets `shared_store = true` gets
+one store that Claude Code and Codex both read and write, once Claude's `autoMemoryDirectory`
+points there (`bin/shared_store.py settings-line` prints the lines, and `shared_store.py migrate`
+copies existing memories in), so work saved in one agent loads in the other. See "Shared store
+(opt-in)" in [docs/codex.md](docs/codex.md). The default stays two separate stores.
+
+The three tmux commands are Claude Code only for now, but
 `bcast` and the bus reach Codex panes too: under `codex --no-daemon` bus mail arrives on the
 next prompt like it does in Claude Code; otherwise `bus_nudge` asks the idle pane to pull
 its inbox.
