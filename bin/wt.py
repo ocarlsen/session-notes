@@ -1195,7 +1195,7 @@ def selftest():
                                            "--match-head-commit", head, "-R", "example/proj"]], (rc, out, err, merge_calls))
         check("merge removed the worktree and the local branch",
               not os.path.exists(P1) and g(R, "branch", "--list", "feat1") == "")
-        lv = os.path.join(env["HOME"], ".local", "state", "session-notes", "live-context.md")
+        lv = os.path.join(env["HOME"], ".local", "state", "session-notes", "live", "live-context.md")
         check("merge wrote a live-context line",
               os.path.exists(lv) and "merged PR #7: feat1 (https://github.com/example/proj/pull/7)" in open(lv).read(),
               open(lv).read() if os.path.exists(lv) else "no file")

@@ -221,7 +221,7 @@ it reuses `wt.py`'s GitHub access (`[wt].token_command`, `$WT_GH`) and its verdi
 
 | Command | What it does |
 | --- | --- |
-| `review.py prepare <PR>` | Fetches the PR's head sha, title, body and diff, runs the test-edit check on the diff, and writes `prompt.md` and `meta.json` under `<state_dir>/review/<owner>-<repo>-<PR>/`. The prompt has the test-edit output first, then the contract, the reviewer's instructions, the PR title and body as the spec, the repo path and head sha, and the diff (a file beside the prompt when over about 200 KB). From round 2 on it also runs the test-edit check on the range since the last reviewed head (the sha in the newest own verdict comment at another sha; no own verdict, no section), under a "Since the last reviewed head" sub-heading, and names that prior verdict comment's URL; if git cannot produce the range it warns and says so there. Prints the prompt path, the head sha and the review round; says so, without failing, when this is the last review the contract's 2 fix rounds allow or the limit is passed. |
+| `review.py prepare <PR>` | Fetches the PR's head sha, title, body and diff, runs the test-edit check on the diff, and writes `prompt.md` and `meta.json` under `<state_dir>/review/<owner>-<repo>-<PR>/` (`~/.local/state/session-notes/claude/review/...` or `.../codex/review/...`: a review is kept per agent). The prompt has the test-edit output first, then the contract, the reviewer's instructions, the PR title and body as the spec, the repo path and head sha, and the diff (a file beside the prompt when over about 200 KB). From round 2 on it also runs the test-edit check on the range since the last reviewed head (the sha in the newest own verdict comment at another sha; no own verdict, no section), under a "Since the last reviewed head" sub-heading, and names that prior verdict comment's URL; if git cannot produce the range it warns and says so there. Prints the prompt path, the head sha and the review round; says so, without failing, when this is the last review the contract's 2 fix rounds allow or the limit is passed. |
 | `review.py post <PR> APPROVE\|CHANGES --body-file F [--dry-run]` | Posts the reviewer's reply as `Review verdict: <V> <sha>` plus the body. Refuses when `prepare` was never run, when the PR head moved since `prepare` (exit 4), when the body is empty, when its last non-empty line is not exactly `VERDICT: APPROVE` or `VERDICT: CHANGES`, or when that line disagrees with the argument. A CHANGES that brings the account's CHANGES verdicts past 2 prints a stop-and-report line. `--dry-run` posts nothing. After a post it calls `on_verdict_posted`, which records a short note through `bin/live.py` when that file exists and does nothing otherwise. |
 
 Exit codes: 1 fatal, a refusal or a selftest failure, 2 usage error (argparse), 3 token command failed, 4 the head moved since `prepare`. A PR diff that is not UTF-8 is a clear exit 1. `test_edit_check.py` decodes a non-UTF-8 diff (file or stdin) with replacement and a warning.
@@ -423,11 +423,26 @@ its own (`python3 script.py`), and a path built from `$VAR` or `"$HOME/..."` (no
 not seen. Also not caught: `rsync`, `git checkout --`, `patch`, `sort -o`, `sponge`, `ed` and
 `find -delete`. The hook is a net for the common slip, not a wall.
 
+## State home: where the runtime state lives
+
+`~/.local/state/session-notes` holds everything the tools keep while they run, in four directories
+(`shared/`, `claude/`, `codex/`, `live/`; the table is in `docs/codex.md`). It is one fixed path with no
+environment lookup, outside both agents' homes, so uninstalling either agent leaves the other's state and
+the shared bus in place. Codex's `writable_roots` are exactly `<home>/codex` and `<home>/live`: `shared/` is
+never writable from a Codex sandbox. `bin/state_home.py`:
+
+| Command | What it does |
+| --- | --- |
+| `state_home.py plan` | What a migration would do, in order, and what would stop it. Changes nothing. |
+| `state_home.py migrate [--dry-run] [--fix-roots]` | Moves an older layout in (an allowlist of file names, links resolved, no compat links, old directories left empty). A destination that already exists is merged entry by entry (ledgers get the old file's missing lines appended; two different same-name files that cannot merge refuse, with the next step). Refuses while the bus_nudge lock is held, a reflect.lock is live, a pane is working, or a Codex writable root contains `shared/` (`--fix-roots` rewrites the managed roots first; a root of your own is named, never edited). Boots the bus-nudge LaunchAgent out first (if loaded) and bootstraps it back on every exit, reporting a launchctl failure; its plist is not touched. |
+| `state_home.py verify` | Fails if anything in the home resolves under `~/.claude` or `~/.codex`, or a Codex writable root contains `shared/`. |
+| `state_home.py codex-roots --codex-dir DIR [--apply]` | Previews (or applies) the managed `writable_roots` entries in Codex's `config.toml`; your own roots are kept. |
+
 ## live: what just happened, across scopes
 
 Memory stores hold what a scope decided and are read at boot; they do not tell a session
 what another session did ten minutes ago. `bin/live.py` keeps one short rolling file for that:
-`~/.local/state/session-notes/live-context.md` (key `live.path`). Claude Code and Codex share it. It lives outside both agent homes because both
+`~/.local/state/session-notes/live/live-context.md` (key `live.path`). Claude Code and Codex share it. It lives outside both agent homes because both
 agents write it and Codex must never touch `~/.claude`; `install.sh --codex` adds its directory to
 Codex's `writable_roots` (`notes_config.py --live-path` prints the resolved path).
 

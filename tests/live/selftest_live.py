@@ -487,6 +487,7 @@ def scan_roots(real_home):
     j = os.path.join
     roots = [j(real_home, ".claude", n) for n in ("settings.json", "CLAUDE.md", "skills", "session-notes",
                                                     "state", "skill-feedback")]
+    roots.append(j(real_home, ".local", "state", "session-notes"))  # the state home (bus, registry, locks)
     roots += glob.glob(j(real_home, ".claude", "projects", "*", "memory"))
     roots += [j(real_home, ".codex", n) for n in ("hooks.json", "config.toml", "AGENTS.md", "rules",
                                                     "skills", "session-notes")]
@@ -1152,7 +1153,7 @@ def selftest():
               len(fat) == 3 and not ben, str((fat, ben)))
         with open(os.path.join(h, ".claude", "settings.json"), "w") as fh:
             fh.write('{"x":2}')
-        bus = os.path.join(h, ".claude", "session-notes", "state", "session-bus")
+        bus = os.path.join(h, ".local", "state", "session-notes", "shared", "session-bus")
         os.makedirs(bus)
         with open(os.path.join(bus, "bus.jsonl"), "w") as fh:
             fh.write(json.dumps({"from": "x", "text": "sent TOK12345"}) + "\n")
@@ -1755,7 +1756,7 @@ def selftest():
                     nr = live.run([sys.executable, os.path.join(live.repo, "bin", "bus_nudge.py"), "--once"],
                                   "probe-nudge.txt", timeout=60)
                     live.stop_tmux()
-                    reg = os.path.join(live.home, ".local", "state", "session-notes", "state", "session_panes.json")
+                    reg = os.path.join(live.home, ".local", "state", "session-notes", "shared", "session_panes.json")
                     check("codex-alone: the SessionStart pane-registry hook ran and wrote its registry outside .claude",
                           os.path.isfile(reg), "no %s" % reg)
                     check("codex-alone: the hook and one bus_nudge pass created no .claude in the sandbox home",
@@ -1768,16 +1769,16 @@ def selftest():
             else:
                 print("skip codex-alone runtime-state check: no tmux")
             # The split repro: something else (the merge grant file) creates ~/.claude/session-notes/state
-            # after install. A process started afterwards must still resolve the pinned dir, so a
-            # long-lived bus_nudge and a new hook never disagree.
-            pinned = os.path.join(live.home, ".local", "state", "session-notes", "state")
+            # after install. A process started afterwards must still resolve the state home's shared
+            # dir (the default, nothing pinned), so a long-lived bus_nudge and a new hook never disagree.
+            pinned = os.path.join(live.home, ".local", "state", "session-notes", "shared")
             os.makedirs(os.path.join(live.claude_dir, "session-notes", "state"))
             r = live.run([sys.executable, os.path.join(live.repo, "bin", "notes_config.py")], "probe-config.txt", timeout=30)
             try:
                 resolved = json.loads(r.stdout)["paths"]["shared_state_dir"]
             except (ValueError, KeyError):
                 resolved = r.stdout[-200:]
-            check("codex-alone: a process started after ~/.claude/session-notes/state appears still resolves the pinned state dir",
+            check("codex-alone: a process started after ~/.claude/session-notes/state appears still resolves the state home's shared dir",
                   resolved == pinned, "resolved %s, pinned %s" % (resolved, pinned))
             shutil.rmtree(live.claude_dir)
             os.makedirs(live.claude_dir)
@@ -1867,7 +1868,7 @@ class Live:
         j = lambda *p: os.path.join(self.root, *p)
         self.home, self.bin, self.tmuxd, self.repo, self.work, self.logs = (
             j("home"), j("bin"), j("tmux"), j("repo"), j("work"), j("logs"))
-        self.ghdir = os.path.join(self.home, ".local", "state", "session-notes", "ghstub")
+        self.ghdir = os.path.join(self.home, ".local", "state", "session-notes", "codex", "ghstub")
         self.claude_dir = os.path.join(self.home, ".claude")
         self.codex_dir = os.path.join(self.home, ".codex")
         self.cfg = j("config.toml")
@@ -2342,7 +2343,7 @@ class Live:
         with open(os.path.join(self.bin, "launchctl"), "w") as fh:
             fh.write('#!/bin/sh\necho "$@" >> "%s/launchctl-calls.txt"\nexit 0\n' % self.logs)
         # The gh stub keeps its state (call log, scenario, posted comments) beside itself, in a dir
-        # Codex's workspace-write sandbox may write (install.sh grants the session-notes state dir);
+        # Codex's workspace-write sandbox may write (install.sh grants <state home>/codex and <state home>/live);
         # bin/gh is a symlink to it, which is what WT_GH and PATH name.
         os.makedirs(self.ghdir, exist_ok=True)
         with open(os.path.join(self.ghdir, "gh"), "w") as fh:
@@ -2942,7 +2943,7 @@ class Live:
         return st, detail, None
 
     def live_file(self):
-        return os.path.join(self.home, ".local", "state", "session-notes", "live-context.md")
+        return os.path.join(self.home, ".local", "state", "session-notes", "live", "live-context.md")
 
     def row_live(self, cli):
         """The OTHER CLI's pane writes a note with live.py; a FRESH `cli` session then boots and its

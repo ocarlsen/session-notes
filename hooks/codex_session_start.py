@@ -283,7 +283,7 @@ def _trace_dir():
     try:
         return os.path.join(notes_config.load()["paths"]["state_dir"], "errors")
     except Exception:
-        return os.path.expanduser("~/.codex/session-notes/state/errors")
+        return os.path.expanduser("~/.local/state/session-notes/codex/errors")
 
 
 def _trace(name="main"):

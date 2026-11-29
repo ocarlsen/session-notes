@@ -23,6 +23,9 @@
 #   - offers a blank copy of the environment file (templates/environment.md) that describes your
 #     setup to both agents' auto-approval reviewers; it never applies it, `bin/environment_render.py
 #     apply` does, after showing a diff
+#   - moves runtime state from an older layout into ~/.local/state/session-notes (bin/state_home.py:
+#     it shows the plan first and asks); with --codex, keeps Codex's writable_roots to the two
+#     managed entries (<home>/codex and <home>/live), never the shared dir
 #   - on macOS, offers two background jobs: the nightly memory checks and the bus_nudge loop
 #
 # What it never does: change settings.json or a CLAUDE.md without a yes, touch
@@ -174,6 +177,35 @@ offer() {
   fi
 }
 
+# Runtime state lives in one agent-neutral home, ~/.local/state/session-notes (bin/state_home.py).
+# An install over an older layout offers to move it: the plan first, one [y/N], and the mover
+# itself refuses (changing nothing) while a loop, a reflect or a working pane would be disturbed.
+offer_state_home() {
+  # --fix-roots (--codex only): the migration itself rewrites Codex's writable_roots first, so a
+  # root that contains shared/ is never left behind; the Claude install only refuses on one.
+  SH_DIR="${CODEX_DIR:-${CODEX_HOME:-$HOME/.codex}}"
+  SH_FLAGS="--codex-dir $(shq "$SH_DIR")"
+  [ "$CODEX" = 1 ] && SH_FLAGS="$SH_FLAGS --fix-roots"
+  STATE_OK=1   # 0 = the state home was not moved: the writable_roots step below then stays out of it
+  echo
+  if ! PLAN=$(python3 "$REPO/bin/state_home.py" plan --codex-dir "$SH_DIR" $([ "$CODEX" = 1 ] && echo --fix-roots) 2>&1); then
+    echo "State home: skipped"; echo "$PLAN"; STATE_OK=0; return 0
+  fi
+  echo "State home (~/.local/state/session-notes):"
+  echo "$PLAN"
+  if printf '%s\n' "$PLAN" | grep -q '^nothing to migrate'; then return 0; fi
+  if [ "$DRY" = 1 ]; then :
+  elif [ "$ASK" = 1 ]; then
+    if ask "Move the runtime state into the state home?"; then
+      if ! eval "python3 $(shq "$REPO/bin/state_home.py") migrate $SH_FLAGS"; then
+        STATE_OK=0; echo "Not moved (see above); run it again when that is resolved."
+      fi
+    else STATE_OK=0; echo "Skipped; the old layout stays until you run: python3 $(shq "$REPO/bin/state_home.py") migrate $SH_FLAGS"; fi
+  else
+    STATE_OK=0; echo "To apply: python3 $(shq "$REPO/bin/state_home.py") migrate $SH_FLAGS"
+  fi
+}
+
 # Background jobs as macOS LaunchAgents (bin/launch_agents.py), one [y/N] each:
 # the memory checks every night, and the bus_nudge loop kept running.
 offer_jobs() {
@@ -250,38 +282,24 @@ if [ "$CODEX" = 1 ]; then
   fi
   link_commands
 
-  # Runtime state (bus mailbox, pane registry, locks) defaults to ~/.claude/session-notes/state.
-  # With no Claude home on this machine, pin it under $XDG_STATE_HOME (~/.local/state) in the
-  # session-notes config instead, so Codex never makes a ~/.claude. Decided here, once, never at
-  # runtime; an explicit state_dir is left alone and a Claude Code machine pins nothing.
-  echo
-  if PIN=$(python3 "$REPO/bin/notes_config.py" --pin-state-dir --dry-run 2>&1); then
-    echo "State directory: $PIN"
-    case $PIN in
-      "would pin"*)
-        if [ "$DRY" = 1 ]; then :
-        elif [ "$ASK" = 1 ]; then
-          if ask "Pin it (keeping a .bak-session-notes copy of an existing config)?"; then
-            python3 "$REPO/bin/notes_config.py" --pin-state-dir || echo "Failed (see above)."
-          else echo "Skipped; state will be kept under the default ~/.claude/session-notes/state."; fi
-        else echo "To apply: python3 $(shq "$REPO/bin/notes_config.py") --pin-state-dir"; fi ;;
-    esac
-  else
-    echo "State directory: not pinned ($PIN)"
-  fi
+  offer_state_home
 
-  # The live-context file sits outside both agent homes; Codex may write it only if its
-  # directory is a writable root too.
-  LIVE_DIR=$(SESSION_NOTES_AGENT=codex python3 "$REPO/bin/notes_config.py" --live-path 2>/dev/null)
-  LIVE_DIR=$(dirname "${LIVE_DIR:-$HOME/.local/state/session-notes/live-context.md}")
+  # Codex may write exactly two directories under the state home: its own state (<home>/codex)
+  # and the live-context file's (<home>/live). The shared dir (bus, pane registry) is NOT a
+  # writable root, so a sandboxed Codex command cannot forge identity there.
+  ROOTS=$(python3 "$REPO/bin/state_home.py" roots --codex-dir "$CODEX_DIR") || { ROOTS=""; echo "Using the default writable roots instead (see above)."; }
+  STATE_CODEX=$(printf '%s\n' "$ROOTS" | sed -n 1p)
+  LIVE_DIR=$(printf '%s\n' "$ROOTS" | sed -n 2p)
+  [ -n "$STATE_CODEX" ] || STATE_CODEX="$HOME/.local/state/session-notes/codex"
+  [ -n "$LIVE_DIR" ] || LIVE_DIR="$HOME/.local/state/session-notes/live"
   CODEX_TOML=$(cat <<TOML
 
-# session-notes: the skills find the tools through these, and \$reflect may write its store.
+# session-notes: the skills find the tools through these, and \$reflect may write its state.
 [shell_environment_policy]
 set = { SESSION_NOTES = "$REPO", SESSION_NOTES_AGENT = "codex" }
 
 [sandbox_workspace_write]
-writable_roots = ["$CODEX_DIR/session-notes", "$LIVE_DIR"]
+writable_roots = ["$STATE_CODEX", "$LIVE_DIR"]
 TOML
 )
   HJ="$CODEX_DIR/hooks.json" CT="$CODEX_DIR/config.toml"
@@ -345,18 +363,40 @@ TOML
       if [ -e "$CT" ]; then cp "$CT" "$CT.bak-session-notes"; fi
       printf '%s\n' "$CODEX_TOML" >> "$CT"; echo "appended to $(tilde "$CT")"
       # Only now: a writable root must exist before the sandbox can write under it.
-      mkdir -p "$LIVE_DIR"
+      mkdir -p "$STATE_CODEX" "$LIVE_DIR"
     else
       echo "Skipped config.toml."
     fi
+  elif grep -q '^\[sandbox_workspace_write\]' "$CT" 2>/dev/null && [ "$STATE_OK" = 0 ]; then
+    echo "writable_roots left as they are: the state home was not moved (see above), and the roots follow it."
+  elif grep -q '^\[sandbox_workspace_write\]' "$CT" 2>/dev/null; then
+    # The table exists: rewrite only the managed writable_roots entries, keep yours.
+    if ! RO=$(python3 "$REPO/bin/state_home.py" codex-roots --codex-dir "$CODEX_DIR" --config "$CT" 2>&1); then
+      echo "$RO"; echo "Skipped writable_roots (see above)."
+    else
+      echo "$RO"
+      case $RO in
+        "unchanged"*) ;;
+        *)
+          if [ "$ASK" = 1 ]; then
+            if ask "Update writable_roots (keeping a .bak-session-notes copy)?"; then
+              if python3 "$REPO/bin/state_home.py" codex-roots --codex-dir "$CODEX_DIR" --config "$CT" --apply > "$CT.roots-out" 2>&1; then
+                tail -n 1 "$CT.roots-out"
+              else cat "$CT.roots-out"; echo "writable_roots NOT updated (see above)."; fi
+              command rm -f "$CT.roots-out"
+            else echo "Skipped writable_roots."; fi
+          else
+            echo "To apply: python3 $(shq "$REPO/bin/state_home.py") codex-roots --codex-dir $(shq "$CODEX_DIR") --apply"
+          fi ;;
+      esac
+    fi
+    if ! grep -q '^\[shell_environment_policy\]' "$CT" 2>/dev/null; then
+      echo "Add to $(tilde "$CT") by hand:"
+      printf '[shell_environment_policy]\nset = { SESSION_NOTES = "%s", SESSION_NOTES_AGENT = "codex" }\n' "$REPO"
+    fi
   else
     echo "Add to $(tilde "$CT") by hand, merging into any table of the same name:"; echo "$CODEX_TOML"
-    if grep -q '^writable_roots' "$CT" 2>/dev/null && ! grep '^writable_roots' "$CT" | grep -qF "$LIVE_DIR"; then
-      echo
-      echo "Your writable_roots does not include the live-context directory; add this entry to it:"
-      echo "  \"$LIVE_DIR\""
-    fi
-    echo "Then create that directory (a writable root must exist): mkdir -p $(tilde "$LIVE_DIR")"
+    echo "Then create those directories (a writable root must exist): mkdir -p $(tilde "$STATE_CODEX") $(tilde "$LIVE_DIR")"
   fi
   # The desktop app ignores writable_roots, so each write to the store is an approval prompt.
   # Saves go through one fixed command line; this rule approves exactly that line, nothing else.
@@ -484,6 +524,7 @@ if [ "$ASK" = 1 ]; then
 Check, inside tmux: $CHECK
 EOF
   offer_environment
+  offer_state_home
   offer_jobs
   exit 0
 fi
@@ -506,4 +547,5 @@ $(python3 "$REPO/bin/rules_block.py" claude-lines 2>&1)
 Optional: config.example.toml lists project scopes. Check, inside tmux: python3 $SHOWN/bin/session_peers.py
 EOF
 offer_environment
+offer_state_home
 offer_jobs
