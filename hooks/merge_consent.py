@@ -339,6 +339,17 @@ def _final_para(text):
     return re.split(r"\n\s*\n", (text or "").strip())[-1] if final_question(text) else ""
 
 
+def _last_para(text):
+    """The last paragraph of the reply, whether or not it ends in a question."""
+    return re.split(r"\n\s*\n", (text or "").strip())[-1]
+
+
+def _bare_repos(para):
+    """The lowercase bare owner/repo mentions in `para`, PR URLs removed."""
+    para = _PR_URL.sub(" ", para)
+    return {("%s/%s" % m).lower().rstrip(".") for m in _OWNER_REPO.findall(para)}
+
+
 def explicit_repo(text):
     """The repo the reply states outright: `merge #N in owner/repo?` or one github PR URL in the
     final paragraph. None when absent or when it names two."""
@@ -354,8 +365,7 @@ def repo_from_reply(text):
     e = explicit_repo(text)
     if e:
         return e
-    para = _PR_URL.sub(" ", _final_para(text))
-    bare = {("%s/%s" % m).lower().rstrip(".") for m in _OWNER_REPO.findall(para)}
+    bare = _bare_repos(_final_para(text))
     return bare.pop() if len(bare) == 1 else None
 
 
@@ -376,8 +386,8 @@ def repo_from_scope(cwd, cfg):
 
 
 def _reply_urls(reply):
-    """The repos (lowercase) of the github PR URLs in the reply's final paragraph."""
-    return {("%s/%s" % m).lower() for m in _PR_URL.findall(_final_para(reply))}
+    """The repos (lowercase) of the github PR URLs in the reply's last paragraph, question or not."""
+    return {("%s/%s" % m).lower() for m in _PR_URL.findall(_last_para(reply))}
 
 
 def resolve_repo(cwd, reply, cfg, n=None):
@@ -389,11 +399,13 @@ def resolve_repo(cwd, reply, cfg, n=None):
       * the ask's repo and the PR URLs in the final paragraph must be ONE repo, else nothing;
       * otherwise the grant's repo is the ask's repo, even when the cwd's origin differs.
     When the ask names no repo (bare `merge #N?`): the cwd's origin wins; any PR URL naming another
-    repo grants nothing; with no git cwd, the one owner/repo or PR URL in the reply, then the scope
-    root's one child; none resolves to repo null (`wt merge` refuses it). A URL never beats the cwd.
+    repo grants nothing; with no git cwd, two PR URLs naming different repos grant nothing, else the
+    one owner/repo or PR URL in the reply, then the scope root's one child; none resolves to repo
+    null (`wt merge` refuses it). A URL never beats the cwd.
     A typed `merge #N` when the reply has no ask, or asks about a different PR (bare), ignores the
-    reply's bare owner/repo hints: the repo is the cwd's origin, else the scope root's child, else
-    null; but a PR URL in the final paragraph naming any other repo grants nothing."""
+    reply's bare owner/repo hints from a repo cwd: the repo is the cwd's origin, else the scope
+    root's child, else null; but a PR URL in the reply's last paragraph (question or not) naming any
+    other repo grants nothing, and from a scope root so does one bare owner/repo naming another."""
     here = repo_identity(cwd)
     urls = _reply_urls(reply)
     ask = parse_ask(reply) if reply else None
@@ -403,15 +415,16 @@ def resolve_repo(cwd, reply, cfg, n=None):
         cand = here or repo_from_scope(cwd, cfg)
         if cand and urls - {cand}:
             return None, False, False
+        if cand and not here:  # scope-root cwd: one bare owner/repo naming another repo conflicts too
+            bare = _bare_repos(_last_para(reply)) if reply else set()
+            if len(bare) == 1 and bare != {cand}:
+                return None, False, False
         return cand, True, False
     if ask[1]:
         if len({ask[1]} | urls) > 1:
             return None, False, False
         return ask[1], True, True
-    if here and urls - {here}:
-        return None, False, False
-    named = explicit_repo(reply)
-    if here and named and here != named:
+    if (urls - {here}) if here else len(urls) > 1:
         return None, False, False
     return here or repo_from_reply(reply) or repo_from_scope(cwd, cfg), True, False
 
@@ -825,6 +838,47 @@ def selftest():
         check("#120: a later typed `merge #12` (cwd repo, not named) leaves the named-ask grant live",
               gy2 and gy2["repo"] == "example/proj" and info.get("named") is False
               and find_grant(OB, 12, 3003.0) is not None, (gy2, info))
+
+        # round 2 of the #120 review: typed URL gate without a question, bare repo name from a scope root,
+        # two-URL bare ask from a scope root
+        transcript("The fix is up at https://github.com/Other-Owner/Other-Repo/pull/66 and approved.")
+        check("#120: typed `merge #66` after a reply (no question mark) linking another repo's PR: nothing (repo cwd)",
+              go(repo, "merge #66", "z1a") is None)
+        transcript("Intro.\n\nSee https://github.com/Other-Owner/Other-Repo/pull/66.\n\nApproved and ready.")
+        check("#120: a URL in a middle paragraph is not the last paragraph: the typed prompt grants the cwd's repo",
+              (go(repo, "merge #66", "z1b") or {}).get("repo") == "example/proj")
+        transcript("CI is pending on %s #12, I will retry in a minute." % OB)
+        check("#120: typed `merge #12` from a scope root after a reply naming one other repo in prose: nothing",
+              go(solo, "merge #12", "z2a") is None)
+        check("#120 (control): the same reply from a repo cwd grants the cwd's repo (bare text ignored there)",
+              (go(repo, "merge #12", "z2b") or {}).get("repo") == "example/proj")
+        transcript("CI is pending on example/solo #12, I will retry in a minute.")
+        check("#120 (control): a scope root and prose naming the scope child itself grants it",
+              (go(solo, "merge #12", "z2c") or {}).get("repo") == "example/solo")
+        transcript("See https://github.com/Third/Repo/pull/12 and https://github.com/Fourth/Repo/pull/12. merge #12?")
+        check("#120: a bare ask with two PR URLs to other repos grants nothing from a scope root",
+              go(solo, "yes", "z3") is None)
+
+        # main() end to end: a named yes drops the session's other-repo grant for that N (the `named` wiring)
+        gm = os.path.join(T, "gm", "grants.json")
+        os.makedirs(os.path.dirname(gm))
+        saved_override, GRANTS_PATH_OVERRIDE = GRANTS_PATH_OVERRIDE, gm
+        add_grant({"repo": "example/proj", "pr": 12, "ts": time.time(), "session": "m1", "used": False}, time.time())
+        transcript("Approved. merge #12 in %s?" % OB)
+        envm = {k: v for k, v in os.environ.items() if k != "CLAUDE_CODE_ENTRYPOINT"}
+        envm["SESSION_NOTES_CONFIG"] = cfgf
+        envm["CLAUDE_CODE_ENTRYPOINT"] = "cli"
+        for ptxt in ("hello", "yes"):
+            pl = {"prompt": ptxt, "session_id": "m1", "cwd": repo, "transcript_path": tp}
+            subprocess.run([sys.executable, "-c",
+                            "import sys; sys.path.insert(0, %r); import merge_consent as m; "
+                            "m.GRANTS_PATH_OVERRIDE = %r; sys.exit(m.main() or 0)"
+                            % (os.path.dirname(os.path.realpath(__file__)), gm)],
+                           input=json.dumps(pl), env=envm, capture_output=True, text=True)
+        check("main(): a named yes drops the session's same-PR grant for the cwd repo and records the named one",
+              find_grant("example/proj", 12) is None and find_grant(OB, 12) is not None,
+              (find_grant("example/proj", 12), find_grant(OB, 12)))
+        GRANTS_PATH_OVERRIDE = saved_override
 
         # the decision table: cwd kind x prompt kind x reply kind -> repo | "null" (repo null) | None (no grant)
         NONE = None
