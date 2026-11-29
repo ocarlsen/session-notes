@@ -26,11 +26,14 @@ Grant rules:
     A yes to a sentence naming two PRs, none, or asking something else grants nothing.
   * Either harness: the prompt exactly `merge #N` (one N) grants #N, even with no prior question.
   * Trailing instructions: a prompt that begins with `merge #N`, or with an affirmative, and then
-    continues after a separator (comma, semicolon, period, colon, newline, `and`, `then`) still
-    grants (`merge #265, then deploy`, `yes. also file the issue`), provided the rest names no
-    `#M` and holds no hold or condition word (wait, hold, not, never, skip, until, unless, once,
-    after, when, if, before, later, tomorrow, but, a question mark, ...). An affirmative still
-    needs the `merge #N?` ask. `merge it now`, `yes but wait`, `merge #12 after CI` grant nothing.
+    continues after a separator (comma, semicolon, period, colon, exclamation mark, newline, or
+    whitespace plus `and`/`then`) still grants (`merge #265, then deploy`, `yes. also file the
+    issue`) only when the remainder STARTS with a sequencing word (then, and, and then, also,
+    and also, plus, after that), names no other PR or repo (no digit, `pull/`, `github.com` or
+    `owner/repo`), has no `?`, and holds no hold, condition, retraction or question word (see
+    `_HOLD`). Curly apostrophes count as straight ones. Anything else refuses. An affirmative
+    still needs the `merge #N?` ask. `merge it now`, `yes but wait`, `merge #12 after CI` grant
+    nothing.
   * Codex: the UserPromptSubmit input carries `transcript_path` too (a rollout JSONL). The
     question is the newest `event_msg` / `task_complete` `last_agent_message`, falling back to
     the newest assistant `response_item` message. Same rules as Claude Code.
@@ -72,9 +75,16 @@ _AFFIRM_HEAD = re.compile(r"^(?:%s)(?P<rest>.*)$" % "|".join(
     re.escape(a) for a in sorted(AFFIRMATIVES, key=len, reverse=True)), re.I | re.S)
 # what may sit between the grant words and trailing instructions: punctuation, a newline, or and/then
 _SEP = re.compile(r"^(?:[ \t]*[,;.:!]|[ \t]*\n|\s+(?:and|then)\b)", re.I)
-# a remainder with any of these is a hold or a condition, not a plain follow-on instruction
-_HOLD = re.compile(r"\b(wait|hold|not|never|skip|until|unless|once|after|when|if|before|later|"
-                   r"tomorrow|but|however|maybe|pause|stop|do not)\b|\?", re.I)
+# after the separator the remainder must START with one of these (whole word, any case)
+_SEQ = re.compile(r"^(?:and\s+then|and\s+also|and|then|also|plus|after\s+that)\b", re.I)
+# a remainder with any of these is a hold, a condition, a retraction or a question
+_HOLD = re.compile(r"\b(?:(?:wait|hold|paus|stop|skip)\w*|not|never|no|nope|nah|until|unless|once|"
+                   r"after|when|if|before|later|tomorrow|tonight|but|however|though|except|maybe|"
+                   r"do not|first|instead|actually|cancel|nevermind|nvm|jk|kidding|scratch|pending|"
+                   r"assuming|provided|soon|yet|hang|sec|check|look|review|why|how|what|did|does|"
+                   r"failed|conflict)\b|\?", re.I)
+# another PR or repo named in any form: any digit, a PR URL, github.com, or an owner/repo token
+_OTHER_REF = re.compile(r"\d|pull/|github\.com|\b[\w.-]+/[\w.-]+\b|\bPRs?\b\s*#", re.I)
 _TAIL_PUNCT = re.compile(r"[\s.!,]+$")
 _CLOSERS = "`*_\"')]>"
 TRANSCRIPT_TAIL = 8 * 1024 * 1024
@@ -444,10 +454,18 @@ def resolve_repo(cwd, reply, cfg, n=None):
 
 
 def _plain_tail(rest):
-    """True when `rest` (the words after the grant words) is a separator then follow-on
-    instructions with no other PR number and no hold or condition word."""
-    return bool(_SEP.match(rest)) and not re.search(r"#\d+", rest) \
-        and not _HOLD.search(rest) and not _NEGATION.search(rest)
+    """True when `rest` (the words after the grant words) is a separator, then a sequencing
+    word (_SEQ), then follow-on instructions that name no other PR or repo and hold no hold,
+    condition, retraction or question word. Anything else refuses (fail closed)."""
+    if not _SEP.match(rest):
+        return False
+    text = rest.replace("’", "'").replace("‘", "'")
+    body = re.sub(r"^[\s,;.:!]+", "", text)
+    m = _SEQ.match(body)
+    if not m:
+        return False
+    after = body[m.end():]
+    return not _OTHER_REF.search(text) and not _HOLD.search(after) and not _NEGATION.search(after)
 
 
 def classify(prompt):
@@ -674,6 +692,26 @@ def selftest():
                                "yes, unless CI fails", "yes, and what about the nits?",
                                "merge it now", "yes after CI")):
             check("affirmative trailing refusal: %r" % w, prompt(w, session="tx%d" % i) is None)
+        for i, w in enumerate(("merge #265, then deploy", "merge #265 and do x, y, z")):
+            check("trailing grant (spec): %r" % w,
+                  (prompt(w, session="tp%d" % i, tpath=False) or {}).get("pr") == 265)
+        for i, w in enumerate(("merge #12: why did it fail", "merge #12. did CI pass",
+                               "merge #12: failed with a conflict, rebase it", "merge #12. thoughts",
+                               "merge #12. scratch that", "merge #12, in example/other",
+                               "merge #12, I meant 13", "merge #12.5", "merge #12, pending CI",
+                               "merge #12, assuming CI passes", "merge #12, as soon as CI is green",
+                               "merge #12, then deploy, github.com/o/r/pull/13",
+                               "merge #12, then PR 13")):
+            check("trailing refusal (review): %r" % w,
+                  prompt(w, session="tb%d" % i, tpath=False) is None)
+        for i, w in enumerate(("ok, let me check", "ok, one sec", "ok, hang on",
+                               "yes, I'd like to look first", "yes, nevermind", "ok, cancel that",
+                               "yes, jk", "y, nah", "ok, actually close it instead",
+                               "yes, pending CI", "ok, waiting on CI",
+                               "ok, don’t merge yet", "yes, github.com/o/r/pull/13",
+                               "yes, sorry, PR 13", "yes, tonight", "yes, though let me check the diff")):
+            check("affirmative trailing refusal (review): %r" % w,
+                  prompt(w, session="tc%d" % i) is None)
         check("trailing instructions after an affirmative still need the ask",
               prompt("yes, and then do X", session="tn", tpath=False) is None)
         transcript("merge #12?")
