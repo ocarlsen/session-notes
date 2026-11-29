@@ -51,7 +51,8 @@ a root of the user's own that contains shared/ is never edited, only named.
 Undelivered or staged bus mail is carried over, not a reason to refuse.
 
 Order, as `migrate --dry-run` prints it: launchctl bootout of the bus-nudge job (only if it is
-loaded; the loop holds the lock), the checks, the roots fix, the moves and merges, the config edit
+loaded; the loop holds the lock), a wait of up to LOCK_WAIT seconds for that lock to be released,
+the checks, the roots fix, the moves and merges, the config edit
 (computed before anything moves), verification, then launchctl bootstrap of the job (only if it
 was loaded). The job's plist is not touched: nothing in it names a state path. Every early exit
 bootstraps the job back, and a launchctl failure is reported with a nonzero exit.
@@ -87,6 +88,10 @@ KEEP_NEW_DIRS = ("pane_state", "time-sense", "primed", "turn")
 JOB = "bus-nudge"
 # Written when a migration completes: from then on the old default dirs are only ever reported.
 MARKER = ".state-home-migrated"
+# `launchctl bootout` returns before the old bus_nudge has exited and dropped its flock: wait this
+# long (polling every LOCK_POLL seconds) for the lock before the blockers look at it.
+LOCK_WAIT = 10.0
+LOCK_POLL = 0.2
 
 
 class StateError(Exception):
@@ -550,6 +555,24 @@ def _flock_held(path):
         fh.close()
 
 
+def _bus_locks(pl):
+    """The bus_nudge.lock files that exist under the plan's sources and the shared dir."""
+    src = pl["sources"]
+    dirs = list(src["claude"]) + list(src["leftovers"]) + [layout(src["home"])["shared"]]
+    return [p for p in (os.path.join(d, "bus_nudge.lock") for d in dirs) if os.path.exists(p)]
+
+
+def wait_for_bus_lock(pl, timeout=LOCK_WAIT, poll=LOCK_POLL, sleep=time.sleep, clock=time.monotonic):
+    """Poll (never writing) until no bus_nudge.lock is held. True when released, False at the timeout."""
+    locks = [os.path.realpath(p) for p in _bus_locks(pl)]
+    end = clock() + timeout
+    while any(_flock_held(p) for p in locks):
+        if clock() >= end:
+            return False
+        sleep(poll)
+    return True
+
+
 def blockers(pl, fix_roots=False, rs=None, codex_dir=None, now=None):
     """Reasons a migration must not run now, from the plan's sources (old paths) and the home."""
     import reflect_lock
@@ -560,9 +583,8 @@ def blockers(pl, fix_roots=False, rs=None, codex_dir=None, now=None):
     out = []
     old = list(src["claude"]) + list(src["leftovers"])
     shared_dirs = old + [lay["shared"]]
-    for d in shared_dirs:
-        p = os.path.join(d, "bus_nudge.lock")
-        if os.path.exists(p) and _flock_held(os.path.realpath(p)):
+    for p in _bus_locks(pl):
+        if _flock_held(os.path.realpath(p)):
             out.append("the bus_nudge loop is running (it holds %s)" % p)
     agent_dirs = old + list(src["codex"]) + [lay["claude"], lay["codex"]]
     for d in agent_dirs:
@@ -733,7 +755,7 @@ def _launchctl(run, *args):
 
 
 def migrate(env=None, dry_run=False, out=None, run=subprocess.run, platform=None, user_home=None,
-            fix_roots=False, codex_dir=None):
+            fix_roots=False, codex_dir=None, sleep=time.sleep, clock=time.monotonic):
     out = out or sys.stdout
     env = os.environ if env is None else env
     pl = plan(env, codex_dir)
@@ -760,6 +782,8 @@ def migrate(env=None, dry_run=False, out=None, run=subprocess.run, platform=None
     steps = []
     if on_mac:
         steps.append("launchctl bootout %s   (only if it is loaded; the bus_nudge loop holds its lock)" % target)
+    if on_mac:
+        steps.append("wait up to %ds for the old bus_nudge loop to release its lock" % LOCK_WAIT)
     steps.append("refuse if the bus_nudge lock is held, a reflect.lock is live, a pane is working, a"
                  " file conflicts, or a Codex writable root contains shared/")
     if rs["exposed"] and fix_roots:
@@ -794,20 +818,30 @@ def migrate(env=None, dry_run=False, out=None, run=subprocess.run, platform=None
                 out.write("refused, nothing changed: could not stop the bus-nudge job (launchctl bootout"
                           " exit %d: %s)\n" % (r.returncode, (r.stderr or "").strip()))
                 return 1
+    rc = 1
+    boot_failed = False
     try:
-        rc = _run(pl, rs, env, codex_dir, fix_roots, out)
-    except (notes_config.ConfigError, StateError, OSError, ValueError) as exc:
-        out.write("migrate FAILED: %s\n" % exc)
-        rc = 1
-    if loaded:
-        r = _launchctl(run, "bootstrap", "gui/%d" % os.getuid(), plist)
-        if r.returncode != 0:
-            out.write("WARNING: the bus-nudge job is NOT running: launchctl bootstrap exit %d (%s). Start it"
-                      " with: launchctl bootstrap gui/%d %s\n"
-                      % (r.returncode, (r.stderr or "").strip(), os.getuid(), plist))
-            rc = rc or 1
-        else:
-            out.write("bootstrapped %s again\n" % launch.label(JOB))
+        if loaded and not wait_for_bus_lock(pl, sleep=sleep, clock=clock):
+            out.write("note: a bus_nudge lock was still held %ds after bootout (the old loop, or another"
+                      " process)\n" % LOCK_WAIT)
+        try:
+            rc = _run(pl, rs, env, codex_dir, fix_roots, out)
+        except (notes_config.ConfigError, StateError, OSError, ValueError) as exc:
+            out.write("migrate FAILED: %s\n" % exc)
+            rc = 1
+    finally:
+        # Even a Ctrl-C (re-raised after this) puts the job back.
+        if loaded:
+            r = _launchctl(run, "bootstrap", "gui/%d" % os.getuid(), plist)
+            if r.returncode != 0:
+                boot_failed = True
+                out.write("WARNING: the bus-nudge job is NOT running: launchctl bootstrap exit %d (%s). Start"
+                          " it with: launchctl bootstrap gui/%d %s\n"
+                          % (r.returncode, (r.stderr or "").strip(), os.getuid(), plist))
+            else:
+                out.write("bootstrapped %s again\n" % launch.label(JOB))
+    if boot_failed:
+        rc = rc or 1
     return rc
 
 
@@ -845,6 +879,7 @@ def _run(pl, rs, env, codex_dir, fix_roots, out):
     out.write("verified: nothing in the state home resolves under an agent home, and no Codex writable"
               " root contains shared/\n")
     if src["after_default"]:
+        os.makedirs(src["home"], exist_ok=True)
         with open(os.path.join(src["home"], MARKER), "w") as fh:
             fh.write("1\n")
     return 0
