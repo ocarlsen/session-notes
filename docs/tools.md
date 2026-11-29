@@ -433,8 +433,8 @@ never writable from a Codex sandbox. `bin/state_home.py`:
 | Command | What it does |
 | --- | --- |
 | `state_home.py plan` | What a migration would do, in order, and what would stop it. Changes nothing. |
-| `state_home.py migrate [--dry-run]` | Moves an older layout in (an allowlist of file names, links resolved, no compatibility links, old directories left empty). Refuses while the bus_nudge lock is held, a reflect.lock is live or a pane is working. Stops the bus-nudge LaunchAgent first and bootstraps it again after. |
-| `state_home.py verify` | Fails if anything in the home resolves under `~/.claude` or `~/.codex`. |
+| `state_home.py migrate [--dry-run] [--fix-roots]` | Moves an older layout in (an allowlist of file names, links resolved, no compat links, old directories left empty). A destination that already exists is merged entry by entry (ledgers get the old file's missing lines appended; two different same-name files that cannot merge refuse, with the next step). Refuses while the bus_nudge lock is held, a reflect.lock is live, a pane is working, or a Codex writable root contains `shared/` (`--fix-roots` rewrites the managed roots first; a root of your own is named, never edited). Boots the bus-nudge LaunchAgent out first (if loaded) and bootstraps it back on every exit, reporting a launchctl failure; its plist is not touched. |
+| `state_home.py verify` | Fails if anything in the home resolves under `~/.claude` or `~/.codex`, or a Codex writable root contains `shared/`. |
 | `state_home.py codex-roots --codex-dir DIR [--apply]` | Previews (or applies) the managed `writable_roots` entries in Codex's `config.toml`; your own roots are kept. |
 
 ## live: what just happened, across scopes
