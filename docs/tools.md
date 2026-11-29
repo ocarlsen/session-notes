@@ -169,10 +169,15 @@ state dir do not move it): repo, PR number, time, the prompt verbatim, the sessi
 only when the previous reply's final sentence is that ask and no human prompt came after the
 reply (a "no, rebase first" in between voids it); the previous reply is read from the Claude
 transcript or the Codex rollout. The first prompt of a session, bus nudges and bcast lines grant
-nothing. The repo comes from the cwd's `origin`, else the one `owner/repo` or PR URL the reply
-names, else the one github checkout under a configured scope root; a reply that names a repo
-other than the cwd's grants nothing; with none, `merge` refuses the grant and says to ask from
-inside the repo or name it (`merge #N in owner/repo?`).
+nothing. The repo comes from the ask itself when it names one (`merge #N in owner/repo?`, and its N
+matches the grant's N), even when that is not the cwd's repo; else the cwd's `origin`; else the
+one `owner/repo` or PR URL the reply names; else the one github checkout under a configured
+scope root. Conflicts grant nothing: an ask naming one repo with a PR URL for another, or a bare
+ask whose PR URL names a repo other than the cwd's. A typed `merge #N` uses the reply's repo only
+when the reply asked about that same N; otherwise it takes the cwd's repo or scope child. With no
+repo at all, `merge` refuses the grant. Every refusal that teaches the ask also teaches the
+`merge #N in owner/repo?` form. A PR URL for another repo in the reply grants nothing from a typed
+prompt either. A yes to a named-repo ask drops that session's other live grants for the same PR.
 
 `merge` then requires an unexpired (30 minutes), unused grant for that repo and PR, and a newest
 APPROVE verdict whose GitHub `created_at` is EARLIER than the yes (a push after the yes needs a
@@ -220,8 +225,8 @@ it reuses `wt.py`'s GitHub access (`[wt].token_command`, `$WT_GH`) and its verdi
 
 Exit codes: 1 fatal, a refusal or a selftest failure, 2 usage error (argparse), 3 token command failed, 4 the head moved since `prepare`. A PR diff that is not UTF-8 is a clear exit 1. `test_edit_check.py` decodes a non-UTF-8 diff (file or stdin) with replacement and a warning.
 The `/review` skill (and `$review` in Codex) is the procedure: checks and rebase, `prepare`, a
-reviewer sub-agent at high effort, `post`, then ask the user `merge #N?` (name `owner/repo`
-when not inside the checkout) and, on their yes, `wt merge`.
+reviewer sub-agent at high effort, `post`, then ask the user `merge #N?` (write `merge #N in owner/repo?`
+when the session's folder is not a checkout of the PR's repo) and, on their yes, `wt merge`.
 
 `bin/test_edit_check.py` reads a unified diff on stdin (or `--diff-file`) and reports every
 removed or changed line in a test, fixture or guard file, every deleted test file, and every

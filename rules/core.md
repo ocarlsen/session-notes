@@ -32,7 +32,7 @@ The full contract (Review contract, below in this block or imported next to this
 reference. In short: the reviewer gets fresh context and the
 test-edit check output first, tries to REFUTE the change, quotes code for every finding, and ends
 with APPROVE or CHANGES as a PR comment. At most 2 fix rounds. On APPROVE the session asks
-the user `merge #N?` (one PR per question) and merges only on their yes: `wt merge` refuses without it.
+the user `merge #N?` (one PR per question; `merge #N in owner/repo?` when the session's folder is not a checkout of the PR's repo) and merges only on their yes: `wt merge` refuses without it.
 
 ## Effort and models
 - Effort is medium by default, set once by setup (Claude: `CLAUDE_CODE_SUBAGENT_EFFORT`; Codex:
