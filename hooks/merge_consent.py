@@ -31,8 +31,6 @@ Grant rules:
     `#M` and holds no hold or condition word (wait, hold, not, never, skip, until, unless, once,
     after, when, if, before, later, tomorrow, but, a question mark, ...). An affirmative still
     needs the `merge #N?` ask. `merge it now`, `yes but wait`, `merge #12 after CI` grant nothing.
-  * Harness-injected `user` entries in a Claude transcript (text opening with a hyphenated tag such
-    as `<task-notification>` or `<system-reminder>`) are not human prompts and do not void a yes.
   * Codex: the UserPromptSubmit input carries `transcript_path` too (a rollout JSONL). The
     question is the newest `event_msg` / `task_complete` `last_agent_message`, falling back to
     the newest assistant `response_item` message. Same rules as Claude Code.
@@ -233,17 +231,6 @@ def _blocks_text(content, kinds):
     return ""
 
 
-# The harness writes background-task notifications, system reminders and command echoes as
-# `user` entries whose text opens with a hyphenated tag (`<task-notification>`). They are not the
-# human, so they must not void a yes. Hyphenated only: a human message that opens with `<div>`
-# or `<3` still counts as a human prompt.
-_INJECTED = re.compile(r"^\s*<[a-z][a-z0-9]*(?:-[a-z0-9]+)+[\s>]", re.I)
-
-
-def _injected(text):
-    return bool(_INJECTED.match(text or ""))
-
-
 def _human_claude(e):
     """The text of a Claude Code transcript entry that is a human prompt, else None (tool
     results, injected meta entries and non-message entries are not)."""
@@ -251,10 +238,9 @@ def _human_claude(e):
         return None
     c = (e.get("message") or {}).get("content")
     if isinstance(c, str):
-        return None if _injected(c) else c
+        return c
     if isinstance(c, list) and not any(isinstance(b, dict) and b.get("type") == "tool_result" for b in c):
-        t = _blocks_text(c, ("text",))
-        return None if _injected(t) else (t or "[non-text prompt]")
+        return _blocks_text(c, ("text",)) or "[non-text prompt]"
     return None
 
 
@@ -668,7 +654,7 @@ def selftest():
         check("headless run: nothing", prompt("merge #12", session="s15", env={"CLAUDE_CODE_ENTRYPOINT": "sdk-cli"}) is None)
         check("no transcript for a bare yes: nothing", prompt("yes", session="s16", tpath=False) is None)
 
-        # trailing instructions and injected entries
+        # trailing instructions
         transcript("Ready: merge #12?")
         for i, w in enumerate(("merge #12 and then open the nits PR", "merge #12, then deploy",
                                "merge #12; then deploy", "merge #12. Then file the issue",
@@ -690,27 +676,6 @@ def selftest():
             check("affirmative trailing refusal: %r" % w, prompt(w, session="tx%d" % i) is None)
         check("trailing instructions after an affirmative still need the ask",
               prompt("yes, and then do X", session="tn", tpath=False) is None)
-
-        def transcript_after_ask(entry_text):
-            u = lambda t: {"type": "user", "message": {"role": "user", "content": t}}
-            a = lambda t: {"type": "assistant", "message": {
-                "role": "assistant", "content": [{"type": "text", "text": t}]}}
-            with open(tp, "w") as fh:
-                for ev in (u("hi"), a("Ready: merge #12?"), u(entry_text)):
-                    fh.write(json.dumps(ev) + "\n")
-        transcript_after_ask("<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n"
-                             "</task-notification>")
-        check("yes after `merge #12?` then a <task-notification> user entry grants #12",
-              (prompt("yes", session="ti1") or {}).get("pr") == 12)
-        transcript_after_ask("<system-reminder>Background task done.</system-reminder>")
-        check("a <system-reminder> user entry does not void the yes",
-              (prompt("yes", session="ti2") or {}).get("pr") == 12)
-        transcript_after_ask("actually, rebase first")
-        check("a real human prompt between the ask and the yes still grants nothing",
-              prompt("yes", session="ti3") is None)
-        transcript_after_ask("<div>rebase first</div>")
-        check("a human message opening with a non-hyphenated tag still voids the ask",
-              prompt("yes", session="ti4") is None)
         transcript("merge #12?")
 
         # the grant file: expiry, single use, repo and PR binding
