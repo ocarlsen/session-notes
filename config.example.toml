@@ -88,6 +88,15 @@ sweep_roots = ["~/Projects"]
 # path = "~/.claude/CLAUDE.md"
 # bytes = 8000
 
+[global]
+# true = the GLOBAL store (MEMORY.md, REFERENCE.md, RESUME.md, memory files) is ONE store for
+# Claude and Codex, at <shared_stores_dir>/<encoded home>, in every folder (isolated scopes
+# included; an isolated scope still never shares its SCOPE store). Preview with
+# `python3 bin/shared_store.py global-plan`, switch with `enable-global` (it copies, verifies,
+# keeps the old stores, and writes this block for you). paths.global_store then names only the
+# old Claude store. A new install with both agents gets it by default.
+shared = false
+
 [wt]
 # bin/wt.py: a worktree per change, and a PR lifecycle gated on a review verdict.
 # Shell command whose stdout is a GitHub token; wt exports it as GH_TOKEN for every gh call.

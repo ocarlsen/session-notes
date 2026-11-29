@@ -52,6 +52,11 @@ if out=$(python3 "$ROOT/tests/test_state_home.py" 2>&1); then
 else
   echo "FAIL tests/test_state_home.py"; echo "$out" | grep -v '^ok' | sed 's/^/    /'; fail=1
 fi
+if out=$(python3 "$ROOT/tests/test_global_store.py" 2>&1); then
+  echo "PASS tests/test_global_store.py"
+else
+  echo "FAIL tests/test_global_store.py"; echo "$out" | grep -v '^ok' | sed 's/^/    /'; fail=1
+fi
 
 # No test may write into the real home. session-notes' old default state lived
 # under ~/.claude/session-notes and its config lives under ~/.config/session-notes,

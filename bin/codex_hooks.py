@@ -35,7 +35,8 @@ from another checkout rewrites only the launcher and nothing needs re-trusting. 
 launcher would point at a checkout that goes away): install from the main checkout.
 
 What gets registered (every command is prefixed SESSION_NOTES_AGENT=codex):
-  SessionStart      codex_session_start (boot load), session_pane_registry
+  SessionStart      codex_session_start (boot load), codex_global_start (the shared global
+                    store, additionalContextLimit 20000), launch_warning, session_pane_registry
   UserPromptSubmit  time_sense, session_bus_hook, merge_consent
   Stop              session_bus_hook
   PreToolUse        Bash|apply_patch: checkout_guard
@@ -59,7 +60,16 @@ import subprocess
 import sys
 import tempfile
 
-OWNED = ("codex_session_start.py", "time_sense.py", "session_bus_hook.py",
+# The Codex SessionStart handler for the shared GLOBAL store (hooks/codex_global_start.py) asks
+# Codex for this many tokens of additionalContext, so the full index and the global RESUME load
+# with no spill. The hook caps its own output at GLOBAL_BOOT_BYTES (tokens x 3, the ratio the
+# project handler's 4000 tokens / 12000 chars already uses). One home for the number: the
+# registration below, the hook and boot_budget.py all read it here.
+GLOBAL_CONTEXT_TOKENS = 20000
+BYTES_PER_TOKEN = 3
+GLOBAL_BOOT_BYTES = GLOBAL_CONTEXT_TOKENS * BYTES_PER_TOKEN
+
+OWNED = ("codex_session_start.py", "codex_global_start.py", "launch_warning.py", "time_sense.py", "session_bus_hook.py",
          "session_pane_registry.py", "em_dash_guard.py", "checkout_guard.py", "merge_consent.py")
 # Hooks that fail CLOSED (exit 2) when their script is missing. One source: the launcher
 # script is generated from this tuple.
@@ -87,6 +97,13 @@ def desired(launcher):
             {"matcher": "startup|resume|compact",
              "hooks": [h("codex_session_start.py", statusMessage="Loading session notes",
                          timeout=10, additionalContextLimit=4000)]},
+            # the shared GLOBAL store, a second handler with its own explicit limit (silent while
+            # [global] shared is off, so hooks.json does not depend on the config)
+            {"matcher": "startup|resume|compact",
+             "hooks": [h("codex_global_start.py", statusMessage="Loading global memory", timeout=10,
+                         additionalContextLimit=GLOBAL_CONTEXT_TOKENS)]},
+            # one line when the launch folder is a checkout nested under a scope root
+            {"matcher": "startup|resume", "hooks": [h("launch_warning.py", timeout=10)]},
             {"hooks": [h("session_pane_registry.py", timeout=10)]},
         ],
         "UserPromptSubmit": [

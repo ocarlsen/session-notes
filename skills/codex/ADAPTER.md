@@ -17,6 +17,12 @@ anything under `~/.claude` (or the configured `paths.claude_home`), even to comp
 keeps the two agents' memories separate on purpose. The helpers refuse a Codex path under
 the Claude home; do not work around that.
 
+One exception holds no Claude path: a SHARED store. When `notes_config.py --stores` prints a
+store under the shared stores root (`~/.local/share/session-notes/stores/...`), both agents read
+and write that one folder on purpose. That is the case for the global store when the config has
+`[global] shared = true`, in EVERY folder, and for a scope with `shared_store = true`. Use the
+printed path; every reflect there takes the store's `.reflect.lock`.
+
 ## Writing memory
 
 Only the reflect procedure writes the store. When the user says "remember this" outside

@@ -9,6 +9,9 @@ hook does the same job: on startup, resume and after compaction (Codex reports s
 What it loads, in order (each only if present and non-empty):
   <global store>/MEMORY.md, <global store>/RESUME.md,
   <project store>/MEMORY.md, <project store>/RESUME.md
+(With [global] shared on, the global pair is NOT loaded here: codex_global_start.py, a second
+SessionStart handler with its own 20,000-token limit, loads it, and this handler's caps are
+unchanged.)
 then the live-context block (bin/live.py: what other sessions just did), which only uses
 what is left of the budget after those files. The stores come from
 notes_config.stores_for(cwd) in codex mode: a configured scope that holds cwd, else the cwd's git root. Nothing under ~/.claude is ever read; the live
@@ -166,6 +169,8 @@ def plan_context(cwd, cfg=None):
     for label, store in (("global", stores["global"]), ("project", stores["project"])):
         if not store:
             continue
+        if label == "global" and notes_config.global_shared(cfg):
+            continue  # the shared global store has its own handler (codex_global_start.py)
         for name in ("MEMORY.md", "RESUME.md"):
             path = os.path.join(store, name)
             text, problem = _read_checked(path)

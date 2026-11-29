@@ -67,6 +67,7 @@ def state_home():
     return os.path.expanduser(STATE_HOME)
 
 
+
 DEFAULTS = {
     "agent": {
         # Which agent these tools serve: "claude" or "codex".
@@ -185,6 +186,15 @@ DEFAULTS = {
     # empty, meaning ~/.claude/projects/<encoded root>/memory. `shared_store = true` opts the
     # scope into ONE store for both agents under paths.shared_stores_dir (see store_for).
     "scopes": [],
+    # ONE global memory store for both agents (see global_slug / shared_global_store).
+    "global": {
+        # true = the global store (MEMORY.md, REFERENCE.md, RESUME.md, memory files) lives at
+        # <paths.shared_stores_dir>/<slug of your home> and BOTH agents read and write it, in
+        # every folder, isolated scopes included. `shared_store.py global-plan` previews the
+        # switch, `shared_store.py enable-global` makes it. paths.global_store then names only
+        # the OLD Claude store (the migration source); the old stores are never touched.
+        "shared": False,
+    },
     # Per-file boot budgets that win over the per-kind ones in [budgets]: one
     # [[budget_file]] block per file, with `path` and `bytes`.
     "budget_file": [],
@@ -325,6 +335,24 @@ def _under(path, root):
     return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
 
 
+def global_shared(cfg):
+    """True when the global store is the one shared store ([global] shared). Tolerates a
+    hand-built cfg dict with no [global] table (selftests build those)."""
+    return bool((cfg.get("global") or {}).get("shared"))
+
+
+def global_slug():
+    """The folder name of the shared global store: Claude Code's encoding of the home directory
+    (the process HOME, so a sandboxed HOME gets its own)."""
+    return encode_project_dir("~")
+
+
+def shared_global_store(cfg):
+    """<paths.shared_stores_dir>/<global slug>: the global store both agents use when
+    [global] shared is true. Computable whether or not the switch is on (migration needs it)."""
+    return os.path.join(cfg["paths"]["shared_stores_dir"], global_slug())
+
+
 def codex_project_store(root, codex_home):
     """The Codex store for a project folder: same encoding as Claude's projects/."""
     return os.path.join(codex_home, "session-notes", "projects",
@@ -386,6 +414,13 @@ def _resolve(cfg, base=None, env=None):
     # A derived store (not named in the config) is created on the first save, so
     # "missing" is normal for it until then; a named one that is missing is a typo.
     p["global_store_derived"] = kind == "codex" or not p["global_store"]
+    if not isinstance(p["global_store"], str):
+        raise ConfigError("paths.global_store must be a path string, got %r" % (p["global_store"],))
+    # The two per-agent global stores, whatever the switch below does: the sources a migration
+    # reads (never written by it). `claude_global_store` honors a custom paths.global_store.
+    p["claude_global_store"] = _abs(p["global_store"], base) if p["global_store"].strip() else os.path.join(
+        p["claude_home"], "projects", encode_project_dir("~"), "memory")
+    p["codex_global_store"] = os.path.join(a["codex_home"], "session-notes", "global")
     if kind == "codex":
         notes = os.path.join(a["codex_home"], "session-notes")
         if explicit_state:  # an explicit state_dir describes the Claude side (see above)
@@ -399,6 +434,13 @@ def _resolve(cfg, base=None, env=None):
         raise ConfigError("paths.shared_stores_dir must be a non-empty path string, got %r"
                           % (p["shared_stores_dir"],))
     p["shared_stores_dir"] = _abs(p["shared_stores_dir"], base)
+    gshared = cfg["global"]["shared"]
+    if type(gshared) is not bool:
+        raise ConfigError("global.shared must be true or false, got %r" % (gshared,))
+    if gshared:
+        # ONE resolver for both agents, like store_for() for a scope that opted in.
+        p["global_store"] = shared_global_store(cfg)
+        p["global_store_derived"] = True
     # The home of the running agent: skills/ and skill-feedback/ live here.
     p["agent_home"] = a["codex_home"] if kind == "codex" else p["claude_home"]
     lv = cfg["live"]
@@ -454,8 +496,10 @@ def _resolve(cfg, base=None, env=None):
                               " (live is %r)" % (i, s["name"], lf, live))
         if shared and live != "shared":
             raise ConfigError("scopes[%d] (%s): shared_store = true is refused for an isolated "
-                              "scope (live = %r): an isolated scope never shares memory across "
-                              "agents" % (i, s["name"], live))
+                              "scope (live = %r): an isolated scope never shares its SCOPE store across "
+                              "agents (the global store is shared in every folder, isolated "
+                              "scopes included, when [global] shared = true)"
+                              % (i, s["name"], live))
         # A relative manifest is relative to the scope ROOT, which both agents share.
         scopes.append({"name": s["name"], "root": root, "shared_store": shared,
                        "worktree_root": _abs(wtr, root) if wtr.strip() else "",
@@ -513,7 +557,15 @@ def _resolve(cfg, base=None, env=None):
         if type(b["bytes"]) is not int or b["bytes"] <= 0:
             raise ConfigError("budget_file[%d] (%s): bytes must be a positive integer, got %r"
                               % (i, b["path"], b["bytes"]))
-        files.append({"path": _abs(b["path"], base), "bytes": b["bytes"]})
+        bpath = _abs(b["path"], base)
+        if gshared:
+            # An entry written for a per-agent global store follows the file to the shared one.
+            for old_store in (p["claude_global_store"], p["codex_global_store"]):
+                if _under(bpath, old_store):
+                    bpath = os.path.join(p["global_store"], os.path.relpath(
+                        os.path.realpath(bpath), os.path.realpath(old_store)))
+                    break
+        files.append({"path": bpath, "bytes": b["bytes"]})
     cfg["budget_file"] = files
     if kind == "codex":
         # The no-piggyback rule as a mechanism: a codex_home inside claude_home
@@ -593,6 +645,36 @@ def stores_for(cwd, cfg=None):
         if root and os.path.realpath(root) != os.path.realpath(os.path.expanduser("~")):
             out.update(root=root, project=codex_project_store(root, cfg["agent"]["codex_home"]))
     return out
+
+
+def launch_warning(cwd, cfg=None):
+    """The ONE line both agents' SessionStart hooks print for an unsupported launch folder, or "".
+
+    Unsupported: cwd is under a configured scope root but not at it, and cwd's git root is a
+    checkout (or worktree) nested STRICTLY inside that scope root. There Codex stops reading
+    AGENTS.md at the git root and Claude's autoMemoryDirectory (scope-root settings) does not
+    apply, so shared memory and scope notes may not load. Silent: at the scope root itself,
+    outside every scope, with no git root, when the git root IS the scope root, and when the
+    git root is above the scope root (the scope root then is not inside any checkout)."""
+    cfg = cfg or load()
+    cwd = os.path.realpath(os.path.expanduser(cwd))
+    best = None
+    for s in cfg["scopes"]:
+        if _under(cwd, s["root"]) and (best is None or len(s["root"]) > len(best["root"])):
+            best = s
+    if best is None:
+        return ""
+    root = os.path.realpath(best["root"])
+    if cwd == root:
+        return ""
+    git = _git_root(cwd)
+    if not git:
+        return ""
+    git = os.path.realpath(git)
+    if git == root or not _under(git, root):
+        return ""
+    return ("session-notes: shared memory and scope notes may not load here (inside a git "
+            "checkout under %s). Start Claude/Codex from %s instead." % (best["root"], best["root"]))
 
 
 def skip_in_codex(tool, why, cfg=None):
@@ -1010,6 +1092,76 @@ store = "/tmp/beta-store"
             with open(f, "w") as fh:
                 fh.write(head + '[[scopes]]\nname = "x"\nroot = "/r/x"\n' + body)
             check("control loads: shared_store %s" % tag, bool(load(f)["scopes"]))
+    # [global] shared: ONE global store for both agents; the per-agent stores stay as migration sources.
+    with tempfile.TemporaryDirectory() as d:
+        d = os.path.realpath(d)
+        saved_home = os.environ.get("HOME")
+        os.environ["HOME"] = d
+        try:
+            f = os.path.join(d, "g.toml")
+            head = '[paths]\nclaude_home = "%s/c"\nshared_stores_dir = "%s/st"\n[agent]\ncodex_home = "%s/x"\n' % (d, d, d)
+            with open(f, "w") as fh:
+                fh.write(head)
+            old_c, old_x = (load(f, env={"SESSION_NOTES_AGENT": k})["paths"]["global_store"] for k in AGENTS)
+            check("global.shared off: per-agent global stores, as before",
+                  old_c == os.path.join(d, "c", "projects", encode_project_dir("~"), "memory")
+                  and old_x == os.path.join(d, "x", "session-notes", "global"))
+            with open(f, "w") as fh:
+                fh.write(head + '[global]\nshared = true\n[[budget_file]]\npath = "%s/RESUME.md"\nbytes = 9000\n'
+                         '[[budget_file]]\npath = "%s/other.md"\nbytes = 5\n' % (old_c, d))
+            cc, cx = (load(f, env={"SESSION_NOTES_AGENT": k}) for k in AGENTS)
+            want = os.path.join(d, "st", global_slug())
+            check("global.shared: both agents resolve the one shared global store",
+                  cc["paths"]["global_store"] == cx["paths"]["global_store"] == want == shared_global_store(cc))
+            check("global.shared: the shared store is derived (created on first save), under no agent home",
+                  cc["paths"]["global_store_derived"] and not _under(want, cc["paths"]["claude_home"])
+                  and not _under(want, cx["agent"]["codex_home"]))
+            check("global.shared: the old per-agent stores stay known as migration sources",
+                  cc["paths"]["claude_global_store"] == cx["paths"]["claude_global_store"] == old_c
+                  and cx["paths"]["codex_global_store"] == old_x)
+            check("global.shared: a [[budget_file]] on the old store follows the file; others stay",
+                  [b["path"] for b in cc["budget_file"]] == [os.path.join(want, "RESUME.md"),
+                                                              os.path.join(d, "other.md")])
+            with open(f, "w") as fh:
+                fh.write(head + '[global]\nshared = "yes"\n')
+            try:
+                load(f)
+                check("global.shared non-bool refused", False)
+            except ConfigError as exc:
+                check("global.shared non-bool refused", "global.shared" in str(exc))
+        finally:
+            if saved_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = saved_home
+    # launch_warning: warn only for a git checkout nested strictly under a scope root.
+    with tempfile.TemporaryDirectory() as d:
+        import subprocess
+        d = os.path.realpath(d)
+        gitc = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com"]
+        scope = os.path.join(d, "scope")
+        nested = os.path.join(scope, "repo")
+        flat = os.path.join(d, "flat")        # a scope root that IS its own git root
+        plain = os.path.join(d, "plain")      # a scope root with no git at all
+        for x in (scope, nested, flat, plain, os.path.join(nested, "sub"), os.path.join(scope, "docs"),
+                  os.path.join(d, "outside"), os.path.join(plain, "sub")):
+            os.makedirs(x, exist_ok=True)
+        for x in (nested, flat):
+            subprocess.run(gitc + ["init", "-q", x], check=True)
+        lw = os.path.join(d, "lw.toml")
+        with open(lw, "w") as fh:
+            fh.write('[[scopes]]\nname = "s"\nroot = "%s"\n[[scopes]]\nname = "f"\nroot = "%s"\n'
+                     '[[scopes]]\nname = "p"\nroot = "%s"\n' % (scope, flat, plain))
+        lcfg = load(lw)
+        warned = launch_warning(os.path.join(nested, "sub"), lcfg)
+        check("launch warning: a checkout nested under a scope root warns, naming the scope root",
+              warned.count("\n") == 0 and scope in warned and "Start Claude/Codex from" in warned
+              and launch_warning(nested, lcfg) == warned)
+        check("launch warning: silent at the scope root, in a plain subfolder, outside every scope, "
+              "and when the scope root is its own git root",
+              launch_warning(scope, lcfg) == "" and launch_warning(os.path.join(scope, "docs"), lcfg) == ""
+              and launch_warning(os.path.join(d, "outside"), lcfg) == "" and launch_warning(flat, lcfg) == ""
+              and launch_warning(plain, lcfg) == "" and launch_warning(os.path.join(plain, "sub"), lcfg) == "")
     check("encode", encode_project_dir("/a/b.c") == "-a-b-c")
     check("array parse", parse_toml('x = ["a", "b,c"]\n') == {"x": ["a", "b,c"]}
           if _tomllib is None else True)

@@ -15,7 +15,7 @@ which side it is on:
 
 | | Claude Code | Codex |
 |---|---|---|
-| global store | `~/.claude/projects/<home>/memory` | `~/.codex/session-notes/global` |
+| global store | `~/.claude/projects/<home>/memory` | `~/.codex/session-notes/global` (both: ONE shared store when `[global] shared = true`, below) |
 | project store | a configured scope's store | `~/.codex/session-notes/projects/<encoded root>` |
 | project root | the configured scope | the configured scope, else the cwd's git root |
 | reflect lock and state | `~/.local/state/session-notes/claude` (see below) | `~/.local/state/session-notes/codex` |
@@ -31,6 +31,19 @@ SessionStart hook, `codex_save.py` and `boot_budget.py --agent codex` all read t
 `codex_save.py` accepts that root (and still refuses any other path outside the Codex home). The
 Claude side needs `autoMemoryDirectory` in the scope's `.claude/settings.local.json`:
 `python3 bin/shared_store.py settings-line --scope NAME` prints it. See `docs/tools.md` (shared store).
+
+**Shared global store (`[global] shared = true`).** The global store (index, REFERENCE.md,
+RESUME.md, memory files) can be ONE store for both agents too, at
+`~/.local/share/session-notes/stores/<encoded home>`, in every folder (isolated scopes included;
+an isolated scope still never shares its SCOPE store). `harness:` labels stay optional. A new
+install with both agents gets it by default; an upgrade is one `[y/N]` after a preview
+(`shared_store.py global-plan`, then `enable-global`, which copies, verifies and leaves the old
+stores untouched). Codex loads it through a SECOND SessionStart handler, `codex_global_start`,
+registered with `additionalContextLimit = 20000` tokens (`codex_hooks.GLOBAL_CONTEXT_TOKENS`), so
+the full MEMORY.md and the global RESUME.md load with no spill; REFERENCE.md stays the cold index.
+The project handler then loads only the project store and the live block, with its caps unchanged.
+Both agents take `<global store>/.reflect.lock` on every reflect, and the `codex_save.py commit`
+command line is unchanged, so the one saved approval rule still covers it.
 
 In codex mode a resolved store under `paths.claude_home` is a config error, not
 a warning. `python3 bin/notes_config.py --stores` prints the stores for the
@@ -121,7 +134,7 @@ desktop app's PATH lacks `~/.local/bin`):
 
 | Event | Hooks |
 |---|---|
-| SessionStart | `codex_session_start` (boot load), `session_pane_registry` |
+| SessionStart | `codex_session_start` (boot load), `codex_global_start` (the shared global store, 20,000-token limit; silent unless `[global] shared`), `launch_warning`, `session_pane_registry` |
 | UserPromptSubmit | `time_sense`, `session_bus_hook`, `merge_consent` (records the user's yes to a `merge #N?` question, read from the rollout; see "What the gate does and does not protect" in docs/tools.md for what it cannot stop) |
 | Stop | `session_bus_hook` |
 | PreToolUse (`Bash`, `apply_patch`) | `checkout_guard`: refuses an edit of a tracked file on the default branch of a main checkout (the patch text is read for its target paths, and a shell write such as a redirect, `tee`, `sed -i`, `cp`/`mv`/`rm` is judged the same way), a raw `gh pr merge`, and destructive git on a dirty tree. A refusal blocks the tool call and the model is shown the reason |

@@ -483,6 +483,31 @@ def shared_store_findings():
     return out
 
 
+def global_store_findings():
+    """Findings for a SHARED global store ([global] shared): Claude's boot set (the global and ~
+    CLAUDE.md chain) must import the shared MEMORY.md and RESUME.md and nothing under an old
+    per-agent global store, or Claude boots stale files while /reflect writes the shared one.
+    [] when the global store is not shared."""
+    cfg = _cfg()
+    if not notes_config.global_shared(cfg):
+        return []
+    out = []
+    store = cfg["paths"]["global_store"]
+    boot = [os.path.realpath(f) for f in boot_files_for_scope("~")]
+    claude_md = os.path.join(_config_dir(), "CLAUDE.md")
+    for name in ("MEMORY.md", "RESUME.md"):
+        f = os.path.join(store, name)
+        if os.path.isfile(f) and os.path.realpath(f) not in boot:
+            out.append(f"GLOBAL STORE: Claude's boot set does not import {_display(f)}. "
+                       f"Run: rules_block.py global-import --file {_display(claude_md)}")
+    for old in (cfg["paths"]["claude_global_store"], cfg["paths"]["codex_global_store"]):
+        for f in boot:
+            if notes_config._under(f, old):
+                out.append(f"GLOBAL STORE: Claude's boot set still imports {_display(f)} from the old "
+                           f"global store; remove that @import line (the shared store replaces it)")
+    return out
+
+
 _DISABLE_ENV_TRUE = {"1", "true", "yes"}
 
 
@@ -731,6 +756,26 @@ def _codex_hook():
     return codex_session_start
 
 
+def _codex_hooks():
+    import codex_hooks
+    return codex_hooks
+
+
+def _codex_global_hook():
+    """hooks/codex_global_start.py (the second SessionStart handler), imported like _codex_hook."""
+    _codex_hook()
+    had = "SESSION_NOTES_AGENT" in os.environ
+    saved = os.environ.get("SESSION_NOTES_AGENT")
+    try:
+        import codex_global_start
+    finally:
+        if had:
+            os.environ["SESSION_NOTES_AGENT"] = saved
+        else:
+            os.environ.pop("SESSION_NOTES_AGENT", None)
+    return codex_global_start
+
+
 def _codex_cfg():
     """The config as Codex sees it, whatever agent this process runs as."""
     env = dict(os.environ)
@@ -802,16 +847,20 @@ def codex_boot_report(cfg=None, scopes=None):
             continue
         cap, chain, used, problem = codex_agents_chain(s["root"], cfg)
         text, hook_entries = hook.plan_context(s["root"], cfg)
+        # The shared global store loads through its own handler and cap (codex_global_start.py).
+        gtext, global_entries = _codex_global_hook().plan_global(cfg) if notes_config.global_shared(cfg) else ("", [])
         entries = list(chain) + [(e["path"], e["bytes"], e["status"], e["reason"])
-                                 for e in hook_entries]
+                                 for e in global_entries + hook_entries]
         out.append({"name": s["name"], "root": s["root"], "entries": entries,
                     "agents_cap": cap, "agents_used": used,
                     "boot_cap": cfg["agent"]["codex_boot_bytes"], "boot_total": len(text),
+                    "global_cap": _codex_hooks().GLOBAL_BOOT_BYTES if global_entries else 0,
+                    "global_total": len(gtext),
                     "boot_bytes": len(text.encode("utf-8")),
                     # the live block only uses what the files leave, by design: shown, never a finding
                     "soft": {e["path"] for e in hook_entries if e["label"] == "live"},
                     # RESUME blocks near the cliff (plan_context's own warn mark): path -> (used, room)
-                    "warn": {e["path"]: (e["block_chars"], e["room"]) for e in hook_entries
+                    "warn": {e["path"]: (e["block_chars"], e["room"]) for e in global_entries + hook_entries
                              if e.get("warn") and e["status"] == "loaded"},
                     "problem": problem})
     return out
@@ -829,6 +878,9 @@ def codex_violations(reports):
             if status != "loaded" and path not in rep["soft"]:
                 out.append(f"FILE {_display(path)}: {status.upper()} for scope {rep['name']} "
                            f"({size:,} bytes): {reason}")
+        if rep.get("global_total", 0) > rep.get("global_cap", 0) > 0:
+            out.append(f"SCOPE {rep['name']}: global SessionStart output {rep['global_total']:,} chars "
+                       f"> the global handler's {rep['global_cap']:,} (codex_hooks.GLOBAL_BOOT_BYTES)")
         if rep["boot_total"] > rep["boot_cap"]:
             out.append(f"SCOPE {rep['name']}: SessionStart output {rep['boot_total']:,} chars "
                        f"> agent.codex_boot_bytes {rep['boot_cap']:,}")
@@ -942,6 +994,7 @@ def check_mode():
         violations.append(f"FILE {_display(path)}: {chars:,} chars over budget {budget:,}")
     violations.extend(unlisted_claude_md_findings())
     violations.extend(shared_store_findings())
+    violations.extend(global_store_findings())
     violations.extend(blind_lines())
     if not violations:
         return 0  # silent when clean

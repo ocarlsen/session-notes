@@ -153,7 +153,12 @@ def main():
         e3 = dict(env, HOME=home3, SESSION_NOTES_CONFIG=cfg3)
         r3 = subprocess.run(["sh", "install.sh", "--codex", "--yes", "--bin-dir", os.path.join(tmp, "bin3")],
                             cwd=repo, env=e3, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
-        check("a Claude home present: state_dir is not pinned", r3.returncode == 0 and open(cfg3).read() == "",
+        # INVERTED (global store PR): a new install with both agents now writes the marked
+        # `[global] shared = true` block, and nothing else, so the config is empty or exactly that block.
+        sys.path.insert(0, os.path.join(ROOT, "bin"))
+        import shared_store
+        check("a Claude home present: state_dir is not pinned",
+              r3.returncode == 0 and open(cfg3).read() in ("", shared_store.config_block()),
               (r3.stdout + r3.stderr)[-300:])
 
         # 4. no --bin-dir: nothing linked, and it says so

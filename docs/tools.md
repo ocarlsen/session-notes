@@ -399,6 +399,38 @@ home, and outside the state dir, which holds no memory.
 - **No built-in backup.** The shared store is plain files under `paths.shared_stores_dir`. Nothing
   here copies it anywhere; route that folder through your own backup.
 
+### The shared global store
+
+`[global] shared = true` in the config makes the GLOBAL store one store for both agents, at
+`<paths.shared_stores_dir>/<slug of ~>`. It holds everything (MEMORY.md, REFERENCE.md, RESUME.md,
+the memory files), both agents read all of it, and `harness:` frontmatter stays optional. It is
+shared in EVERY folder, isolated scopes (`live` other than `shared`) included; an isolated scope
+still never shares its SCOPE store. `notes_config` resolves the one path for both agents
+(`paths.global_store` then names only the old Claude store, the migration source; a
+`[[budget_file]]` entry on an old global store follows the file).
+
+- **The switch.** `shared_store.py global-state` prints `shared`, `single-agent`, `new` or
+  `upgrade`. A new install with both agents is shared by default; an upgrade is one `[y/N]` in
+  `install.sh`, after `global-plan` (a dry run that says the global store becomes shared in every
+  folder, lists what merges, and names every CLAUDE.md `@import` line of the old store to remove).
+  `enable-global` copies (never moves) the old Claude and Codex global stores into the shared one
+  with the same merge and check as a scope's `migrate`, then adds a marked `[global]` block to the
+  config, keeping a copy of the old config. It refuses on a symlink or an unknown file in an old
+  store, never touches or deletes an old store, and edits no file except the config and, through
+  `rules_block.py global-import`, a marked block in CLAUDE.md.
+- **Claude** loads it through that block of `@import` lines (issue #118: install wires them);
+  `boot_budget.py check` reports a `GLOBAL STORE` finding for a boot set that lacks them or still
+  imports the old store.
+- **Codex** loads it through a second SessionStart handler (`hooks/codex_global_start.py`) with
+  `additionalContextLimit = 20000` tokens, the full index plus the global RESUME. The project
+  handler loads only the project store and live context.
+- **Lock.** Every reflect, in either agent and any folder, takes `<global store>/.reflect.lock`
+  after the state lock (store locks sorted by store folder, `codex_save.py commit` the same).
+- **Launch folder warning.** Both agents' SessionStart hooks (`hooks/launch_warning.py`) print one
+  line when the launch folder is a git checkout nested under a scope root (Codex stops AGENTS.md
+  at the git root; Claude's `autoMemoryDirectory` applies only at the scope root). Silent at the
+  scope root, outside every scope, and when the scope root is its own git root.
+
 ### RESUME size guard
 
 `boot_budget`'s `resume_bytes` is a ceiling, and a write that crosses it is now refused, not just
