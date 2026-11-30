@@ -23,10 +23,10 @@ which side it is on:
 | boot load | `@import` in CLAUDE.md | the SessionStart hook |
 | instruction files | CLAUDE.md | AGENTS.md |
 
-**Shared store (opt-in, experimental).** Not yet proven in daily use; the default stays two
+**Shared store (opt-in, experimental).** Not yet proven in daily use; the default is two
 separate stores. A scope with `shared_store = true` has one project store for both
 agents, at `~/.local/share/session-notes/stores/<encoded root>` (`paths.shared_stores_dir`), so a
-fact either agent saves is in the other's next session. The Codex side needs nothing else: the
+fact either agent saves is meant to reach the other's next session. The Codex side needs nothing else: the
 SessionStart hook, `codex_save.py` and `boot_budget.py --agent codex` all read the resolved store.
 `codex_save.py` accepts that root (and still refuses any other path outside the Codex home). The
 Claude side needs `autoMemoryDirectory` in the scope's `.claude/settings.local.json`:
