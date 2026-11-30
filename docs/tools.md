@@ -100,7 +100,7 @@ fixed line (never the message) into its empty input box. Codex panes started wit
 | Live context | `bin/live.py` | One machine-wide rolling file of what just happened across scopes, loaded at session start. See the `live` section below. |
 | Senses | `hooks/time_sense.py` | Stamps the first prompt, and any prompt after a long gap, with the current time; after a long idle it tells the model its context may be stale. |
 | Checkout guard | `hooks/checkout_guard.py` | A PreToolUse guard that keeps edits out of a repo's main checkout, blocks raw `gh pr merge`, and stops destructive git on a dirty tree. See the `checkout_guard` section below. |
-| Shared store | `bin/shared_store.py`, `bin/resume_guard.py`, `hooks/resume_size_guard.py` | One memory store per scope for both agents, opt-in per scope, plus the write-time RESUME size guard. See the `shared store` section below. |
+| Shared store | `bin/shared_store.py`, `bin/resume_guard.py`, `hooks/resume_size_guard.py` | One memory store per scope for both agents, opt-in per scope and experimental, plus the write-time RESUME size guard. See the `shared store` section below. |
 | Example guard | `hooks/em_dash_guard.py` | A harmless PostToolUse hook showing the pattern: it flags em dashes in text the model just wrote and asks for a rewrite. |
 
 Every script has a `--selftest`; `make test` runs them all with `HOME`
