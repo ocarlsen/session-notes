@@ -344,6 +344,8 @@ refuses the tool call. The other names in `SHELL_TOOLS` are kept for other Codex
 
 ## Shared store: one memory per scope, for both agents
 
+Experimental: opt-in, and not yet proven in daily use. The default is two separate stores.
+
 By default each agent keeps its own store per scope (`<claude_home>/projects/<slug>/memory` for
 Claude, `<codex_home>/session-notes/projects/<slug>` for Codex), so a fact one learns never
 reaches the other. A scope that sets `shared_store = true` in its `[[scopes]]` entry keeps ONE
