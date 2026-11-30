@@ -238,8 +238,8 @@ def test_codex_handlers(tmp):
           == [("MEMORY.md", "loaded"), ("RESUME.md", "loaded")], [e["status"] for e in ents])
     check("REFERENCE.md stays the cold index: named, never loaded",
           "REFERENCE.md" in text and "- cold" not in text)
-    check("the global output is under its own cap, which is 20,000 tokens at the project ratio",
-          len(text) <= codex_hooks.GLOBAL_BOOT_BYTES == 60000 and codex_hooks.GLOBAL_CONTEXT_TOKENS == 20000)
+    check("the global output is under its own cap, which is 30,000 tokens at the project ratio",
+          len(text) <= codex_hooks.GLOBAL_BOOT_BYTES == 90000 and codex_hooks.GLOBAL_CONTEXT_TOKENS == 30000)
     check("project handler no longer loads the global store (its cap and live block are unchanged)",
           "hook 1199" not in css.build_context(b.home, cfg) and "global resume line" not in css.build_context(b.home, cfg)
           and cfg["agent"]["codex_boot_bytes"] == 2000)
@@ -258,8 +258,8 @@ def test_codex_handlers(tmp):
     glob = next(h for h in flat if h["command"].endswith("hook codex_global_start"))
     check("hooks.json: the project handler keeps additionalContextLimit 4000",
           proj["additionalContextLimit"] == 4000 and proj["timeout"] == 10)
-    check("hooks.json: the global handler is a SECOND handler with additionalContextLimit 20000",
-          glob["additionalContextLimit"] == 20000 and glob is not proj)
+    check("hooks.json: the global handler is a SECOND handler with additionalContextLimit 30000",
+          glob["additionalContextLimit"] == 30000 and glob is not proj)
     check("hooks.json: launch_warning is registered on SessionStart",
           any(h["command"].endswith("hook launch_warning") for h in flat))
     check("hooks.json: every registered hook name resolves to a script in hooks/",
@@ -379,12 +379,97 @@ def test_install_dry_run(tmp):
           "only one agent's home was found" in p.stdout, p.stdout[-500:])
 
 
+def test_review_round_144(tmp):
+    """Review round on #144 (B1, B2, B3): each assertion fails on c24f9e6."""
+    import notes_config
+    import codex_hooks
+    saved = os.environ.get("SESSION_NOTES_AGENT")
+    # B1: the real-size case (index 58,651 chars + RESUME 5,087 chars) loads with no cut and under the cap
+    b = Box(tmp, "b1", extra="[global]\nshared = true\n")
+    os.environ["SESSION_NOTES_CONFIG"] = b.cfg
+    import codex_global_start as gs
+    idx = "# Index\n" + "".join("- [T%d](t%d.md) - %s\n" % (i, i, "x" * 100) for i in range(1)) 
+    idx = idx + "y" * (58651 - len(idx) - 1) + "\n"
+    res = "# RESUME\n\n" + "".join("- entry %d %s\n" % (i, "z" * 40) for i in range(90))
+    res = res + "q" * (5087 - len(res) - 1) + "\n"
+    w(os.path.join(b.shared, "MEMORY.md"), idx)
+    w(os.path.join(b.shared, "RESUME.md"), res)
+    text, ents = gs.plan_global(notes_config.load(b.cfg, env={"SESSION_NOTES_AGENT": "codex"}))
+    check("B1: real-size index (58,651) + RESUME (5,087) both load whole, no cut",
+          len(idx) == 58651 and len(res) == 5087
+          and [(os.path.basename(e["path"]), e["status"]) for e in ents] == [("MEMORY.md", "loaded"), ("RESUME.md", "loaded")]
+          and "lines not shown" not in text, [(e["status"], e["reason"]) for e in ents])
+    check("B1: output stays under the cap and the cap is the decided 30,000 tokens / 90,000 chars",
+          len(text) <= codex_hooks.GLOBAL_BOOT_BYTES == 90000, len(text))
+    if saved is None:
+        os.environ.pop("SESSION_NOTES_AGENT", None)
+
+    # B2: the flag is on, the shared store was never filled, the old stores have content
+    b = Box(tmp, "b2", extra="[global]\nshared = true\n")
+    seed_old(b)
+    BB = os.path.join(BIN, "boot_budget.py")
+    check("B2: flag on + empty shared store + old content is `unmigrated`, not `shared`",
+          b.run(SS, "global-state")[1].strip() == "unmigrated")
+    rc, out, err = b.run(BB, "check")
+    check("B2: boot_budget check reports the empty shared store as a GLOBAL STORE finding",
+          rc == 1 and "shared global store" in out and "missing or empty" in out, out + err)
+    cfg_before = r(b.cfg)
+    rc, out, err = b.run(SS, "enable-global")
+    check("B2: enable-global on an unmigrated store copies the old stores and leaves the config alone",
+          rc == 0 and os.path.isfile(os.path.join(b.shared, "MEMORY.md"))
+          and "tabs over spaces" in r(os.path.join(b.shared, "MEMORY.md")) and r(b.cfg) == cfg_before
+          and b.under(snap(b.home).keys()), out + err)
+    check("B2: after the copy the state is `shared`", b.run(SS, "global-state")[1].strip() == "shared")
+    # an existing [global] table: the plan agrees with enable-global (both refuse, plan is RED) and the text is actionable
+    b = Box(tmp, "b2t", extra="[global]\nshared = false\n")
+    seed_old(b)
+    rc, out, err = b.run(SS, "global-plan")
+    rc2, out2, err2 = b.run(SS, "enable-global")
+    check("B2: an existing [global] table is a PROBLEM in the plan, and enable-global refuses with a next step",
+          rc == 1 and "PROBLEM" in out and rc2 != 0 and "enable-global" in err2 and "run" in err2,
+          out + err + out2 + err2)
+    # a symlinked config: the plan names the real target
+    b = Box(tmp, "b2l")
+    seed_old(b)
+    real = os.path.join(b.home, "tracked", "config.toml")
+    w(real, "")
+    os.remove(b.cfg)
+    os.symlink(real, b.cfg)
+    rc, out, err = b.run(SS, "global-plan")
+    check("B2: a symlinked config: the plan names the real target file", real in out, out + err)
+
+    # B3: shared is on, Codex's second handler is not registered
+    b = Box(tmp, "b3", extra="[global]\nshared = true\n")
+    w(os.path.join(b.shared, "MEMORY.md"), "# Index\n")
+    w(os.path.join(b.shared, "RESUME.md"), "# RESUME\n")
+    w(os.path.join(b.claude, "CLAUDE.md"), "# mine\n")
+    b.run(RB, "global-import", "--file", os.path.join(b.claude, "CLAUDE.md"))
+    w(os.path.join(b.codex, "hooks.json"), json.dumps({"hooks": {"SessionStart": [{"hooks": [
+        {"type": "command", "command": "SESSION_NOTES_AGENT=codex x hook codex_session_start"}]}]}}))
+    rc, out, err = b.run(BB, "check")
+    check("B3: boot_budget check flags shared-on with no codex_global_start in hooks.json",
+          rc == 1 and "codex_global_start" in out and "install.sh --codex" in out, out + err)
+    rc, out, err = b.run(BB, "--agent", "codex", "check")
+    check("B3: the codex-mode check flags it too", rc == 1 and "codex_global_start" in out, out + err)
+    w(os.path.join(b.codex, "hooks.json"), json.dumps({"hooks": {"SessionStart": [{"hooks": [
+        {"type": "command", "command": "SESSION_NOTES_AGENT=codex x hook codex_global_start"}]}]}}))
+    rc, out, err = b.run(BB, "check")
+    check("B3: registered handler: no finding about it", "codex_global_start" not in out, out + err)
+    b = Box(tmp, "b3e")
+    seed_old(b)
+    rc, out, err = b.run(SS, "global-plan")
+    check("B3: the plan names the Codex step", "install.sh --codex" in out or "trust" in out, out)
+    rc, out, err = b.run(SS, "enable-global")
+    check("B3: enable-global prints the Codex step (rerun install.sh --codex, trust the hook)",
+          rc == 0 and "install.sh --codex" in out and "trust" in out, out + err)
+
+
 def main():
     tmp = os.path.realpath(tempfile.mkdtemp(prefix="sn-global-store-"))
     real_home = os.environ.get("HOME")
     try:
         for fn in (test_switch, test_global_import, test_codex_handlers, test_launch_warning,
-                   test_boot_budget_and_lock, test_install_dry_run):
+                   test_boot_budget_and_lock, test_install_dry_run, test_review_round_144):
             fn(tmp)
     finally:
         if real_home is not None:

@@ -561,15 +561,26 @@ CONFIG_END = "# session-notes:global-store end"
 _GLOBAL_TABLE_RE = re.compile(r"^\s*\[global\]\s*(#.*)?$", re.M)
 
 
+def has_content(store):
+    """A store folder with at least one non-dot entry."""
+    return os.path.isdir(store) and any(not n.startswith(".") for n in os.listdir(store))
+
+
 def global_state(cfg):
-    """shared | single-agent | new | upgrade.
-    shared = [global] shared is already on. single-agent = only one agent's home exists (nothing
+    """shared | unmigrated | single-agent | new | upgrade.
+    shared = [global] shared is on and the shared store has content (or there is nothing to copy).
+    unmigrated = the flag is on but the shared store is empty or missing while an old global store
+    has content (a hand-set flag, a config pulled to another machine): enable-global copies, the
+    config stays. single-agent = only one agent's home exists (nothing
     to share yet). new = both exist and neither has a global store with content (the shared store
     is the default). upgrade = both exist and some old global store has content (a preview and
     one [y/N] first)."""
-    if cfg["global"]["shared"]:
-        return "shared"
     p = cfg["paths"]
+    if cfg["global"]["shared"]:
+        if not has_content(p["global_store"]) and (has_content(p["claude_global_store"])
+                                                  or has_content(p["codex_global_store"])):
+            return "unmigrated"
+        return "shared"
     if not (os.path.isdir(p["claude_home"]) and os.path.isdir(cfg["agent"]["codex_home"])):
         return "single-agent"
     for store in (p["claude_global_store"], p["codex_global_store"]):
@@ -619,7 +630,9 @@ def new_config_text(old):
     if CONFIG_BEGIN in old:
         return old
     if _GLOBAL_TABLE_RE.search(old):
-        raise ValueError("the config already has a [global] table; add `shared = true` to it by hand")
+        raise ValueError("the config already has a [global] table. Set `shared = true` in it by hand, then run "
+                         "`python3 bin/shared_store.py enable-global` again: it then copies the old stores "
+                         "and leaves the config alone")
     new = (old if not old or old.endswith("\n") else old + "\n")
     new = new + ("\n" if new.strip() else "") + config_block()
     got = notes_config.parse_toml(new)
@@ -633,6 +646,25 @@ def cmd_global_state(args):
     return 0
 
 
+def _symlink_note(path):
+    return ("%s is a symlink to %s: the block is written to THAT file (it may be tracked in another repo, "
+            "and a second machine that pulls it gets shared = true without the store; run enable-global "
+            "there too)." % (path, os.path.realpath(path)))
+
+
+def _print_codex_advice(cfg, prefix=""):
+    """What Codex needs once the global store is shared: the second handler registered AND trusted."""
+    import codex_hooks
+    chome = cfg["agent"]["codex_home"]
+    reg = codex_hooks.global_handler_registered(chome)
+    if reg:
+        print(prefix + "Codex: the second SessionStart handler is registered; trust it once in /hooks "
+              "if you have not (an untrusted hook silently does not run).")
+    else:
+        print(prefix + "Codex: run `sh install.sh --codex` from the main checkout, then trust the new hook "
+              "(codex_global_start) in /hooks, or Codex loads NO global memory.")
+
+
 def cmd_global_plan(args):
     cfg = _global_cfg()
     scope = global_scope(cfg)
@@ -642,18 +674,33 @@ def cmd_global_plan(args):
     print("state: %s" % st)
     if st == "shared":
         print("already shared: [global] shared is on; nothing to do.")
+        _print_codex_advice(cfg)
         return 0
     outputs, report, problems = build(cfg, scope, {}, over)
     for ln in report:
         print("  " + ln)
     for pr in problems:
         print("  PROBLEM " + pr)
+    path = notes_config.config_path()
+    if st == "unmigrated":
+        print("The flag [global] shared is already on but %s is empty or missing: enable-global copies the "
+              "old stores into it and leaves the config alone." % scope["store"])
+    else:
+        try:
+            new_config_text(open(path, encoding="utf-8").read() if os.path.exists(path) else None)
+        except (ValueError, OSError, UnicodeDecodeError) as exc:
+            print("  PROBLEM %s: %s" % (path, exc))
+            problems.append(str(exc))
+        if os.path.islink(path):
+            print("  NOTE " + _symlink_note(path))
     print("What the switch does:")
     print("  - the global store becomes SHARED IN EVERY FOLDER, isolated scopes included: Claude and "
           "Codex both read and write %s." % scope["store"])
     print("  - an isolated scope still never shares its SCOPE store across agents.")
     print("  - the old global stores are copied, never moved, changed or deleted; they stay as a fallback.")
-    print("  - adds a marked [global] shared = true block to %s (a backup copy is kept)." % notes_config.config_path())
+    if st != "unmigrated":
+        print("  - adds a marked [global] shared = true block to %s (a backup copy is kept)." % path)
+    _print_codex_advice(cfg, prefix="  - ")
     for line, _t in old_global_imports(cfg):
         print("  - REMOVE `%s` from your CLAUDE.md by hand: it loads the OLD store beside the shared one "
               "(rules_block.py global-import adds the shared lines in a marked block)." % line)
@@ -667,9 +714,18 @@ def cmd_enable_global(args):
     cfg = _global_cfg()
     scope = global_scope(cfg)
     if cfg["global"]["shared"]:
-        print("already shared: [global] shared is on.")
-        return 0
+        if has_content(scope["store"]):
+            print("already shared: [global] shared is on.")
+            _print_codex_advice(cfg)
+            return 0
+        rc = _do_migrate(cfg, scope, {}, _over(args))  # flag on, store empty or missing: copy only
+        if rc == 0:
+            print("[global] shared was already on; the old stores are now copied into %s." % scope["store"])
+            _print_codex_advice(cfg)
+        return rc
     path = notes_config.config_path()
+    if os.path.islink(path):
+        print("shared_store: note: " + _symlink_note(path))
     try:
         old = open(path, encoding="utf-8").read() if os.path.exists(path) else None
         new = new_config_text(old)
@@ -687,6 +743,7 @@ def cmd_enable_global(args):
     print("Global store is now shared: %s" % scope["store"])
     for line, _t in old_global_imports(cfg):
         print("REMOVE `%s` from your CLAUDE.md by hand (the old store loads beside the shared one)." % line)
+    _print_codex_advice(cfg)
     return 0
 
 

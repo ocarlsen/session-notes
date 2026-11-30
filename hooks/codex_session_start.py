@@ -10,7 +10,7 @@ What it loads, in order (each only if present and non-empty):
   <global store>/MEMORY.md, <global store>/RESUME.md,
   <project store>/MEMORY.md, <project store>/RESUME.md
 (With [global] shared on, the global pair is NOT loaded here: codex_global_start.py, a second
-SessionStart handler with its own 20,000-token limit, loads it, and this handler's caps are
+SessionStart handler with its own 30,000-token limit, loads it, and this handler's caps are
 unchanged.)
 then the live-context block (bin/live.py: what other sessions just did), which only uses
 what is left of the budget after those files. The stores come from

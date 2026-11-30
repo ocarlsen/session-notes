@@ -38,7 +38,8 @@
 #   sh install.sh                    ask about the links, then about the two edits
 #   sh install.sh --bin-dir ~/.local/bin
 #   sh install.sh --all --bin-dir ~/.local/bin
-#   sh install.sh --yes              answer yes to every question
+#   sh install.sh --yes              answer yes to every question, including the global-store
+#                                    switch of an existing setup (it copies, keeps the old stores)
 #   sh install.sh --dry-run          show what would happen
 #   sh install.sh --git-hooks <repo>  install the session-notes pre-commit into a git repo
 #                                    (chains any hook already there; see docs/tools.md, wt)
@@ -222,7 +223,7 @@ offer_global_store() {
   case $GSTATE in
     shared) echo "Global store: already shared by Claude and Codex ([global] shared is on)."; return 0 ;;
     single-agent) echo "Global store: not shared (only one agent's home was found). Run this installer again, with or without --codex, once both are installed."; return 0 ;;
-    new|upgrade) ;;
+    new|upgrade|unmigrated) ;;
     *) echo "Global store: skipped (unexpected state: $GSTATE)"; return 0 ;;
   esac
   echo "Global store (one store for Claude and Codex):"

@@ -483,6 +483,25 @@ def shared_store_findings():
     return out
 
 
+def global_common_findings():
+    """Findings that hold for a shared global store whichever agent runs the check: the shared
+    store is missing or empty (the flag was set but nothing was copied), and Codex's second
+    SessionStart handler is not registered (Codex would load no global memory)."""
+    cfg = _cfg()
+    if not notes_config.global_shared(cfg):
+        return []
+    out = []
+    store = cfg["paths"]["global_store"]
+    if not (os.path.isdir(store) and any(not n.startswith(".") for n in os.listdir(store))):
+        out.append(f"GLOBAL STORE: the shared global store {_display(store)} is missing or empty while "
+                   f"[global] shared is on. Run: python3 bin/shared_store.py enable-global (it copies the old "
+                   f"stores and leaves the config alone)")
+    advice = _codex_hooks().global_handler_advice(cfg["agent"]["codex_home"])
+    if advice:
+        out.append("GLOBAL STORE: " + advice)
+    return out
+
+
 def global_store_findings():
     """Findings for a SHARED global store ([global] shared): Claude's boot set (the global and ~
     CLAUDE.md chain) must import the shared MEMORY.md and RESUME.md and nothing under an old
@@ -491,7 +510,7 @@ def global_store_findings():
     cfg = _cfg()
     if not notes_config.global_shared(cfg):
         return []
-    out = []
+    out = global_common_findings()
     store = cfg["paths"]["global_store"]
     boot = [os.path.realpath(f) for f in boot_files_for_scope("~")]
     claude_md = os.path.join(_config_dir(), "CLAUDE.md")
@@ -937,6 +956,7 @@ def codex_check_mode():
     blind_reset()
     reports = codex_boot_report()
     violations = codex_violations(reports)
+    violations.extend(global_common_findings())
     violations.extend(blind_lines())
     warnings = codex_warnings(reports)
     for w in warnings:

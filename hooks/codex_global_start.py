@@ -10,7 +10,7 @@ It loads, in order: <global store>/MEMORY.md (the FULL index: no hot/cold cut, n
 then <global store>/RESUME.md. REFERENCE.md stays the cold index: one line names it, it is
 never loaded. The output is capped at codex_hooks.GLOBAL_BOOT_BYTES chars, and install
 registers the handler with additionalContextLimit = codex_hooks.GLOBAL_CONTEXT_TOKENS
-(20,000 tokens), so the whole index loads with no spill to a preview file. A file that still does
+(30,000 tokens), so the whole index loads with no spill to a preview file. A file that still does
 not fit is replaced by one line naming it (a RESUME.md is cut oldest-first instead, as in the
 project handler).
 
@@ -97,8 +97,9 @@ def plan_global(cfg=None):
                                     "the %d cap" % (ncut, len(block) + 2, max(left, 0), cap))
             else:
                 line = css._pointer(label, path, text)
-                parts.append(line)
-                used += len(line) + 2
+                if used + len(line) + 2 <= cap:  # the pointer counts toward the cap too
+                    parts.append(line)
+                    used += len(line) + 2
                 entry.update(status="dropped", reason="needs %d chars, %d left of the %d cap"
                              % (len(block) + 2, max(left, 0), cap))
         entries.append(entry)

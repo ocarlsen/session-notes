@@ -422,7 +422,7 @@ still never shares its SCOPE store. `notes_config` resolves the one path for bot
   `boot_budget.py check` reports a `GLOBAL STORE` finding for a boot set that lacks them or still
   imports the old store.
 - **Codex** loads it through a second SessionStart handler (`hooks/codex_global_start.py`) with
-  `additionalContextLimit = 20000` tokens, the full index plus the global RESUME. The project
+  `additionalContextLimit = 30000` tokens, the full index plus the global RESUME. The project
   handler loads only the project store and live context.
 - **Lock.** Every reflect, in either agent and any folder, takes `<global store>/.reflect.lock`
   after the state lock (store locks sorted by store folder, `codex_save.py commit` the same).

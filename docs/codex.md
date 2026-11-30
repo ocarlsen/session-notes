@@ -39,7 +39,7 @@ an isolated scope still never shares its SCOPE store). `harness:` labels stay op
 install with both agents gets it by default; an upgrade is one `[y/N]` after a preview
 (`shared_store.py global-plan`, then `enable-global`, which copies, verifies and leaves the old
 stores untouched). Codex loads it through a SECOND SessionStart handler, `codex_global_start`,
-registered with `additionalContextLimit = 20000` tokens (`codex_hooks.GLOBAL_CONTEXT_TOKENS`), so
+registered with `additionalContextLimit = 30000` tokens (`codex_hooks.GLOBAL_CONTEXT_TOKENS`), so
 the full MEMORY.md and the global RESUME.md load with no spill; REFERENCE.md stays the cold index.
 The project handler then loads only the project store and the live block, with its caps unchanged.
 Both agents take `<global store>/.reflect.lock` on every reflect, and the `codex_save.py commit`
@@ -134,7 +134,7 @@ desktop app's PATH lacks `~/.local/bin`):
 
 | Event | Hooks |
 |---|---|
-| SessionStart | `codex_session_start` (boot load), `codex_global_start` (the shared global store, 20,000-token limit; silent unless `[global] shared`), `launch_warning`, `session_pane_registry` |
+| SessionStart | `codex_session_start` (boot load), `codex_global_start` (the shared global store, 30,000-token limit; silent unless `[global] shared`), `launch_warning`, `session_pane_registry` |
 | UserPromptSubmit | `time_sense`, `session_bus_hook`, `merge_consent` (records the user's yes to a `merge #N?` question, read from the rollout; see "What the gate does and does not protect" in docs/tools.md for what it cannot stop) |
 | Stop | `session_bus_hook` |
 | PreToolUse (`Bash`, `apply_patch`) | `checkout_guard`: refuses an edit of a tracked file on the default branch of a main checkout (the patch text is read for its target paths, and a shell write such as a redirect, `tee`, `sed -i`, `cp`/`mv`/`rm` is judged the same way), a raw `gh pr merge`, and destructive git on a dirty tree. A refusal blocks the tool call and the model is shown the reason |
