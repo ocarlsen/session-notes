@@ -39,13 +39,15 @@ the user `merge #N?` (one PR per question; `merge #N in owner/repo?` when the se
   `model_reasoning_effort`).
 - Pass model and effort explicitly on every sub-agent call. A Codex `spawn_agent` child runs at
   effort LOW unless its call sets one.
-- High effort is for the reviewer and for genuine diagnosis, never for a briefed build.
+- The Claude Code reviewer runs at medium, the effort its catch rate was measured at; high costs
+  more and was never measured to find more. High effort is for genuine diagnosis, never for a
+  briefed build.
 
 | Role | Claude Code | Codex |
 |---|---|---|
 | Session (plans, orchestrates, checks) | Opus, medium | gpt-6.2-astra, medium |
 | Builder (writes the code) | Sonnet, medium | gpt-6.2-sol, medium |
-| Reviewer (refutes, fresh context) | Fable, high | gpt-6.2-astra, high |
+| Reviewer (refutes, fresh context) | Fable, medium | gpt-6.2-astra, high |
 
 Codex sub-agents: native `spawn_agent` with `model` and effort set on the call, or
 `codex --no-daemon exec -m <model>` (`--no-daemon` goes before `exec`). Codex profiles for the

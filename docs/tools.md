@@ -226,7 +226,7 @@ it reuses `wt.py`'s GitHub access (`[wt].token_command`, `$WT_GH`) and its verdi
 
 Exit codes: 1 fatal, a refusal or a selftest failure, 2 usage error (argparse), 3 token command failed, 4 the head moved since `prepare`. A PR diff that is not UTF-8 is a clear exit 1. `test_edit_check.py` decodes a non-UTF-8 diff (file or stdin) with replacement and a warning.
 The `/review` skill (and `$review` in Codex) is the procedure: checks and rebase, `prepare`, a
-reviewer sub-agent at high effort, `post`, then ask the user `merge #N?` (write `merge #N in owner/repo?`
+reviewer sub-agent at the effort the `rules/core.md` reviewer row sets, `post`, then ask the user `merge #N?` (write `merge #N in owner/repo?`
 when the session's folder is not a checkout of the PR's repo) and, on their yes, `wt merge`.
 
 `bin/test_edit_check.py` reads a unified diff on stdin (or `--diff-file`) and reports every
