@@ -23,7 +23,8 @@ which side it is on:
 | boot load | `@import` in CLAUDE.md | the SessionStart hook |
 | instruction files | CLAUDE.md | AGENTS.md |
 
-**Shared store (opt-in).** A scope with `shared_store = true` has one project store for both
+**Shared store (opt-in, experimental).** Not yet proven in daily use; the default stays two
+separate stores. A scope with `shared_store = true` has one project store for both
 agents, at `~/.local/share/session-notes/stores/<encoded root>` (`paths.shared_stores_dir`), so a
 fact either agent saves is in the other's next session. The Codex side needs nothing else: the
 SessionStart hook, `codex_save.py` and `boot_budget.py --agent codex` all read the resolved store.
