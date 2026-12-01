@@ -251,6 +251,9 @@ def commit_lock_paths(qdir, names):
             continue
         if isinstance(store, str) and notes_config._under(store, root) and os.path.realpath(store) != root:
             stores.add(os.path.realpath(store))
+    glock = reflect_lock.global_store_lock(cfg)
+    if glock:  # every reflect takes the shared global store's lock, as reflect_lock.py does
+        stores.add(os.path.realpath(os.path.dirname(glock)))
     return [notes_config.state_path("reflect.lock", cfg=cfg)] + [
         os.path.join(st, ".reflect.lock") for st in sorted(stores)]
 

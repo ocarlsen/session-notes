@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+"""launch_warning.py -- SessionStart hook for BOTH agents: warn about an unsupported launch folder.
+
+Launching inside a git checkout (or worktree) nested under a configured scope root is not
+supported: Codex stops reading AGENTS.md at the git root, and Claude's autoMemoryDirectory only
+applies at the scope root, so shared memory and scope notes may not load. This hook prints ONE
+line then (notes_config.launch_warning has the rule and the text) and nothing otherwise: silent
+at the scope root, outside every scope, and when the scope root is its own git root.
+
+Claude gets it as systemMessage (shown to the user) plus additionalContext (seen by the model);
+Codex as additionalContext. Never fails a session: any error exits 0 with no output.
+
+Install: Claude `SessionStart` (matcher startup|resume) in settings.json (install.sh); Codex through
+the launcher, `SESSION_NOTES_AGENT=codex <launcher> hook launch_warning` (codex_hooks.py).
+"""
+import json
+import os
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "bin"))
+import notes_config  # noqa: E402
+
+
+def output(line, agent):
+    """The hook's stdout for a warning line (one JSON object)."""
+    out = {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": line}}
+    if agent != "codex":
+        out["systemMessage"] = line
+    return json.dumps(out)
+
+
+def main():
+    try:
+        try:
+            payload = json.loads(sys.stdin.read() or "{}")
+        except ValueError:
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        line = notes_config.launch_warning(payload.get("cwd") or os.getcwd())
+        if line:
+            print(output(line, (os.environ.get("SESSION_NOTES_AGENT") or "claude").strip()))
+    except Exception:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

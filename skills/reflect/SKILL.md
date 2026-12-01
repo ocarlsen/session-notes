@@ -94,7 +94,11 @@ From the config printed above and the cwd:
 Note which paths currently exist; don't assume they all do.
 
 **The global store is the canonical store.** Its `MEMORY.md` and `RESUME.md` load in every
-session via native `@import` lines in the global `CLAUDE.md`. Default new memories there
+session via native `@import` lines in the global `CLAUDE.md` (`rules_block.py global-import`
+wires them in a marked block). With `[global] shared = true` it is ONE store at
+`<paths.shared_stores_dir>/<slug of ~>` that Claude and Codex both read and write in every
+folder; `paths.global_store` already names it, and every reflect takes its `.reflect.lock`
+(`reflect_lock.py` adds it to the lock list). Default new memories there
 regardless of cwd. Write to a scope store only when a memory is genuinely scope-local (detail
 about one project must NOT load in other projects' sessions). A scope store loads only if that
 folder's `CLAUDE.md` `@import`s it; if the import is missing, add it, or the store is a silent

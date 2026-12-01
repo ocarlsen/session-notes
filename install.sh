@@ -12,6 +12,10 @@
 #     (it shows what it would add and keeps a .bak-session-notes copy first);
 #     not in a terminal, or with --dry-run, it prints both for you to paste
 #   - with --all: every skill in skills/, every tool, and the optional hooks
+#   - offers ONE global memory store for Claude and Codex (bin/shared_store.py global-plan, then
+#     enable-global): default for a new install with both agents, one [y/N] with a preview for an
+#     upgrade; it copies, never moves, the old stores; and, for Claude, a marked block of @import
+#     lines for the global store in ~/.claude/CLAUDE.md (bin/rules_block.py global-import)
 #   - offers the standing rules (rules/core.md, plus an optional private addendum): in
 #     CLAUDE.md as @import lines; for Codex as a marked block in ~/.codex/AGENTS.md that
 #     every install rewrites (bin/rules_block.py)
@@ -34,7 +38,8 @@
 #   sh install.sh                    ask about the links, then about the two edits
 #   sh install.sh --bin-dir ~/.local/bin
 #   sh install.sh --all --bin-dir ~/.local/bin
-#   sh install.sh --yes              answer yes to every question
+#   sh install.sh --yes              answer yes to every question, including the global-store
+#                                    switch of an existing setup (it copies, keeps the old stores)
 #   sh install.sh --dry-run          show what would happen
 #   sh install.sh --git-hooks <repo>  install the session-notes pre-commit into a git repo
 #                                    (chains any hook already there; see docs/tools.md, wt)
@@ -68,7 +73,7 @@ while [ $# -gt 0 ]; do
                  [ -n "$2" ] || { echo "install.sh: --git-hooks needs a non-empty repo path" >&2; exit 2; }
                  GITHOOKS="$2"; GITHOOKS_SET=1; shift 2 ;;
     --codex) CODEX=1; shift ;;
-    -h|--help) sed -n '2,44p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,51p' "$0"; exit 0 ;;
     *) echo "install.sh: unknown argument $1" >&2; exit 2 ;;
   esac
 done
@@ -203,6 +208,40 @@ offer_state_home() {
     else STATE_OK=0; echo "Skipped; the old layout stays until you run: python3 $(shq "$REPO/bin/state_home.py") migrate $SH_FLAGS"; fi
   else
     STATE_OK=0; echo "To apply: python3 $(shq "$REPO/bin/state_home.py") migrate $SH_FLAGS"
+  fi
+}
+
+# The global memory store: ONE store for Claude and Codex (bin/shared_store.py global-*), shared
+# in EVERY folder, isolated scopes included. A new install with both agents gets it by default
+# ([Y/n]); an upgrade shows the plan and asks one [y/N]. The old stores are copied, never moved or
+# deleted. With one agent installed there is nothing to share yet.
+offer_global_store() {
+  echo
+  if ! GSTATE=$(python3 "$REPO/bin/shared_store.py" global-state 2>&1); then
+    echo "Global store: skipped"; echo "$GSTATE"; return 0
+  fi
+  case $GSTATE in
+    shared) echo "Global store: already shared by Claude and Codex ([global] shared is on)."; return 0 ;;
+    single-agent) echo "Global store: not shared (only one agent's home was found). Run this installer again, with or without --codex, once both are installed."; return 0 ;;
+    new|upgrade|unmigrated) ;;
+    *) echo "Global store: skipped (unexpected state: $GSTATE)"; return 0 ;;
+  esac
+  echo "Global store (one store for Claude and Codex):"
+  if ! python3 "$REPO/bin/shared_store.py" global-plan; then echo "Global store: not switched (see above)."; return 0; fi
+  go=0
+  if [ "$DRY" = 1 ]; then return 0
+  elif [ "$ASK" = 1 ]; then
+    if [ "$GSTATE" = new ] && [ "$YES" = 0 ]; then
+      printf 'Use ONE shared global store for both agents (recommended)? [Y/n] '
+      read -r answer || answer=n
+      case "$answer" in ""|y|Y|yes|YES|Yes) go=1 ;; esac
+    elif ask "Switch to the shared global store (the old stores are kept untouched)?"; then go=1
+    fi
+    if [ "$go" = 1 ]; then
+      python3 "$REPO/bin/shared_store.py" enable-global || echo "Not switched (see above); the old stores are untouched."
+    else echo "Skipped; the global store stays per agent."; fi
+  else
+    echo "To apply: python3 $(shq "$REPO/bin/shared_store.py") enable-global"
   fi
 }
 
@@ -429,6 +468,7 @@ RULE
   echo
   echo "Standing rules and session-notes lines for $(tilde "$AG") (read by Codex at every session start):"
   offer "Write the block (keeping a timestamped backup)?" apply --file "$AG"
+  offer_global_store
   # Models are set once, in rules_block.py. Top-level keys go before the first [table].
   echo
   echo "Default model and effort for $(tilde "$CT"), only where unset:"
@@ -485,7 +525,8 @@ HOOKS_JSON=$(cat <<EOF
 {
   "SessionStart": [
 $(hook "$PR"),
-$(hook "$LIVE")
+$(hook "$LIVE"),
+    {"matcher": "startup|resume", "hooks": [{"type": "command", "command": "python3 $SHOWN/hooks/launch_warning.py"}]}
   ],
   "UserPromptSubmit": [
 $(hook "$PR"),
@@ -517,6 +558,10 @@ if [ "$ASK" = 1 ]; then
   echo
   echo "Standing rules for $(tilde "$CLAUDE_DIR/CLAUDE.md") (@import lines):"
   offer "Add them (keeping a timestamped backup)?" claude-apply --file "$CLAUDE_DIR/CLAUDE.md"
+  offer_global_store
+  echo
+  echo "Global store @imports for $(tilde "$CLAUDE_DIR/CLAUDE.md") (a marked block; lines outside it are never touched):"
+  offer "Add them (keeping a timestamped backup)?" global-import --file "$CLAUDE_DIR/CLAUDE.md"
   CHECK="python3 $SHOWN/bin/session_peers.py"
   [ -n "$BIN_DIR" ] && [ -L "$BIN_DIR/session_peers" ] && CHECK="session_peers"
   cat <<EOF
@@ -544,8 +589,12 @@ $(cat "$REPO/CLAUDE.snippet.md")
 4. Add the standing rules to the same CLAUDE.md (or run: python3 $SHOWN/bin/rules_block.py claude-apply --file ~/.claude/CLAUDE.md):
 $(python3 "$REPO/bin/rules_block.py" claude-lines 2>&1)
 
+5. So Claude loads the global memory store (a marked block; run after any switch to the shared store below):
+   python3 $SHOWN/bin/rules_block.py global-import --file ~/.claude/CLAUDE.md
+
 Optional: config.example.toml lists project scopes. Check, inside tmux: python3 $SHOWN/bin/session_peers.py
 EOF
 offer_environment
 offer_state_home
+offer_global_store
 offer_jobs
