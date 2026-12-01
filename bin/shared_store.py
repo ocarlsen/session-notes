@@ -810,6 +810,23 @@ def _is_late_candidate(name, skip=()):
     return _is_memory_name(name, skip) and name.endswith(".md")
 
 
+def _is_or_under_by_identity(path, root):
+    """True when `path`, or any ancestor of its realpath, is the SAME directory as `root` by device +
+    inode (os.path.samefile). Path strings can differ for one folder (case on a case-insensitive
+    volume, firmlinks), so identity is the test. An unstattable path is not proven identical."""
+    cur = os.path.realpath(path)
+    while True:
+        try:
+            if os.path.samefile(cur, root):
+                return True
+        except OSError:
+            pass
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return False
+        cur = parent
+
+
 def late_writes(cfg, scope, over=None):
     """(record_mtime, [paths], [errors]) for a shared store whose migration is RECORDED: the
     top-level .md files of its old per-agent stores (every agent in legacy_stores) that are newer
@@ -831,8 +848,8 @@ def late_writes(cfg, scope, over=None):
     for store in legacy_stores(cfg, scope, over).values():
         if not os.path.isdir(store):
             continue
-        if notes_config._under(store, shared):
-            continue    # the old folder resolves into the shared store: it is the live store, not an old one
+        if notes_config._under(store, shared) or _is_or_under_by_identity(store, scope["store"]):
+            continue    # the old folder is, or sits under, the shared store: it is the live store, not an old one
         skip = _skip_names(scope, store)
         try:
             names = sorted(os.listdir(store))
@@ -851,6 +868,14 @@ def late_writes(cfg, scope, over=None):
             except OSError:
                 pass
     return record, out, errors
+
+
+def _same_existing_file(a, b):
+    """True when both exist and are the same file on disk (device + inode)."""
+    try:
+        return os.path.lexists(b) and os.path.samefile(a, b)
+    except OSError:
+        return False
 
 
 def fold_late_command(name):
@@ -879,7 +904,9 @@ def cmd_fold_late(args):
         if record is None:
             print("shared_store: %s has no completed-migration record; run migrate first" % dest, file=sys.stderr)
             return 2
-        inside = [o for o in late if notes_config._under(os.path.dirname(o), dest)]
+        inside = [o for o in late if notes_config._under(os.path.dirname(o), dest)
+                  or _is_or_under_by_identity(os.path.dirname(o), dest)
+                  or _same_existing_file(o, os.path.join(dest, os.path.basename(o)))]
         if inside:
             print("shared_store: refusing to fold: %s resolves inside the shared store %s; nothing was moved"
                   % (inside[0], dest), file=sys.stderr)

@@ -300,6 +300,105 @@ def test_fence_edges(tmp):
           tg.snap(e.shared) == before and not os.path.exists(os.path.join(e.shared, ".folded")))
 
 
+def _case_insensitive(tmp):
+    """True when the sandbox filesystem folds case (a file is reachable by its case-swapped name)."""
+    probe = os.path.join(tmp, "CaseProbe.tmp")
+    open(probe, "w").close()
+    try:
+        return os.path.exists(os.path.join(tmp, "caseprobe.TMP"))
+    finally:
+        os.unlink(probe)
+
+
+def _spellings(shared, tmp):
+    """Other spellings of the shared store folder: last component case-swapped (case-insensitive
+    volumes only) and the /System/Volumes/Data firmlink form (when that path exists)."""
+    out = []
+    head, tail = os.path.split(shared.rstrip(os.sep))
+    if _case_insensitive(tmp):
+        out.append(("case", os.path.join(head, tail.swapcase())))
+    else:
+        print("skipped: the case-variant spelling (case-sensitive sandbox filesystem)")
+    fl = "/System/Volumes/Data" + shared
+    if os.path.isdir(fl) and os.path.samefile(fl, shared):
+        out.append(("firmlink", fl))
+    else:
+        print("skipped: the /System/Volumes/Data spelling (path absent)")
+    return out
+
+
+def test_fence_identity(tmp):
+    """An old folder linking to the shared store by a DIFFERENT SPELLING is still the live store."""
+    import argparse
+    import contextlib
+    import io
+    import shared_store
+    ran = 0
+    for kind in ("scope", "global"):
+        for agent in notes_config.AGENTS:
+            tag0 = "%s-%s" % (kind, agent)
+            if kind == "scope":
+                probe = dd.project_box(tmp, "edge-id-probe-" + tag0)
+                shared0 = probe.pshared
+            else:
+                probe = Box(tmp, "edge-id-probe-" + tag0, extra="[global]\nshared = true\n")
+                shared0 = probe.shared
+            for sp_name, _ in _spellings(shared0, tmp):
+                tag = "%s-%s" % (tag0, sp_name)
+                if kind == "scope":
+                    d = dd.project_box(tmp, "edge-id-" + tag)
+                    name, shared = "pilot", d.pshared
+                    age(*[os.path.join(x, n) for x in (d.pold_claude, d.pold_codex) for n in os.listdir(x)], secs=14400)
+                else:
+                    d = Box(tmp, "edge-id-" + tag, extra="[global]\nshared = true\n")
+                    seed_old_resumes(d)
+                    name, shared = "global", d.shared
+                variant = dict(_spellings(shared, tmp))[sp_name]
+                rc, out, err = d.run(SS, "migrate", "--scope", name)
+                check("spelled old folder (%s): fixture migrates" % tag, rc == 0, out + err)
+                backdate_record(shared)
+                os.environ["SESSION_NOTES_CONFIG"] = d.cfg
+                cfg = notes_config.load()
+                scope = shared_store.find_scope(cfg, name)
+                old = shared_store.legacy_stores(cfg, scope)[agent]
+                shutil.rmtree(old)
+                os.symlink(variant, old)
+                late(os.path.join(shared, "RESUME.md"), "# RESUME\n\n- written since the switch\n")
+                late(os.path.join(shared, "topic-since.md"), "---\nname: topic-since\n---\nnew\n")
+                before = tg.snap(shared)
+                contents = {k: r(k) for k in before if not os.path.islink(k)}
+                for ck in notes_config.AGENTS:
+                    rc, out, err = d.run(BB, "--agent", ck, "check")
+                    check("spelled old folder (%s): %s check has no late-write finding" % (tag, ck),
+                          "newer than" not in out and "Traceback" not in out + err, (rc, out, err))
+                rc, out, err = d.run(SS, "fold-late", "--scope", name)
+                check("spelled old folder (%s): fold-late folds nothing" % tag,
+                      rc in (0, 2) and "folded " not in out, (rc, out, err))
+                check("spelled old folder (%s): shared store byte-identical, no .folded/" % tag,
+                      tg.snap(shared) == before and not os.path.exists(os.path.join(shared, ".folded"))
+                      and all(r(k) == v for k, v in contents.items()), (before, tg.snap(shared)))
+                check("spelled old folder (%s): everything written sits under the sandbox" % tag,
+                      d.under(tg.snap(d.home).keys()))
+                # backstop (b) alone: late_writes is stubbed to hand fold-late the shared files by a
+                # spelling that does not string-match the shared store path
+                real = shared_store.late_writes
+                bogus = [os.path.join(variant, "RESUME.md"), os.path.join(variant, "topic-since.md")]
+                shared_store.late_writes = lambda cfg, scope, over=None: (0.0, bogus, [])
+                try:
+                    eo, ee = io.StringIO(), io.StringIO()
+                    with contextlib.redirect_stdout(eo), contextlib.redirect_stderr(ee):
+                        rc = shared_store.cmd_fold_late(argparse.Namespace(scope=name, done=[]))
+                finally:
+                    shared_store.late_writes = real
+                check("fold-late backstop (%s): refuses with exit 2, nothing moved" % tag,
+                      rc == 2 and "refusing to fold" in ee.getvalue() and "nothing was moved" in ee.getvalue(),
+                      (rc, eo.getvalue(), ee.getvalue()))
+                check("fold-late backstop (%s): shared store unchanged, no .folded/" % tag,
+                      tg.snap(shared) == before and not os.path.exists(os.path.join(shared, ".folded")))
+                ran += 1
+    print("identity spellings exercised: %d" % ran)
+
+
 def test_nightly_counts():
     import nightly_check
     text = "SHARED STORE a: x\nGLOBAL STORE: y\nFILE z\n"
@@ -313,7 +412,7 @@ def main():
     try:
         test_nightly_counts()
         for fn in (test_global_write_fence, test_late_write_global, test_late_write_scope,
-                   test_fold_late_hard_cases, test_fence_edges):
+                   test_fold_late_hard_cases, test_fence_edges, test_fence_identity):
             fn(tmp)
     finally:
         if real_home is not None:
