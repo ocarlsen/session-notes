@@ -13,7 +13,7 @@ The rule, `check_write(path, old_text, new_text)`:
     new text is in the old text, as a multiset), so a file can be trimmed back in steps but no
     new line goes in while it is over;
   * anything else is refused with REFUSAL text: move finished items to RESUME-archive.md.
-  * the old RESUME.md of a scope that migrated to a shared store is never writable.
+  * the old RESUME.md of a scope (or the global store) that migrated to a shared store is never writable.
 The budget is never typed here: it comes from boot_budget.budget_for(path), falling back to
 boot_budget's `resume_bytes` setting for a RESUME.md in a store that has no table entry (a
 Codex git-root store). A config that cannot be read raises ConfigError: the callers fail loud.
@@ -36,7 +36,7 @@ WARN_TEXT = ("warning: %s would use %d of the %d chars Codex's SessionStart pack
              "(agent.codex_boot_bytes cap %d): near the point where older entries get cut. "
              "Move finished items to RESUME-archive.md soon.")
 ADD_REFUSAL = " While it is over budget a write may only remove lines, not add or change any."
-LEGACY_REFUSAL = ("%s is the old RESUME.md of a scope that migrated to a shared store: it is no "
+LEGACY_REFUSAL = ("%s is the old RESUME.md of a store (a scope's or the global one) that migrated to a shared store: it is no "
                   "longer read. Write the shared store's RESUME.md instead: %s")
 
 
@@ -166,9 +166,15 @@ def configured_resumes(cfg):
 
 def legacy_resumes(cfg):
     """{realpath: shared RESUME.md} of the OLD per-harness RESUME.md files of every scope that
-    opted into a shared store. They are no longer read, so nothing may write them."""
+    opted into a shared store, and of the global store's old per-agent stores once the global
+    store is shared. They are no longer read, so nothing may write them."""
     import shared_store
     out = {}
+    if notes_config.global_shared(cfg):
+        g = shared_store.global_scope(cfg)
+        shared = os.path.join(g["store"], "RESUME.md")
+        for st in shared_store.legacy_stores(cfg, g).values():
+            out[os.path.realpath(os.path.join(st, "RESUME.md"))] = shared
     for s in cfg.get("scopes", []):
         if s.get("shared_store"):
             shared = os.path.join(s["store"], "RESUME.md")

@@ -467,6 +467,19 @@ still never shares its SCOPE store. `notes_config` resolves the one path for bot
   at the git root; Claude's `autoMemoryDirectory` applies only at the scope root). Silent at the
   scope root, outside every scope, and when the scope root is its own git root.
 
+### Fencing the old stores after a switch
+
+Migration copies; the old per-agent stores stay behind and nothing boots from them. A session alive
+across the switch, native auto memory with the settings line missing, a session started from `~`
+or a nested folder can still write there. `boot_budget.py check` (both agents, so the nightly run
+too) reports it: `SHARED STORE <scope>` or `GLOBAL STORE` names (first 5, then a count) any
+top-level entry of an old per-agent store that is newer than the shared store's completed-migration
+record (`MIGRATED-FROM.txt`, and the global v2 confirmation). Dot entries, `*.md.lock` files and a
+scope manifest in the store are skipped (the same test `build()` uses). For a scope the fix is the
+printed `migrate --scope NAME --include-existing` (it writes a fresh record, which clears the
+finding; it refuses, naming files, if the shared copy of one differs). For the global store copy the
+file in by hand, then move it out of the old store.
+
 ### RESUME size guard
 
 `boot_budget`'s `resume_bytes` is a ceiling, and a write that crosses it is now refused, not just
@@ -479,8 +492,9 @@ text, as a multiset. A file can be trimmed back in steps, but nothing new goes i
 swap is refused. Anything else is refused with "move finished items to RESUME-archive.md beside
 it, verbatim, then retry". A write that is allowed but leaves a Codex-booted RESUME at 90% or more
 of the room the pack has for it prints a non-blocking warning (`codex_boot_warning`; JSON on stdout
-from the Claude hook, stderr from `codex_save`). The old RESUME.md of a scope that migrated to a shared store is no
-longer read, so a write to it is refused ("write the shared store's RESUME.md instead"). The budget is `boot_budget.budget_for(path)`, never a number typed in the
+from the Claude hook, stderr from `codex_save`). The old RESUME.md of a scope that migrated to a shared store, and the
+old per-agent global RESUME.md once `[global] shared` is on, are no longer read, so a write to
+them is refused ("write the shared store's RESUME.md instead"). The budget is `boot_budget.budget_for(path)`, never a number typed in the
 guard. Callers: `codex_save.py` (at `stage` and again at `commit`) and the Claude PreToolUse hook
 `hooks/resume_size_guard.py` (matcher `Edit|Write|MultiEdit|Bash`, installed by default). The hook
 judges the simulated result of an Edit, Write or MultiEdit on a configured store's RESUME.md,

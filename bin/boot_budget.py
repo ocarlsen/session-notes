@@ -465,6 +465,41 @@ def unmigrated_findings():
     return out
 
 
+LATE_LIST_MAX = 5
+
+
+def late_write_findings():
+    """One finding per shared store (an opted-in scope, or the shared global store) whose old
+    per-agent stores hold a file NEWER than the store's completed-migration record: a session
+    wrote there after the switch (one alive across it, native auto memory with the settings line
+    missing, a session started from ~ or a nested folder), where no agent boots from, so the
+    memory is saved and never read or merged. Agent-independent: both check modes report it."""
+    import shared_store
+    cfg = _cfg()
+    targets = [("SHARED STORE %s" % s["name"], s, s["name"]) for s in cfg.get("scopes", [])
+               if s.get("shared_store")]
+    if notes_config.global_shared(cfg):
+        targets.append(("GLOBAL STORE", shared_store.global_scope(cfg), "global"))
+    out = []
+    for label, scope, name in targets:
+        record, late = shared_store.late_writes(cfg, scope)
+        if not late:
+            continue
+        shown = ", ".join(_display(p) for p in late[:LATE_LIST_MAX])
+        more = f" (+{len(late) - LATE_LIST_MAX} more)" if len(late) > LATE_LIST_MAX else ""
+        if scope.get("is_global"):
+            fold = ("Copy each into the shared store by hand (never over a file that already exists there; "
+                    "enable-global does not re-copy), then move it out of the old store")
+        else:
+            fold = (f"Fold them in: {shared_store.migrate_command(name, cfg, scope, include_existing=True)} "
+                    f"(it never overwrites a differing file and names any; copy those lines in by hand), "
+                    f"then move the old files out of the old store")
+        out.append(f"{label}: {len(late)} file(s) in an old per-agent store are newer than the migration record "
+                   f"in {_display(scope['store'])}, so they were written where no agent boots from: "
+                   f"{shown}{more}. {fold}.")
+    return out
+
+
 def shared_store_findings():
     """One finding per shared-store scope whose Claude settings do not point native auto memory
     at the shared store: until `autoMemoryDirectory` is set in the scope's
@@ -976,6 +1011,7 @@ def codex_check_mode():
     reports = codex_boot_report()
     violations = codex_violations(reports)
     violations.extend(unmigrated_findings())
+    violations.extend(late_write_findings())
     violations.extend(global_common_findings())
     violations.extend(blind_lines())
     warnings = codex_warnings(reports)
@@ -1034,6 +1070,7 @@ def check_mode():
         violations.append(f"FILE {_display(path)}: {chars:,} chars over budget {budget:,}")
     violations.extend(unlisted_claude_md_findings())
     violations.extend(unmigrated_findings())
+    violations.extend(late_write_findings())
     violations.extend(shared_store_findings())
     violations.extend(global_store_findings())
     violations.extend(blind_lines())

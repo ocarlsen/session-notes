@@ -186,6 +186,12 @@ def has_memory_files(scope, store):
     return bool(_entries(store, _skip_names(scope, store))[0])
 
 
+def _is_memory_name(name, skip=()):
+    """THE test for "a top-level entry of an old store that migration cares about": not a dot
+    entry, not a skipped (structural) name, not a writer's `<name>.md.lock`."""
+    return not (name.startswith(".") or name in skip or name.endswith(".md.lock"))
+
+
 def _entries(store, skip=(), refuse_links=False):
     """({name: text}, [problem]) for a store's top-level files; a missing store is empty (the
     callers that need it to exist say so). A `<name>.md.lock` file is a writer's lock, never a
@@ -194,7 +200,7 @@ def _entries(store, skip=(), refuse_links=False):
     if not os.path.isdir(store):
         return files, problems
     for name in sorted(os.listdir(store)):
-        if name.startswith(".") or name in skip or name.endswith(".md.lock"):
+        if not _is_memory_name(name, skip):
             continue
         p = os.path.join(store, name)
         if refuse_links and os.path.islink(p):
@@ -789,6 +795,38 @@ def global_state(cfg, over=None):
         if os.path.isdir(store) and any(not n.startswith(".") for n in os.listdir(store)):
             return "upgrade"
     return "new"
+
+
+def late_writes(cfg, scope, over=None):
+    """(record_mtime, [paths]) for a shared store whose migration is RECORDED: the top-level
+    entries of its old per-agent stores that are newer than the completed-migration record
+    (MIGRATED-FROM.txt, and the global v2 confirmation). They were written after the switch, where
+    no agent boots from, and migration never saw them. (None, []) when there is no record. The
+    entries counted are exactly the ones build() looks at (_is_memory_name)."""
+    times = []
+    for name in (MIGRATION_MANIFEST, GLOBAL_MIGRATION_CONFIRMATION):
+        try:
+            if _read_migration_manifest(scope["store"], name) is not None:
+                times.append(os.stat(os.path.join(scope["store"], name)).st_mtime)
+        except OSError:
+            pass
+    if not times:
+        return None, []
+    record, out = max(times), []
+    for store in legacy_stores(cfg, scope, over).values():
+        if not os.path.isdir(store):
+            continue
+        skip = _skip_names(scope, store)
+        for name in sorted(os.listdir(store)):
+            if not _is_memory_name(name, skip):
+                continue
+            p = os.path.join(store, name)
+            try:
+                if os.lstat(p).st_mtime > record:
+                    out.append(p)
+            except OSError:
+                pass
+    return record, out
 
 
 def migrate_command(name, cfg=None, scope=None, include_existing=False):
