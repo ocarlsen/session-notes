@@ -2,12 +2,13 @@
 """global_heartbeat.py -- did the shared global memory load in this Codex session?
 
 When [global] shared is on, hooks/codex_global_start.py (the second SessionStart handler) calls
-stamp() once it has built a non-empty context for the session, so a stamp means the global memory
-reached it (a handler that raised, or found nothing to load, leaves none): a small empty file named for the session id under
+stamp() once it has built its context without raising, even when the store is empty (the normal state
+of a new install), so a stamp means the handler is registered, trusted and ran clean (a handler that
+raised leaves none): a small empty file named for the session id under
 <state home>/codex/global-start/. The per-prompt hook (hooks/time_sense.py, registered for Codex
 on UserPromptSubmit) calls missing_line() on every prompt. It returns ONE line, once per session,
 when the flag is on and the session has no stamp (the handler was not registered, not trusted in
-/hooks, crashed or loaded nothing, or the session was already open when the flag was turned on);
+/hooks or crashed, or the session was already open when the flag was turned on);
 it returns "" otherwise, so the common case is silent.
 
 Codex only (SESSION_NOTES_AGENT=codex): Claude loads the global store through CLAUDE.md imports.
@@ -145,9 +146,14 @@ def selftest():
             return r.stdout
         check("e2e: a prompt with no SessionStart stamp prints the one line", LINE in hook("time_sense.py", "e1"))
         check("e2e: the second prompt of that session does not repeat it", LINE not in hook("time_sense.py", "e1"))
-        check("e2e: a handler with nothing to load (empty store) leaves no stamp",
-              not hook("codex_global_start.py", "e5") and not os.path.exists(os.path.join(
-                  home, ".local", "state", "session-notes", "codex", "global-start", "e5")))
+        hook("codex_global_start.py", "e5")
+        check("e2e: a handler with nothing to load (empty store) still stamps, and the next prompt is silent",
+              os.path.isfile(os.path.join(home, ".local", "state", "session-notes", "codex", "global-start", "e5"))
+              and LINE not in hook("time_sense.py", "e5"))
+        for sid in ("e7", "e8"):  # a new install: flag on, empty store, session after session
+            hook("codex_global_start.py", sid)
+            check("e2e: flag on, empty store, session %s: the first prompt does not print the line" % sid,
+                  LINE not in hook("time_sense.py", sid))
         os.environ["HOME"] = home  # this block's own home: the store path below must match the hook's
         store = notes_config.shared_global_store(notes_config.load(env=dict(env)))
         os.makedirs(store, exist_ok=True)

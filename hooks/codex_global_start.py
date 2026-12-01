@@ -129,8 +129,8 @@ def main():
             payload = {}
         import global_heartbeat  # noqa: E402
         text = build_context()
+        global_heartbeat.stamp(payload)  # the handler ran clean (an empty store is normal); a raise above leaves none
         if text:
-            global_heartbeat.stamp(payload)  # only after a real load: a stamp means the memory reached the session
             print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart",
                                                      "additionalContext": text}}))
     except Exception:
