@@ -262,20 +262,22 @@ def global_store():
     return _cfg()["paths"]["global_store"]
 
 
-def budget_table():
+def budget_table(cfg=None):
     """{absolute path: char budget} for every budgeted boot file, BUDGETS merged last."""
-    claude_md = _budget_setting("claude_md_bytes")
-    resume = _budget_setting("resume_bytes")
-    table = {os.path.join(_config_dir(), "CLAUDE.md"): claude_md}
-    gs = global_store()
-    table[os.path.join(gs, "MEMORY.md")] = _budget_setting("global_index_bytes")
+    cfg = cfg or _cfg()
+    budgets = cfg["budgets"]
+    claude_md = budgets["claude_md_bytes"]
+    resume = budgets["resume_bytes"]
+    table = {os.path.join(_config_dir(cfg), "CLAUDE.md"): claude_md}
+    gs = cfg["paths"]["global_store"]
+    table[os.path.join(gs, "MEMORY.md")] = budgets["global_index_bytes"]
     table[os.path.join(gs, "RESUME.md")] = resume
-    for s in _cfg().get("scopes", []):
+    for s in cfg["scopes"]:
         table[os.path.join(s["root"], "CLAUDE.md")] = claude_md
-        table[os.path.join(s["store"], "MEMORY.md")] = _budget_setting("scope_index_bytes")
+        table[os.path.join(s["store"], "MEMORY.md")] = budgets["scope_index_bytes"]
         table[os.path.join(s["store"], "RESUME.md")] = resume
     # Per-file [[budget_file]] entries win over the per-kind defaults above.
-    for b in _cfg().get("budget_file", []):
+    for b in cfg["budget_file"]:
         table[b["path"]] = b["bytes"]
     table.update(BUDGETS)
     return table
@@ -292,12 +294,12 @@ def _tilde(path):
     return path
 
 
-def _config_dir():
+def _config_dir(cfg=None):
     """Claude Code's config dir: the selftest override, else $CLAUDE_CONFIG_DIR (what
     Claude Code itself honors), else paths.claude_home from the config."""
     if CONFIG_DIR_OVERRIDE:
         return CONFIG_DIR_OVERRIDE
-    return os.environ.get("CLAUDE_CONFIG_DIR") or _cfg()["paths"]["claude_home"]
+    return os.environ.get("CLAUDE_CONFIG_DIR") or (cfg or _cfg())["paths"]["claude_home"]
 
 
 def _display(path):
@@ -484,18 +486,21 @@ def shared_store_findings():
 
 
 def global_common_findings():
-    """Findings that hold for a shared global store whichever agent runs the check: the shared
-    store is missing or empty (the flag was set but nothing was copied), and Codex's second
+    """Findings that hold for a shared global store whichever agent runs the check: the old
+    stores have not been copied, and Codex's second
     SessionStart handler is not registered (Codex would load no global memory)."""
     cfg = _cfg()
     if not notes_config.global_shared(cfg):
         return []
     out = []
     store = cfg["paths"]["global_store"]
-    if not (os.path.isdir(store) and any(not n.startswith(".") for n in os.listdir(store))):
-        out.append(f"GLOBAL STORE: the shared global store {_display(store)} is missing or empty while "
-                   f"[global] shared is on. Run: python3 bin/shared_store.py enable-global (it copies the old "
-                   f"stores and leaves the config alone)")
+    import shared_store
+    populated = shared_store.has_content(store)
+    if not populated or shared_store.global_state(cfg) == "unmigrated":
+        detail = ("does not record a copy of the old stores" if populated else "is missing or empty")
+        out.append(f"GLOBAL STORE: the shared global store {_display(store)} {detail} while "
+                   f"[global] shared is on. Run: python3 bin/shared_store.py enable-global "
+                   f"(it copies the old stores and leaves the config alone)")
     advice = _codex_hooks().global_handler_advice(cfg["agent"]["codex_home"])
     if advice:
         out.append("GLOBAL STORE: " + advice)
@@ -586,11 +591,11 @@ def is_auto_memory_enabled(root=None):
     return value is not False
 
 
-def budget_for(path):
+def budget_for(path, cfg=None):
     """Return the per-file budget for `path`, matched by realpath against budget_table()
     keys. None if unbudgeted."""
     rp = os.path.realpath(os.path.abspath(_tilde(str(path))))
-    for key, val in budget_table().items():
+    for key, val in budget_table(cfg).items():
         krp = os.path.realpath(os.path.abspath(_tilde(key)))
         if krp == rp:
             return val

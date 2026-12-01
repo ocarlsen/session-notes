@@ -302,9 +302,9 @@ def test_launch_warning(tmp):
 def test_boot_budget_and_lock(tmp):
     import notes_config
     b = Box(tmp, "bb", extra='[global]\nshared = true\n')
-    w(os.path.join(b.shared, "MEMORY.md"), "# Index\n")
-    w(os.path.join(b.shared, "RESUME.md"), "# RESUME\n")
-    w(os.path.join(b.old_claude, "MEMORY.md"), "# old\n")
+    seed_old(b)
+    rc, out, err = b.run(SS, "enable-global")
+    check("boot_budget fixture migrated both old stores", rc == 0, out + err)
     BB = os.path.join(BIN, "boot_budget.py")
     w(os.path.join(b.claude, "CLAUDE.md"), "# mine\n")
     rc, out, _ = b.run(BB, "check")
@@ -492,13 +492,78 @@ def test_honest_output_144(tmp):
           and snap(b.home) == pre, out + err)
 
 
+def test_migration_followups(tmp):
+    b = Box(tmp, "resume-limit")
+    seed_old(b)
+    w(b.cfg, '[[budget_file]]\npath = "%s/RESUME.md"\nbytes = 41\n' % b.old_claude)
+    w(os.path.join(b.old_codex, "RESUME.md"), "# RESUME\n\n- codex line\n")
+    for cmd in ("global-plan", "enable-global"):
+        rc, out, err = b.run(SS, cmd)
+        check(cmd + " warns about the merged RESUME against its followed budget",
+              rc == 0 and "WARN" in out and "RESUME.md" in out and "41" in out, out + err)
+
+    lock = os.path.join(BIN, "reflect_lock.py")
+    for agent in ("claude", "codex"):
+        b = Box(tmp, "busy-switch-" + agent)
+        seed_old(b)
+        rc, out, err = b.run(lock, "acquire", "--session", "active-reflect", agent=agent)
+        check(agent + " owns the lock before switching", rc == 0, out + err)
+        pre = snap(b.home)
+        rc, out, err = b.run(SS, "enable-global")
+        check("enable-global refuses a busy " + agent + " reflect and preserves config and stores",
+              rc != 0 and snap(b.home) == pre, out + err)
+        b.run(lock, "release", "--session", "active-reflect", agent=agent)
+        check("enable-global succeeds after " + agent + " releases", b.run(SS, "enable-global")[0] == 0)
+        w(os.path.join(b.shared, "MEMORY.md"), "edited after the copy\n")
+        check("normal edits after migration keep the shared state",
+              b.run(SS, "global-state")[1].strip() == "shared")
+
+    b = Box(tmp, "write-before-copy", extra="[global]\nshared = true\n")
+    seed_old(b)
+    w(os.path.join(b.shared, "fresh.md"), "new memory\n")
+    w(os.path.join(b.shared, "MEMORY.md"), "- [Fresh](fresh.md) - new memory\n")
+    pre = snap(b.home)
+    check("first write leaves uncopied old stores unmigrated",
+          b.run(SS, "global-state")[1].strip() == "unmigrated")
+    rc, out, err = b.run(SS, "global-plan")
+    check("plan still describes the outstanding copy after a write",
+          "already shared" not in out.lower() and snap(b.home) == pre, out + err)
+    for agent in ("claude", "codex"):
+        rc, out, err = b.run(os.path.join(BIN, "boot_budget.py"), "--agent", agent, "check")
+        check(agent + " reports the outstanding copy after a write",
+              rc == 1 and "enable-global" in out, out + err)
+    rc, out, err = b.run(SS, "enable-global")
+    check("repair refuses to overwrite the newer index and explains how to retry",
+          rc != 0 and "enable-global" in err and snap(b.home) == pre
+          and b.run(SS, "global-state")[1].strip() == "unmigrated", out + err)
+    aside = os.path.join(b.home, "saved-before-repair")
+    os.rename(b.shared, aside)
+    rc, out, err = b.run(SS, "enable-global")
+    check("after setting the newer files aside, retry copies both old stores and clears the finding",
+          rc == 0 and b.run(SS, "global-state")[1].strip() == "shared"
+          and all(os.path.isfile(os.path.join(b.shared, n)) for n in ("quiet.md", "tabs.md"))
+          and r(os.path.join(aside, "fresh.md")) == "new memory\n"
+          and "enable-global" not in b.run(os.path.join(BIN, "boot_budget.py"), "--agent", "codex", "check")[1],
+          out + err)
+
+    # An older/manual copy can already match exactly. Verify it and record completion once.
+    os.unlink(os.path.join(b.shared, "MIGRATED-FROM.txt"))
+    check("matching files alone do not claim migration",
+          b.run(SS, "global-state")[1].strip() == "unmigrated")
+    old_bytes = snap(b.old_claude, b.old_codex)
+    rc, out, err = b.run(SS, "enable-global")
+    check("a verified matching copy gains a migration record and leaves its sources untouched",
+          rc == 0 and b.run(SS, "global-state")[1].strip() == "shared"
+          and snap(b.old_claude, b.old_codex) == old_bytes, out + err)
+
+
 def main():
     tmp = os.path.realpath(tempfile.mkdtemp(prefix="sn-global-store-"))
     real_home = os.environ.get("HOME")
     try:
         for fn in (test_switch, test_global_import, test_codex_handlers, test_launch_warning,
                    test_boot_budget_and_lock, test_install_dry_run, test_review_round_144,
-                   test_honest_output_144):
+                   test_honest_output_144, test_migration_followups):
             fn(tmp)
     finally:
         if real_home is not None:
