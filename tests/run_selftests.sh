@@ -47,6 +47,11 @@ if out=$(python3 "$ROOT/tests/test_install_codex.py" 2>&1); then
 else
   echo "FAIL tests/test_install_codex.py"; echo "$out" | grep -v '^ok' | sed 's/^/    /'; fail=1
 fi
+if out=$(python3 "$ROOT/skills/find-session/test_find_session.py" 2>&1); then
+  echo "PASS skills/find-session/test_find_session.py"
+else
+  echo "FAIL skills/find-session/test_find_session.py"; echo "$out" | tail -20 | sed 's/^/    /'; fail=1
+fi
 if out=$(python3 "$ROOT/tests/test_state_home.py" 2>&1); then
   echo "PASS tests/test_state_home.py"
 else
