@@ -186,6 +186,12 @@ def has_memory_files(scope, store):
     return bool(_entries(store, _skip_names(scope, store))[0])
 
 
+def _is_memory_name(name, skip=()):
+    """THE test for "a top-level entry of an old store that migration cares about": not a dot
+    entry, not a skipped (structural) name, not a writer's `<name>.md.lock`."""
+    return not (name.startswith(".") or name in skip or name.endswith(".md.lock"))
+
+
 def _entries(store, skip=(), refuse_links=False):
     """({name: text}, [problem]) for a store's top-level files; a missing store is empty (the
     callers that need it to exist say so). A `<name>.md.lock` file is a writer's lock, never a
@@ -194,7 +200,7 @@ def _entries(store, skip=(), refuse_links=False):
     if not os.path.isdir(store):
         return files, problems
     for name in sorted(os.listdir(store)):
-        if name.startswith(".") or name in skip or name.endswith(".md.lock"):
+        if not _is_memory_name(name, skip):
             continue
         p = os.path.join(store, name)
         if refuse_links and os.path.islink(p):
@@ -681,8 +687,14 @@ def has_content(store):
 
 
 def _legacy_has_content(store):
-    return os.path.isdir(store) and any(not n.startswith(".") and not n.endswith(".md.lock")
-                                        for n in os.listdir(store))
+    """An old store with a non-dot, non-lock entry. One that cannot be listed counts as having
+    content (it cannot be shown empty), so a check reports it instead of crashing."""
+    if not os.path.isdir(store):
+        return False
+    try:
+        return any(not n.startswith(".") and not n.endswith(".md.lock") for n in os.listdir(store))
+    except OSError:
+        return True
 
 
 def _read_migration_manifest(store, name=MIGRATION_MANIFEST):
@@ -789,6 +801,159 @@ def global_state(cfg, over=None):
         if os.path.isdir(store) and any(not n.startswith(".") for n in os.listdir(store)):
             return "upgrade"
     return "new"
+
+
+def _is_late_candidate(name, skip=()):
+    """A top-level entry of an old store that can be a LATE memory write: a memory name
+    (_is_memory_name) that is a markdown file. A directory or other file type is not memory (build()
+    reports it NOT MIGRATED and fold-late cannot place it), so it is never a late write."""
+    return _is_memory_name(name, skip) and name.endswith(".md")
+
+
+def _is_or_under_by_identity(path, root):
+    """True when `path`, or any ancestor of its realpath, is the SAME directory as `root` by device +
+    inode (os.path.samefile). Path strings can differ for one folder (case on a case-insensitive
+    volume, firmlinks), so identity is the test. An unstattable path is not proven identical."""
+    cur = os.path.realpath(path)
+    while True:
+        try:
+            if os.path.samefile(cur, root):
+                return True
+        except OSError:
+            pass
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return False
+        cur = parent
+
+
+def late_writes(cfg, scope, over=None):
+    """(record_mtime, [paths], [errors]) for a shared store whose migration is RECORDED: the
+    top-level .md files of its old per-agent stores (every agent in legacy_stores) that are newer
+    than the completed-migration record (MIGRATED-FROM.txt, and the global v2 confirmation). They
+    were written after the switch, where no agent boots from, and migration never saw them. A
+    symlink into the shared store is not a write. An old store that cannot be read is an error
+    string, not an exception. (None, [], []) when there is no record."""
+    times = []
+    for name in (MIGRATION_MANIFEST, GLOBAL_MIGRATION_CONFIRMATION):
+        try:
+            if _read_migration_manifest(scope["store"], name) is not None:
+                times.append(os.stat(os.path.join(scope["store"], name)).st_mtime)
+        except OSError:
+            pass
+    if not times:
+        return None, [], []
+    record, out, errors = max(times), [], []
+    shared = os.path.realpath(scope["store"])
+    for store in legacy_stores(cfg, scope, over).values():
+        if not os.path.isdir(store):
+            continue
+        if notes_config._under(store, shared) or _is_or_under_by_identity(store, scope["store"]):
+            continue    # the old folder is, or sits under, the shared store: it is the live store, not an old one
+        skip = _skip_names(scope, store)
+        try:
+            names = sorted(os.listdir(store))
+        except OSError as exc:
+            errors.append("%s: %s" % (store, exc.strerror or exc))
+            continue
+        for name in names:
+            if not _is_late_candidate(name, skip):
+                continue
+            p = os.path.join(store, name)
+            try:
+                if os.path.islink(p) and notes_config._under(os.path.realpath(p), shared):
+                    continue
+                if os.lstat(p).st_mtime > record:
+                    out.append(p)
+            except OSError:
+                pass
+    return record, out, errors
+
+
+def _same_existing_file(a, b):
+    """True when both exist and are the same file on disk (device + inode)."""
+    try:
+        return os.path.lexists(b) and os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def fold_late_command(name):
+    """The exact pasteable fold-late command for scope `name` ("global" for the global store)."""
+    return "python3 %s fold-late --scope %s" % (shlex.quote(os.path.realpath(__file__)), shlex.quote(name))
+
+
+def cmd_fold_late(args):
+    """Fold the late writes of old per-agent stores into the shared store, never over a file:
+    a name absent from the shared store is copied; an identical one is just folded; a differing one
+    prints a unified diff and waits (merge by hand into the shared file, then pass `--done FILE`).
+    A folded original moves into <old store>/.folded/<timestamp>/, which clears the finding.
+    The shared store's existing files are never written."""
+    import difflib
+    cfg, scope = _scope_args(name=args.scope)
+    if not scope.get("shared_store"):
+        print("shared_store: scope %s is not opted in" % scope["name"], file=sys.stderr)
+        return 2
+    done = {os.path.basename(d) for d in (args.done or [])}
+    with _global_reflect_locks("fold-late of %s" % scope["name"]) as current:
+        scope = find_scope(current, args.scope)
+        dest = scope["store"]
+        record, late, errors = late_writes(current, scope)
+        for e in errors:
+            print("PROBLEM cannot read old store %s" % e, file=sys.stderr)
+        if record is None:
+            print("shared_store: %s has no completed-migration record; run migrate first" % dest, file=sys.stderr)
+            return 2
+        inside = [o for o in late if notes_config._under(os.path.dirname(o), dest)
+                  or _is_or_under_by_identity(os.path.dirname(o), dest)
+                  or _same_existing_file(o, os.path.join(dest, os.path.basename(o)))]
+        if inside:
+            print("shared_store: refusing to fold: %s resolves inside the shared store %s; nothing was moved"
+                  % (inside[0], dest), file=sys.stderr)
+            return 2
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        pending = 0
+        for old in late:
+            name = os.path.basename(old)
+            target = os.path.join(dest, name)
+            try:
+                with open(old, encoding="utf-8") as fh:
+                    text = fh.read()
+            except (OSError, UnicodeDecodeError) as exc:
+                print("PENDING %s: cannot read it (%s); copy it by hand" % (old, exc))
+                pending += 1
+                continue
+            action = None
+            if not os.path.lexists(target):
+                with open(target, "x", encoding="utf-8") as fh:
+                    fh.write(text)
+                action = "copied into %s" % target
+            else:
+                try:
+                    with open(target, encoding="utf-8") as fh:
+                        have = fh.read()
+                except (OSError, UnicodeDecodeError):
+                    have = None
+                if have == text:
+                    action = "identical to %s" % target
+                elif name in done:
+                    action = "merged by hand into %s (--done)" % target
+                else:
+                    pending += 1
+                    print("PENDING %s differs from the shared copy %s. Merge the lines you want into the shared "
+                          "file by hand (the shared file is live: do not move it), then re-run with --done %s. "
+                          "Diff (shared -> old):" % (old, target, name))
+                    diff = difflib.unified_diff((have or "").splitlines(True), text.splitlines(True),
+                                                fromfile=target, tofile=old)
+                    sys.stdout.write("".join(diff))
+                    continue
+            keep = os.path.join(os.path.dirname(old), ".folded", stamp)
+            os.makedirs(keep, exist_ok=True)
+            os.rename(old, os.path.join(keep, name))
+            print("folded %s: %s; the old copy moved to %s" % (name, action, keep))
+        if not late:
+            print("nothing to fold: no old-store file is newer than the migration record.")
+        return 1 if pending or errors else 0
 
 
 def migrate_command(name, cfg=None, scope=None, include_existing=False):
@@ -1204,6 +1369,10 @@ def main(argv=None):
         if n == "enable-global":
             p.add_argument("--confirm-legacy", action="store_true",
                            help="only record a verified older migration")
+    p = sub.add_parser("fold-late")
+    p.add_argument("--scope", required=True)
+    p.add_argument("--done", action="append", metavar="FILE",
+                   help="a late file whose differing lines you merged into the shared copy by hand")
     for n in ("plan", "migrate", "settings-line"):
         p = sub.add_parser(n)
         p.add_argument("--scope", required=True)
@@ -1225,6 +1394,8 @@ def main(argv=None):
             return cmd_migrate(args, retry)
         if args.cmd == "settings-line":
             return cmd_settings_line(args)
+        if args.cmd == "fold-late":
+            return cmd_fold_late(args)
         if args.cmd == "global-state":
             return cmd_global_state(args)
         if args.cmd == "global-plan":

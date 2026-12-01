@@ -74,12 +74,16 @@ def checks_for(kind):
             ("boot_budget", [py, os.path.join(BIN, "boot_budget.py"), "check"])]
 
 
+# boot_budget's finding lines (SHARED STORE / GLOBAL STORE are the shared-memory ones)
+FINDING_PREFIXES = ("FILE ", "SCOPE ", "BLIND ", "SHARED STORE ", "GLOBAL STORE")
+
+
 def count_findings(name, text):
     """How many finding lines one check printed: the canary's "- " bullets, boot_budget's
     FILE / SCOPE / BLIND lines."""
     lines = text.splitlines()
     if name == "boot_budget":
-        return sum(1 for ln in lines if ln.startswith(("FILE ", "SCOPE ", "BLIND ")))
+        return sum(1 for ln in lines if ln.startswith(FINDING_PREFIXES))
     return sum(1 for ln in lines if ln.startswith("- "))
 
 
@@ -177,12 +181,12 @@ def _run_checks(env, run, out, checks):
                     out.write("== %s: %s (warnings) ==\n%s\n" % (kind, name, "\n".join(warns)))
                 checks.append(row)
                 continue
-            # boot_budget check exits 1 on a finding (each a FILE/SCOPE/BLIND line); the
+            # boot_budget check exits 1 on a finding (each a FILE/SCOPE/BLIND/SHARED STORE/GLOBAL STORE line); the
             # canary exits 3. Anything else, a traceback, or a boot_budget 1 with no finding
             # line (a bad config, say) is a crash and outranks findings.
             if name == "boot_budget":
                 crashed = r.returncode != 1 or not any(
-                    ln.startswith(("FILE ", "SCOPE ", "BLIND ")) for ln in text.splitlines())
+                    ln.startswith(FINDING_PREFIXES) for ln in text.splitlines())
             else:
                 crashed = r.returncode != EXIT_FINDINGS
             crashed = crashed or "Traceback" in text

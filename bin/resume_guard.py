@@ -13,7 +13,7 @@ The rule, `check_write(path, old_text, new_text)`:
     new text is in the old text, as a multiset), so a file can be trimmed back in steps but no
     new line goes in while it is over;
   * anything else is refused with REFUSAL text: move finished items to RESUME-archive.md.
-  * the old RESUME.md of a scope that migrated to a shared store is never writable.
+  * the old RESUME.md of a scope (or the global store) that migrated to a shared store is never writable.
 The budget is never typed here: it comes from boot_budget.budget_for(path), falling back to
 boot_budget's `resume_bytes` setting for a RESUME.md in a store that has no table entry (a
 Codex git-root store). A config that cannot be read raises ConfigError: the callers fail loud.
@@ -36,7 +36,7 @@ WARN_TEXT = ("warning: %s would use %d of the %d chars Codex's SessionStart pack
              "(agent.codex_boot_bytes cap %d): near the point where older entries get cut. "
              "Move finished items to RESUME-archive.md soon.")
 ADD_REFUSAL = " While it is over budget a write may only remove lines, not add or change any."
-LEGACY_REFUSAL = ("%s is the old RESUME.md of a scope that migrated to a shared store: it is no "
+LEGACY_REFUSAL = ("%s is the old RESUME.md of a store (a scope's or the global one) that migrated to a shared store: it is no "
                   "longer read. Write the shared store's RESUME.md instead: %s")
 
 
@@ -166,14 +166,24 @@ def configured_resumes(cfg):
 
 def legacy_resumes(cfg):
     """{realpath: shared RESUME.md} of the OLD per-harness RESUME.md files of every scope that
-    opted into a shared store. They are no longer read, so nothing may write them."""
+    opted into a shared store, and of the global store's old per-agent stores once the global
+    store is shared. They are no longer read, so nothing may write them."""
     import shared_store
     out = {}
+    if notes_config.global_shared(cfg):
+        g = shared_store.global_scope(cfg)
+        shared = os.path.join(g["store"], "RESUME.md")
+        for st in shared_store.legacy_stores(cfg, g).values():
+            key = os.path.realpath(os.path.join(st, "RESUME.md"))
+            if key != os.path.realpath(shared):  # a symlink to the shared file is the shared file
+                out[key] = shared
     for s in cfg.get("scopes", []):
         if s.get("shared_store"):
             shared = os.path.join(s["store"], "RESUME.md")
             for st in shared_store.legacy_stores(cfg, s).values():
-                out[os.path.realpath(os.path.join(st, "RESUME.md"))] = shared
+                key = os.path.realpath(os.path.join(st, "RESUME.md"))
+                if key != os.path.realpath(shared):
+                    out[key] = shared
     return out
 
 
@@ -185,6 +195,14 @@ def legacy_refusal(path, cfg):
     """The refusal for a write to a migrated scope's old RESUME.md, else None."""
     rp = os.path.realpath(os.path.expanduser(str(path)))
     shared = legacy_resumes(cfg).get(rp)
+    if shared and notes_config.global_shared(cfg):
+        import shared_store
+        g = shared_store.global_scope(cfg)
+        is_global_old = any(os.path.realpath(os.path.join(st, "RESUME.md")) == rp
+                            for st in shared_store.legacy_stores(cfg, g).values())
+        if is_global_old and shared_store.global_state(cfg) == "unmigrated":
+            return ("%s is an old per-agent global RESUME.md and the global store is not migrated yet, so no "
+                    "RESUME.md is writable. %s" % (path, shared_store.unmigrated_line("global")))
     return LEGACY_REFUSAL % (path, shared) if shared else None
 
 

@@ -467,6 +467,30 @@ still never shares its SCOPE store. `notes_config` resolves the one path for bot
   at the git root; Claude's `autoMemoryDirectory` applies only at the scope root). Silent at the
   scope root, outside every scope, and when the scope root is its own git root.
 
+### Fencing the old stores after a switch
+
+Migration copies; the old per-agent stores (every agent's, Claude, Codex or a later one) stay behind
+and nothing boots from them. A session alive across the switch, native auto memory with the settings
+line missing, a session started from `~` or a nested folder can still write there.
+`boot_budget.py check` (every agent's mode, so the nightly run too) reports it: `SHARED STORE <scope>`
+or `GLOBAL STORE` names (first 5, then a count) any top-level `.md` file of an old store that is newer
+than the shared store's completed-migration record (`MIGRATED-FROM.txt`, and the global v2
+confirmation). Dot entries, `*.md.lock` files, a scope manifest, and a symlink into the shared store
+are skipped. Directories and non-`.md` files are not memory (migration reports them NOT MIGRATED), so
+they are never named. An old store that cannot be read is its own finding.
+
+The finding prints the fix: `shared_store.py fold-late --scope NAME` (`--scope global` for the global
+store). For each late file it copies one the shared store lacks, drops one identical to the shared
+copy, and for one that differs prints a unified diff and never overwrites (the shared file is live:
+merge the lines by hand, then re-run with `--done FILE`). Each folded original moves to
+`<old store>/.folded/<timestamp>/`, which clears the finding. It takes the same reflect locks as
+migrate. Known limit: the signal is mtime only, so a touch or a restore that does not keep times of an
+unchanged old file also fires; fold-late clears it (identical files are just moved).
+
+The old per-agent global RESUME.md is refused too once `[global] shared` is on (a legacy path that
+resolves to the shared RESUME itself is not fenced; an unmigrated global store gets the migrate
+wording instead).
+
 ### RESUME size guard
 
 `boot_budget`'s `resume_bytes` is a ceiling, and a write that crosses it is now refused, not just
@@ -479,8 +503,9 @@ text, as a multiset. A file can be trimmed back in steps, but nothing new goes i
 swap is refused. Anything else is refused with "move finished items to RESUME-archive.md beside
 it, verbatim, then retry". A write that is allowed but leaves a Codex-booted RESUME at 90% or more
 of the room the pack has for it prints a non-blocking warning (`codex_boot_warning`; JSON on stdout
-from the Claude hook, stderr from `codex_save`). The old RESUME.md of a scope that migrated to a shared store is no
-longer read, so a write to it is refused ("write the shared store's RESUME.md instead"). The budget is `boot_budget.budget_for(path)`, never a number typed in the
+from the Claude hook, stderr from `codex_save`). The old RESUME.md of a scope that migrated to a shared store, and the
+old per-agent global RESUME.md once `[global] shared` is on, are no longer read, so a write to
+them is refused ("write the shared store's RESUME.md instead"). The budget is `boot_budget.budget_for(path)`, never a number typed in the
 guard. Callers: `codex_save.py` (at `stage` and again at `commit`) and the Claude PreToolUse hook
 `hooks/resume_size_guard.py` (matcher `Edit|Write|MultiEdit|Bash`, installed by default). The hook
 judges the simulated result of an Edit, Write or MultiEdit on a configured store's RESUME.md,
