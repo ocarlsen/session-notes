@@ -510,8 +510,10 @@ def _do_migrate(cfg, scope, labels, over):
             try:
                 os.rmdir(dest)
             except OSError:
-                print("shared_store: %s is not empty (%s); refusing to move into place"
-                      % (dest, ", ".join(sorted(os.listdir(dest)))), file=sys.stderr)
+                print("shared_store: %s is not empty (%s); refusing to move into place. By hand: move those "
+                      "entries out (for example `mv %s/.backups ~/shared-store-aside`) or remove the empty "
+                      "folder, then run enable-global again"
+                      % (dest, ", ".join(sorted(os.listdir(dest))), dest), file=sys.stderr)
                 return 2
         os.rename(tmp, dest)
     finally:
@@ -720,7 +722,11 @@ def cmd_enable_global(args):
             return 0
         rc = _do_migrate(cfg, scope, {}, _over(args))  # flag on, store empty or missing: copy only
         if rc == 0:
-            print("[global] shared was already on; the old stores are now copied into %s." % scope["store"])
+            p = cfg["paths"]
+            if has_content(p["claude_global_store"]) or has_content(p["codex_global_store"]):
+                print("[global] shared was already on; the old stores are now copied into %s." % scope["store"])
+            else:
+                print("[global] shared was already on and there are no old stores to copy; nothing was copied.")
             _print_codex_advice(cfg)
         return rc
     path = notes_config.config_path()
@@ -739,8 +745,16 @@ def cmd_enable_global(args):
         return rc
     import rules_block
     bak = rules_block.write_with_backup(path, new, old)
-    print("added the [global] shared = true block to %s%s" % (path, " (copy kept as %s)" % bak if bak else ""))
-    print("Global store is now shared: %s" % scope["store"])
+    cfg = _global_cfg()  # what the config says now, not what this command meant to write
+    if new != old:
+        print("added the [global] shared = true block to %s%s" % (path, " (copy kept as %s)" % bak if bak else ""))
+    else:
+        print("the config at %s already holds the marked [global] block; it was not changed" % path)
+    if cfg["global"]["shared"]:
+        print("Global store is now shared: %s" % scope["store"])
+    else:
+        print("Global store is NOT shared: the config has [global] shared = false (the marked block was edited). "
+              "The old stores were copied into %s. Set `shared = true` in %s to switch." % (scope["store"], path))
     for line, _t in old_global_imports(cfg):
         print("REMOVE `%s` from your CLAUDE.md by hand (the old store loads beside the shared one)." % line)
     _print_codex_advice(cfg)

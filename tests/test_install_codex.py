@@ -160,6 +160,10 @@ def main():
         check("a Claude home present: state_dir is not pinned",
               r3.returncode == 0 and open(cfg3).read() in ("", shared_store.config_block()),
               (r3.stdout + r3.stderr)[-300:])
+        # stricter twin of the check above (the "" alternative there is slack): both agent homes, a new
+        # install, --yes: the switch to the shared store is deterministic, so the config is exactly the block
+        check("a Claude home present, new install: the config is exactly the marked [global] block",
+              open(cfg3).read() == shared_store.config_block(), repr(open(cfg3).read())[:300])
 
         # 4. no --bin-dir: nothing linked, and it says so
         rc, out, err = install("--dry-run")

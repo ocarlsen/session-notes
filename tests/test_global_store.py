@@ -464,12 +464,41 @@ def test_review_round_144(tmp):
           rc == 0 and "install.sh --codex" in out and "trust" in out, out + err)
 
 
+def test_honest_output_144(tmp):
+    """#144 review nits (honest output): each check fails on the pre-fix head."""
+    BB = os.path.join(BIN, "boot_budget.py")
+    # round 1 N5: a marked block edited to shared = false must not be reported as "shared"
+    b = Box(tmp, "n5")
+    seed_old(b)
+    w(b.cfg, "# session-notes:global-store begin (shared_store.py enable-global wrote this block)\n"
+             "[global]\nshared = false\n# session-notes:global-store end\n")
+    rc, out, err = b.run(SS, "enable-global")
+    check("N5: marked block says shared = false: no 'added' and no 'is now shared' claim, says it is NOT shared",
+          rc == 0 and "added the [global]" not in out and "Global store is now shared" not in out
+          and "NOT shared" in out, out + err)
+    # round 2 N4: no old stores at all, flag on: do not claim a copy
+    b = Box(tmp, "r2n4", extra="[global]\nshared = true\n")
+    rc, out, err = b.run(SS, "enable-global")
+    check("R2N4: no old stores: does not say the old stores are now copied, says there was nothing to copy",
+          rc == 0 and "now copied" not in out and "nothing was copied" in out, out + err)
+    # round 2 N3: an empty store holding a dot entry: the refusal names the hand step
+    b = Box(tmp, "r2n3")
+    seed_old(b)
+    os.makedirs(os.path.join(b.shared, ".backups"))
+    pre = snap(b.home)
+    rc, out, err = b.run(SS, "enable-global")
+    check("R2N3: dot entry in the empty shared store: refuses, names the hand step, writes nothing",
+          rc == 2 and ".backups" in err and "By hand" in err and "mv " in err and "enable-global again" in err
+          and snap(b.home) == pre, out + err)
+
+
 def main():
     tmp = os.path.realpath(tempfile.mkdtemp(prefix="sn-global-store-"))
     real_home = os.environ.get("HOME")
     try:
         for fn in (test_switch, test_global_import, test_codex_handlers, test_launch_warning,
-                   test_boot_budget_and_lock, test_install_dry_run, test_review_round_144):
+                   test_boot_budget_and_lock, test_install_dry_run, test_review_round_144,
+                   test_honest_output_144):
             fn(tmp)
     finally:
         if real_home is not None:
