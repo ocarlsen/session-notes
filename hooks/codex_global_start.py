@@ -122,8 +122,14 @@ def _trace():
 
 def main():
     try:
-        sys.stdin.read()  # the payload is not needed: the global store does not depend on the folder
+        raw = sys.stdin.read()  # the folder does not matter; only the session id is read, for the heartbeat
+        try:
+            payload = json.loads(raw)
+        except ValueError:
+            payload = {}
+        import global_heartbeat  # noqa: E402
         text = build_context()
+        global_heartbeat.stamp(payload)  # the handler ran clean (an empty store is normal); a raise above leaves none
         if text:
             print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart",
                                                      "additionalContext": text}}))

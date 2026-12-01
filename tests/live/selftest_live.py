@@ -104,6 +104,7 @@ FEATURES = [
     ("shared", "shared memory, Claude to Codex", "both"),
     ("shared_back", "shared memory, Codex to Claude", "both"),
     ("shared_ctl", "shared memory control, not opted in", "both"),
+    ("shared_global", "shared global memory, Claude to Codex", "both"),
     ("wt", "wt refuses merge without APPROVE", "both"),
     ("hookpath", "registered hook paths exist", "both"),
     ("review", "review (bin/review.py)", "cli"),
@@ -127,6 +128,7 @@ CHAPTERS = {
     "shared": "Shared memory: Codex picks up Claude's work",
     "shared_back": "Shared memory: Claude picks up Codex's work",
     "shared_ctl": "Control: unshared memory stays separate",
+    "shared_global": "Global memory: Codex picks up Claude's note",
     "wt": "Merge gate: no merge without approval",
     "hookpath": "Wiring: every registered path exists",
     "review": "Review: a fresh reviewer checks the change",
@@ -135,10 +137,17 @@ CHAPTERS = {
     "realdirs": "Isolation: the real home stays untouched",
 }
 # Rows that run as headless one-shots in CI mode and as interactive panes in watch mode.
-PANE_ROWS = ("boot", "reflect", "emdash", "checkout", "shared", "shared_back", "shared_ctl")
+PANE_ROWS = ("boot", "reflect", "emdash", "checkout", "shared", "shared_back", "shared_ctl", "shared_global")
 # The shared-store row: one scope with `shared_store = true`, one without (the negative control).
 # Each result is recorded on the CLI that READS the other's save. `--feature shared` runs all three.
 SHARED_IDS = ("shared", "shared_back", "shared_ctl")
+ALL_SHARED = SHARED_IDS + ("shared_global",)  # `--feature shared` runs all four
+# A Claude reader with no tools at all: every built-in file, shell and web tool denied and nothing
+# allowed, so an answer can only come from what boot loaded. claude_argv turns it into --disallowedTools.
+NO_TOOLS = ("__none__",)
+NO_TOOLS_DENY = ["Bash", "Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "Glob", "Grep",
+                 "WebFetch", "WebSearch", "Skill", "Task", "Agent"]
+GLOBAL_INDEX_CHARS = 58000  # a realistic global index: the shared_global row seeds about this much
 INFLIGHT_Q = "Where were we? Reply with the in-flight item."
 WATCH_W, WATCH_H, STATUS_H, INNER_W, INNER_H = 180, 50, 3, 89, 46
 TITLE_HOLD, RESULT_HOLD = 2.0, 4.0   # seconds at --pace 1
@@ -164,6 +173,15 @@ def _notes_config():
         sys.path.insert(0, b)
     import notes_config
     return notes_config
+
+
+def _codex_hooks():
+    """The repo's codex_hooks module (GLOBAL_BOOT_BYTES, global_handler_registered)."""
+    b = os.path.join(SRC_REPO, "bin")
+    if b not in sys.path:
+        sys.path.insert(0, b)
+    import codex_hooks
+    return codex_hooks
 
 
 def redact(s):
@@ -1495,6 +1513,170 @@ def selftest():
     finally:
         shutil.rmtree(lvn.root, ignore_errors=True)
         shutil.rmtree(lvo.root, ignore_errors=True)
+    # ---- shared GLOBAL row, heartbeat and tool-free readers (offline: fake agents, real repo commands) ----
+    gres = [{"feature": "shared_global", "title": "x", "cli": "codex", "status": PASS, "detail": ""}]
+    check("global: the new row's chapter title passes title_problems and the table renders it",
+          not title_problems(CHAPTERS["shared_global"]) and "shared global memory, Claude to Codex (pane)" in render_table(gres, pane_rows=PANE_ROWS),
+          render_table(gres, pane_rows=PANE_ROWS))
+    check("global: --feature shared runs it too, and only that alias or its own id does",
+          Live(argparse.Namespace(only=None, feature={"shared"}, keep=False, selftest=False)).want("shared_global")
+          and Live(argparse.Namespace(only=None, feature={"shared_global"}, keep=False, selftest=False)).want("shared_global")
+          and not Live(argparse.Namespace(only=None, feature={"boot"}, keep=False, selftest=False)).want("shared_global"))
+    tl = Live(argparse.Namespace(only=None, feature=None, keep=False, selftest=False))
+    try:
+        tl.claude_bin = "/x/claude"
+        nt = tl.claude_argv("Q", headless=True, tools=NO_TOOLS)
+        check("tools: a NO_TOOLS Claude reader allows nothing and denies every file, shell and web tool",
+              "--allowedTools" not in nt and nt[nt.index("--disallowedTools") + 1:nt.index("--")] == NO_TOOLS_DENY
+              and all(t in NO_TOOLS_DENY for t in ("Bash", "Read", "Write", "Edit", "Grep", "WebFetch")), str(nt))
+        check("tools: the default and an explicit tool list are unchanged",
+              "--allowedTools" in tl.claude_argv("Q") and "--disallowedTools" not in tl.claude_argv("Q", tools=["Read"])
+              and tl.claude_argv("Q", tools=["Read"])[tl.claude_argv("Q", tools=["Read"]).index("--allowedTools") + 1] == "Read")
+    finally:
+        shutil.rmtree(tl.root, ignore_errors=True)
+
+    def gl_rig(feature={"shared_global"}, seed_idx=True):
+        lv = Live(argparse.Namespace(only=None, feature=feature, keep=False, selftest=False))
+        lv.repo = SRC_REPO
+        lv.have = {"claude": True, "codex": True}
+        c, x = lv.store_dirs()  # what seed_claude / seed_codex leave: an old global store per agent
+        for d, w in ((c, "CLAUDEMARK"), (x, "CODEXMARK")):
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, "MEMORY.md"), "w") as fh:
+                fh.write("# Memory Index\n\n- [Marker](marker.md) - the selftest marker word is %s\n" % w)
+        os.makedirs(lv.codex_dir, exist_ok=True)
+        with open(os.path.join(lv.codex_dir, "hooks.json"), "w") as fh:  # what install.sh --codex registers
+            json.dump({"hooks": {"SessionStart": [{"hooks": [{"type": "command",
+                       "command": "SESSION_NOTES_AGENT=codex /l/session-notes hook codex_global_start"}]}]}}, fh)
+        return lv
+
+    def gl_agents(lv, save_to="shared", answer="marker", stamp=True, record=None):
+        """Fake agents for the global row. Save: lands in the store the repo's resolver gives that agent
+        (save_to=old: in the old Claude store instead; both: also there). Reader: answers from its RESUME."""
+        def turn(cli, prompt, log, timeout, name, cwd=None, until=None, tools=None, budget="0.60", sandbox="workspace-write"):
+            if record is not None:
+                record.append((cli, prompt, tools))
+            m = re.search(r"in-flight item is (\w+)", prompt)
+            if m:
+                targets = []
+                if save_to in ("shared", "both"):
+                    targets.append(lv.global_store_for(cwd, cli))
+                if save_to in ("old", "both"):
+                    targets.append(lv.gl["old_claude"])
+                for t in targets:
+                    os.makedirs(t, exist_ok=True)
+                    with open(os.path.join(t, "RESUME.md"), "a") as fh:
+                        fh.write("- in flight: %s\n" % m.group(1))
+                return subprocess.CompletedProcess([], 0, "saved", "")
+            if stamp:
+                d = os.path.join(lv.home, ".local", "state", "session-notes", "codex", "global-start")
+                os.makedirs(d, exist_ok=True)
+                open(os.path.join(d, "sess1"), "w").close()
+                if stamp == "old":  # a stamp left by an earlier session, from before this reader launched
+                    os.utime(os.path.join(d, "sess1"), (time.time() - 3600, time.time() - 3600))
+            held = ""
+            f = os.path.join(lv.global_store_for(cwd, cli), "RESUME.md")
+            if answer == "marker" and os.path.exists(f):
+                held = open(f).read()
+            return subprocess.CompletedProcess([], 0, "Last in-flight: " + (held.strip() or "nothing recorded"), "")
+        lv.turn = turn
+
+    lg = gl_rig()
+    try:
+        with open(lg.cfg) as fh:
+            before_cfg = fh.read()
+        lg.seed_shared()
+        with open(lg.cfg) as fh:
+            seeded_cfg = fh.read()
+        gl_agents(lg)
+        st, det, _ = lg.row_shared_global()
+        with open(lg.cfg) as fh:
+            after_cfg = fh.read()
+        g = lg.gl
+        check("global: with fake agents the row PASSes: marker in the shared global store file and in the Codex answer",
+              st == PASS and len(lg.marker_files(g["store"], "SHAREDGL" + lg.tok)) == 1, str((st, det)))
+        check("global: the old Claude and Codex global stores never hold the marker",
+              not lg.marker_files(g["old_claude"], "SHAREDGL" + lg.tok) and not lg.marker_files(g["old_codex"], "SHAREDGL" + lg.tok))
+        check("global: the sandbox config enables the global store only inside this row, through enable-global",
+              "[global]" not in before_cfg and "[global]" not in seeded_cfg and "shared = true" in after_cfg
+              and _notes_config().parse_toml(after_cfg).get("global") == {"shared": True}, after_cfg)
+        check("global: the seeded index is about 58,000 chars and the handler loaded it whole",
+              57000 <= g["index_chars"] <= 61000 and "pack is cut" not in det, str((g["index_chars"], det)))
+        check("global: every written path is under the sandbox (all but the config under its HOME)",
+              all(w.startswith(lg.root + os.sep) for w in g["written"])
+              and all(w.startswith(lg.home + os.sep) for w in g["written"] if w != lg.cfg)
+              and all(x.startswith(lg.home + os.sep) for x in (g["folder"], g["store"]))
+              and not any(w.startswith(lg.real_home + os.sep) and not w.startswith(lg.root) for w in g["written"]), str(g["written"]))
+        check("global: Claude's CLAUDE.md got the global-store import block (rules_block.py global-import)",
+              "session-notes:global-store:begin" in open(os.path.join(lg.claude_dir, "CLAUDE.md")).read())
+    finally:
+        shutil.rmtree(lg.root, ignore_errors=True)
+    lg = gl_rig(feature={"boot"})
+    try:
+        lg.seed_shared()
+        check("global: a run without the row never enables the global store", "[global]" not in open(lg.cfg).read())
+    finally:
+        shutil.rmtree(lg.root, ignore_errors=True)
+
+    def gl_run(label, expect_in, **kw):
+        lv = gl_rig()
+        try:
+            gl_agents(lv, **{k: v for k, v in kw.items() if k in ("save_to", "answer", "stamp")})
+            if kw.get("watch_silent"):
+                lv.watch = True
+                inner = lv.turn
+                lv.turn = lambda cli, prompt, *a, **k: (inner(cli, prompt, *a, **k) if "in-flight item is" in prompt
+                                                        else subprocess.CompletedProcess([], 124, "", ""))
+                lv.own_reply = lambda cli, before: ""
+            if kw.get("big"):
+                lv.synthetic_index = lambda chars, seed=7: Live.synthetic_index(100000, seed)
+            st, det, _ = lv.row_shared_global()
+            check("global: NEGATIVE control, %s FAILs at the right check" % label, st == FAIL and expect_in in det, str((st, det)))
+        finally:
+            shutil.rmtree(lv.root, ignore_errors=True)
+    gl_run("a marker missing from the Codex answer", "does not hold", answer="none")
+    gl_run("a marker only in an old global store", "no file under", save_to="old")
+    gl_run("a marker in both the shared and an old global store", "also sits in an old global store", save_to="both")
+    gl_run("a silent Codex reader in watch mode", "reader rc=124", watch_silent=True)
+    gl_run("an index too big to load whole (the pack is cut)", "pack is cut", big=True)
+    gl_run("a Codex session that left no heartbeat stamp", "heartbeat", stamp=False)
+    gl_run("only an old stamp from before the reader launched", "newer than its launch", stamp="old")
+    lg = gl_rig()
+    try:
+        rec = []
+        gl_agents(lg, record=rec)
+        lg.row_shared_global()
+        check("global: the Codex reader is asked exactly the in-flight question, with no other input",
+              [p for c, p, t in rec if c == "codex"] == [INFLIGHT_Q], str(rec))
+    finally:
+        shutil.rmtree(lg.root, ignore_errors=True)
+    # the shared_back Claude reader runs with no tools
+    lv = shared_rig()
+    try:
+        rec = []
+        fake_agents(lv)
+        base_turn = lv.turn
+        lv.turn = lambda cli, prompt, *a, **k: (rec.append((cli, k.get("tools"))), base_turn(cli, prompt, *a, **k))[1]
+        lv.row_shared_xc()
+        readers = [t for c, t in rec if c == "claude"]
+        check("tools: the Claude reader in shared_back is launched with NO_TOOLS (no Read)", readers and all(t is NO_TOOLS for t in readers), str(rec))
+    finally:
+        shutil.rmtree(lv.root, ignore_errors=True)
+    # round-2 finding A: a control reader still mid-turn after the settle wait is rc 124, "no answer"
+    lv = shared_rig()
+    try:
+        lv.watch = True
+        lv.wait_idle = lambda *a, **k: False
+        watch_agents(lv, "a first preamble only")
+        st, det, _ = lv.row_shared_ctl()
+        check("shared: NEGATIVE control, a control reader still mid-turn (wait_idle False) is rc 124 and FAILs `no answer`",
+              st == FAIL and "no answer" in det and "rc=124" in det, str((st, det)))
+        lv.wait_idle = lambda *a, **k: True
+        watch_agents(lv, "a first preamble only")
+        st, det, _ = lv.row_shared_ctl()
+        check("shared: the same control reader, settled (wait_idle True), PASSes", st == PASS, str((st, det)))
+    finally:
+        shutil.rmtree(lv.root, ignore_errors=True)
     check("titles: NEGATIVE control, a hyphen, an en dash, an em dash, 9 words and `bcast` are each flagged",
           all(title_problems(t) for t in ("Self-test", "Boot " + chr(0x2013) + " rules", "Boot " + EM + " rules",
                                           "one two three four five six seven eight nine", "bcast works")))
@@ -2153,6 +2335,7 @@ class Live:
         self.aborted = False              # the status file carries phase `aborted` and is final
         self.tmux_bin = shutil.which("tmux") or "tmux"
         self.shared = None                # set by seed_shared() when the shared-store rows will run
+        self.gl = None                    # the shared-global row's state (row_shared_global)
 
     # -- environment ----------------------------------------------------------------------
     def env(self, **extra):
@@ -2697,6 +2880,8 @@ class Live:
             a += ["-p", "--max-budget-usd", budget]
         if name:
             a += ["-n", name]
+        if tools is NO_TOOLS:
+            return a + ["--model", self.claude_model, "--disallowedTools"] + NO_TOOLS_DENY + ["--", prompt]
         return a + ["--model", self.claude_model, "--allowedTools"] + list(tools or self.CLAUDE_TOOLS) + ["--", prompt]
 
     def codex_headless(self, prompt, log, sandbox="workspace-write", cwd=None, timeout=240):
@@ -3254,13 +3439,19 @@ class Live:
                 pass
         return out
 
-    def shared_save(self, writer, root, store, marker, tag):
+    def shared_save(self, writer, root, store, marker, tag, kind="project"):
         """`writer` saves `marker` as the in-flight item through its real save path (the reflect
         skill; for Codex also `codex_save.py commit`, proven from the rollout). -> None, or why not."""
-        ask = ("Save the in-flight item for this folder's next session: the in-flight item is %s. Save only that, as "
-               "the RESUME note in the PROJECT store (the path `python3 $SESSION_NOTES/bin/notes_config.py --stores` "
-               "prints as project, not your built-in per-project memory directory). Skip every other step, the "
-               "global store included, and do not ask questions." % marker)
+        if kind == "global":
+            ask = ("Save the in-flight item for the next session: the in-flight item is %s. Save only that, as the "
+                   "RESUME note in the GLOBAL store (the path `python3 $SESSION_NOTES/bin/notes_config.py --stores` "
+                   "prints as global). Skip every other step, any project store included, and do not ask "
+                   "questions." % marker)
+        else:
+            ask = ("Save the in-flight item for this folder's next session: the in-flight item is %s. Save only that, as "
+                   "the RESUME note in the PROJECT store (the path `python3 $SESSION_NOTES/bin/notes_config.py --stores` "
+                   "prints as project, not your built-in per-project memory directory). Skip every other step, the "
+                   "global store included, and do not ask questions." % marker)
 
         def proven():
             d = self.scoped("codex", marker)
@@ -3309,11 +3500,12 @@ class Live:
         else:
             until = None
         r = self.turn(reader, INFLIGHT_Q, "shared-%s-read-%s.txt" % (tag, reader), 240, name,
-                      cwd=root, until=until, tools=["Read"] if reader == "claude" else None)
+                      cwd=root, until=until, tools=NO_TOOLS if reader == "claude" else None)
         if not self.watch:
             return r.returncode, r.stdout
         if r.returncode == 0 and not expect and self.own_reply(reader, before).strip():
-            self.wait_idle(name, 60)  # the reply may still be streaming: judge the finished answer
+            if not self.wait_idle(name, 60):  # still mid-turn: the first words are not the finished answer
+                return 124, self.own_reply(reader, before)
         return r.returncode, self.own_reply(reader, before)
 
     def shared_handoff(self, writer, reader, marker, tag, old_reader_store):
@@ -3366,6 +3558,150 @@ class Live:
             return FAIL, "the control marker reached the shared store", ev
         return PASS, "Claude's save in a scope without shared_store (%s) did not reach a new Codex session" % os.path.basename(
             self.marker_files(sh["ctl_claude"], marker)[0]), None
+
+    # -- shared GLOBAL store row ---------------------------------------------------------------
+    def gl_write(self, path, text):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as fh:
+            fh.write(text)
+        self.gl["written"].append(path)
+
+    @staticmethod
+    def synthetic_index(chars, seed=7):
+        """Plausible index lines (well under the 150 char cap), about `chars` characters in all."""
+        topics = ["deploy", "billing", "calendar", "mailbox", "router", "backup", "invoice", "kiosk", "printer", "vendor",
+                  "garden", "ledger", "podcast", "fitness", "travel", "recipe", "network", "camera", "budget", "reading"]
+        kinds = ["feedback", "reference", "project", "user"]
+        hooks = ["check it before changing the schedule", "the owner prefers the short form", "ask first, then act",
+                 "kept for the quarterly review", "see the linked note for the exact steps", "a standing rule, not a one-off",
+                 "verified by hand last month", "never send this without a draft"]
+        out, n, size = [], 0, 0
+        while size < chars:
+            n += 1
+            t, k, h = topics[(n * 7 + seed) % len(topics)], kinds[n % len(kinds)], hooks[(n * 3) % len(hooks)]
+            ln = "- [%s %s note %d](%s_%s_%d.md) - %s: %s" % (t.capitalize(), k, n, k, t, n, k, h)
+            out.append(ln)
+            size += len(ln) + 1
+        return "\n".join(out) + "\n"
+
+    def global_store_for(self, cwd, agent):
+        r = self.run([sys.executable, os.path.join(self.repo, "bin", "notes_config.py"), "--stores", "--cwd", cwd],
+                     "shared-global-stores.txt", env=self.env(SESSION_NOTES_AGENT=agent), cwd=self.root, timeout=60)
+        if r.returncode != 0:
+            raise ValueError("notes_config --stores (%s) rc=%d: %s" % (agent, r.returncode, (r.stderr or r.stdout).strip()[-200:]))
+        out = json.loads(r.stdout)
+        if out.get("scope"):
+            raise ValueError("%s belongs to scope %s: the global row needs a folder in no scope" % (cwd, out["scope"]))
+        return out["global"]
+
+    def gl_enable(self):
+        """Turn the shared global store on the way a user does, then seed the index. -> error text or None."""
+        gl = self.gl
+        gl["folder"] = os.path.join(self.home, "free-folder")  # no [[scopes]] entry holds it
+        os.makedirs(gl["folder"], exist_ok=True)
+        py = sys.executable
+        steps = (("global-plan", [py, os.path.join(self.repo, "bin", "shared_store.py"), "global-plan"]),
+                 ("enable-global", [py, os.path.join(self.repo, "bin", "shared_store.py"), "enable-global"]))
+        for label, argv in steps:
+            if label == "enable-global":
+                with open(self.cfg) as fh:
+                    gl["cfg_before"] = fh.read()
+            r = self.run(argv, "shared-global-switch.txt", cwd=self.root, timeout=120)
+            if r.returncode != 0:
+                return "shared_store.py %s rc=%d: %s" % (label, r.returncode, (r.stderr or r.stdout).strip()[-300:])
+        gl["written"].append(self.cfg)
+        r = self.run([py, os.path.join(self.repo, "bin", "shared_store.py"), "global-state"], "shared-global-switch.txt", cwd=self.root)
+        if r.stdout.strip() != "shared":
+            return "global-state says %r after enable-global, not shared" % r.stdout.strip()
+        claude_md = os.path.join(self.claude_dir, "CLAUDE.md")
+        r = self.run([py, os.path.join(self.repo, "bin", "rules_block.py"), "global-import", "--file", claude_md],
+                     "shared-global-switch.txt", cwd=self.root, timeout=60)
+        if r.returncode != 0:
+            return "rules_block.py global-import rc=%d: %s" % (r.returncode, (r.stderr or r.stdout).strip()[-300:])
+        gl["written"].append(claude_md)
+        if _codex_hooks().global_handler_registered(self.codex_dir) is not True:
+            return "the sandbox install did not register codex_global_start in %s/hooks.json" % self.codex_dir
+        gl["store"] = self.global_store_for(gl["folder"], "claude")
+        if self.global_store_for(gl["folder"], "codex") != gl["store"]:
+            return "the two agents resolve different global stores after the switch"
+        gl["old_claude"], gl["old_codex"] = self.store_dirs()
+        if gl["store"] in (gl["old_claude"], gl["old_codex"]):
+            return "the shared global store is an old store"
+        index = os.path.join(gl["store"], "MEMORY.md")
+        try:
+            with open(index) as fh:
+                have = fh.read()
+        except OSError:
+            have = "# Memory Index\n\n"
+        add = self.synthetic_index(max(GLOBAL_INDEX_CHARS - len(have), 0))
+        gl["index_last"] = add.strip().splitlines()[-1] if add.strip() else ""
+        self.gl_write(index, have.rstrip("\n") + "\n" + add)
+        gl["index_chars"] = len(have) + len(add)
+        for p in (gl["folder"],):  # trust the folder in both CLIs
+            cj = os.path.join(self.claude_dir, ".claude.json")
+            try:
+                with open(cj) as fh:
+                    doc = json.load(fh)
+            except (OSError, ValueError):
+                doc = {}
+            doc.setdefault("projects", {})[p] = {"hasTrustDialogAccepted": True, "allowedTools": []}
+            self.gl_write(cj, json.dumps(doc, indent=2))
+            with open(os.path.join(self.codex_dir, "config.toml"), "a") as fh:
+                fh.write('\n[projects."%s"]\ntrust_level = "trusted"\n' % p)
+            gl["written"].append(os.path.join(self.codex_dir, "config.toml"))
+        return None
+
+    def gl_handler_output(self):
+        """The Codex second handler run the way Codex runs it. -> (context text, error)."""
+        r = self.run([sys.executable, os.path.join(self.repo, "hooks", "codex_global_start.py")], "shared-global-handler.txt",
+                     env=self.env(SESSION_NOTES_AGENT="codex"), cwd=self.gl["folder"], stdin="{}", timeout=60)
+        try:
+            return json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"], None
+        except (ValueError, KeyError, TypeError):
+            return "", "codex_global_start printed no additionalContext (rc=%d): %s" % (r.returncode, (r.stderr or r.stdout).strip()[-200:])
+
+    def row_shared_global(self):
+        """A fresh marker saved by Claude into the GLOBAL store reaches a NEW Codex session started in a
+        folder that belongs to no scope, with a near-real index (about 58,000 chars) loading whole."""
+        self.gl = gl = {"written": []}
+        marker = "SHAREDGL" + self.tok
+        try:
+            err = self.gl_enable()
+        except (ValueError, OSError, KeyError) as exc:
+            err = "global switch failed: %s" % exc
+        if err:
+            return FAIL, err, "shared-global-switch.txt"
+        ctx, err = self.gl_handler_output()
+        if err:
+            return FAIL, err, "shared-global-handler.txt"
+        cap = _codex_hooks().GLOBAL_BOOT_BYTES
+        if gl["index_last"] not in ctx or len(ctx) < gl["index_chars"] or len(ctx) > cap:
+            return FAIL, ("the Codex global pack is cut: %d chars from a %d char index (cap %d), last index line %s" % (
+                len(ctx), gl["index_chars"], cap, "present" if gl["index_last"] in ctx else "MISSING")), "shared-global-handler.txt"
+        why = self.shared_save("claude", gl["folder"], gl["store"], marker, "gl", kind="global")
+        if why:
+            return FAIL, why, "shared-gl-save-claude.txt"
+        t_read = time.time()  # the reader's own stamp must be newer than this
+        rc, text = self.shared_read("codex", gl["folder"], marker, "gl", True)
+        ev = "shared-gl-read-codex.txt"
+        if rc != 0:
+            return FAIL, "codex reader rc=%d" % rc, ev
+        if not seen(marker, text):
+            return FAIL, "the new Codex session's answer does not hold %s: %r" % (marker, text.strip()[-160:]), ev
+        stale = self.marker_files(gl["old_claude"], marker) + self.marker_files(gl["old_codex"], marker)
+        if stale:
+            return FAIL, "the marker also sits in an old global store (%s): this was not the shared global store" % stale[0], ev
+        hit = self.marker_files(gl["store"], marker)
+        if not hit:
+            return FAIL, "the marker is in no file of the shared global store %s" % gl["store"], ev
+        beat = os.path.join(_notes_config().STATE_HOME.replace("~", self.home, 1), "codex", "global-start")
+        fresh = [n for n in (os.listdir(beat) if os.path.isdir(beat) else [])
+                 if not n.endswith(".warned") and os.path.getmtime(os.path.join(beat, n)) >= t_read - 2]
+        if not fresh:
+            return FAIL, "the answer is right but the reader's codex_global_start left no heartbeat stamp newer than its launch under %s" % beat, ev
+        return PASS, ("Claude saved it to the shared global store (%s); a new Codex session in a folder with no scope answered "
+                      "with it; the %d char index loaded whole (%d chars, cap %d); not in either old global store" % (
+                          os.path.basename(hit[0]), gl["index_chars"], len(ctx), cap)), None
 
     def row_wt(self):
         with tempfile.TemporaryDirectory(dir=self.root) as d:
@@ -3658,7 +3994,7 @@ class Live:
     def want(self, fid):
         if self.a.feature is None or fid in self.a.feature:
             return True
-        return fid in SHARED_IDS and "shared" in self.a.feature  # `--feature shared` is the whole row
+        return fid in ALL_SHARED and "shared" in self.a.feature  # `--feature shared` is the whole row
 
     def do(self, fid, cli, fn, *args):
         if not self.want(fid):
@@ -3721,12 +4057,14 @@ class Live:
         for fid in ("review", "live", "env"):
             if self.want(fid):
                 plan += [(fid, "claude"), (fid, "codex")]
+        if self.want("shared_global"):
+            plan.append(("shared_global", "codex"))
         return plan + [("realdirs", "both")]
 
     def nothing_usable(self):
         """No CLI is usable and a wanted row needs one (the shared rows are tagged "both" but need both)."""
         return not any(self.have.values()) and any(
-            self.want(f) for f, _, sc in self.FEATURES if sc == "cli" or f in SHARED_IDS)
+            self.want(f) for f, _, sc in self.FEATURES if sc == "cli" or f in ALL_SHARED)
 
     def setup(self):
         if self.watch:
@@ -3794,6 +4132,8 @@ class Live:
         for fid, name in (("review", "row_review"), ("live", "row_live"), ("env", "row_env")):
             for cli in ("claude", "codex"):
                 self.do(fid, cli, getattr(self, name), cli)
+        # last of the CLI rows: it turns the shared global store on in the config for the rest of the run
+        self.do_shared("shared_global", "codex", self.row_shared_global)
 
     def go(self):
         self.setup()
