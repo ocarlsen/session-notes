@@ -118,8 +118,8 @@ a terminal it makes the links and prints the edits for you to paste.
 1. **Skills.** Links `/reflect`, `/refresh` and `/rnr` into `~/.claude/skills`.
 2. **Commands** (only with `--bin-dir`). Links `handoff_session`, `session_peers`, `bcast` and `wt` into that directory. It never overwrites a real file.
 3. **Hooks and settings.** Adds hooks to `~/.claude/settings.json` and two `env` entries: `SESSION_NOTES` (the skills use it to find the tools) and `CLAUDE_CODE_SUBAGENT_EFFORT=medium`, unless the effort already has a value. Four of the hooks only record or deliver: the session registry (which session launched which, working or idle), bus mail and parked specs, the live-context load, and `merge_consent`, which records your "yes" to one merge. Two **refuse actions**, and a third thing gates `wt merge`:
-   - `checkout_guard` blocks edits to tracked files in a repo's main checkout while it is on the default branch, any raw `gh pr merge`, and destructive git (`checkout -f`, `restore`, `reset --hard`, `clean -fd`) on a dirty tree. It also refuses the agent's edits to the session-notes config and to the merge-consent grant store, and running `hooks/merge_consent.py`. `exempt_repos` and `exempt_paths` under `[checkout_guard]` in `~/.config/session-notes/config.toml` lift the first three, but not those protections, so you have to type the `exempt_repos` line yourself.
-   - `resume_size_guard` guards the `RESUME.md` of the global store and of each configured scope. It refuses any shell write to one, whatever the size, and refuses an Edit or Write that takes one over its budget. While a file is over budget a write may only remove lines. The budget is `[budgets] resume_bytes` (12000 by default), with `[[budget_file]]` for a per-file number.
+   - `checkout_guard` blocks edits to tracked files in a repo's main checkout while it is on the default branch, any raw `gh pr merge`, and destructive git (`checkout -f`, `restore`, `reset --hard`, `clean -fd`) on a dirty tree. It also refuses the agent's edits to the session-notes config and to the merge-consent grant store, and running `hooks/merge_consent.py`. Under `[checkout_guard]` in `~/.config/session-notes/config.toml`, `exempt_repos` lifts the first three for a repo, and `exempt_paths` lifts only the edit refusal, for files matching its globs. Neither lifts those protections, so you have to type the `exempt_repos` line yourself.
+   - `resume_size_guard` guards the `RESUME.md` of the global store and of each configured scope. It refuses a shell command it can see writing one (a redirect, `tee`, `sed -i`, `cp`, `mv`, `rm`), whatever the size, though a path built from a variable or a write from inside another program gets past it. It also refuses an Edit or Write that takes one over its budget. While a file is over budget a write may only remove lines. The budget is `[budgets] resume_bytes` (12000 by default), with `[[budget_file]]` for a per-file number.
    - `wt merge` refuses without a recorded `merge_consent` grant.
 
    The only way to turn these off is to decline this step, which also drops the session tracking.
@@ -146,12 +146,12 @@ the four Codex skills, the commands (`wt`, `handoff_session`, `session_peers`, `
 `bus_nudge`, ...) linked into `--bin-dir` (put it on your `PATH`), the hooks and the standing rules.
 It asks `[y/N]` before each edit, as above, and never creates `~/.claude`. Beyond the skills and commands:
 
-- `~/.codex/hooks.json` gets the boot load and the pane registry (SessionStart), `time_sense`, bus mail and `merge_consent` (UserPromptSubmit), `checkout_guard` (PreToolUse) and the em-dash guard (PostToolUse). On Claude, `time_sense` and the em-dash guard come only with `--all`.
+- `~/.codex/hooks.json` gets the boot load and the pane registry (SessionStart), `time_sense`, bus mail and `merge_consent` (UserPromptSubmit, with bus mail also on Stop), `checkout_guard` (PreToolUse) and the em-dash guard (PostToolUse). On Claude, `time_sense` and the em-dash guard come only with `--all`.
 - One marked block in `~/.codex/AGENTS.md` holds the session-notes lines and the same standing rules. They come in together, so there is no way to take one without the other.
 - `~/.codex/config.toml` gets `model` and `model_reasoning_effort` (`gpt-6.2-astra`, `medium`) where unset, a `[shell_environment_policy]` entry, and the `[sandbox_workspace_write]` `writable_roots`. It also creates `build` and `review` profiles in `~/.codex` where missing.
-- `~/.codex/rules/default.rules` gets an allow rule for the exact command `python3 <repo>/bin/codex_save.py commit`, so the app stops asking on each memory save.
+- `~/.codex/rules/default.rules` gets an allow rule for `python3 <repo>/bin/codex_save.py commit` (a prefix rule, so it also allows that command with more arguments), so the app stops asking on each memory save.
 - A launcher script, `~/.local/bin/session-notes`, which every hook runs through.
-- The same state-home and environment-file questions as above, and the macOS jobs question, which covers the `bus_nudge` loop too.
+- The same state-home and environment-file questions as above, and the two macOS job questions (the nightly memory checks and the `bus_nudge` loop).
 - There is no `resume_size_guard` hook on Codex. The same budget rule runs inside `codex_save.py commit`.
 
 Details in [docs/codex.md](docs/codex.md).
