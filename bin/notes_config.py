@@ -582,30 +582,36 @@ def _resolve(cfg, base=None, env=None):
     return cfg
 
 
-def load(path=None, env=None):
+def load(path=None, env=None, *, text=None):
     """The resolved config dict. A missing file means defaults; a malformed
-    one raises ConfigError naming the problem (never a silent fallback)."""
+    one raises ConfigError naming the problem (never a silent fallback).
+    Pass text to resolve proposed contents against the same config path."""
     cfg = copy.deepcopy(DEFAULTS)
     env = os.environ if env is None else env
     if path is None and env.get("SESSION_NOTES_CONFIG"):
         path = config_path(env)
-        if not os.path.exists(path):
+        if text is None and not os.path.exists(path):
             # Naming a config explicitly and having it ignored is the silent
             # fallback this module refuses; only the default location may be absent.
             raise ConfigError("SESSION_NOTES_CONFIG=%s: no such file" % path)
     path = path or config_path(env)
-    if os.path.islink(path) and not os.path.exists(path):
+    if text is None and os.path.islink(path) and not os.path.exists(path):
         # A config kept in another repo and linked here: a dangling link means that repo
         # moved or lost the file. Running on defaults would silently move the state dir.
         raise ConfigError("%s: symlink to missing file %s" % (path, os.readlink(path)))
-    base = None
-    if os.path.exists(path):
-        base = os.path.dirname(os.path.abspath(path))
+    if text is None and os.path.exists(path):
         with open(path, encoding="utf-8") as fh:
             try:
-                data = parse_toml(fh.read())
-            except (ConfigError, UnicodeDecodeError) as exc:
+                text = fh.read()
+            except UnicodeDecodeError as exc:
                 raise ConfigError("%s: %s" % (path, exc)) from None
+    base = None
+    if text is not None:
+        base = os.path.dirname(os.path.abspath(path))
+        try:
+            data = parse_toml(text)
+        except ConfigError as exc:
+            raise ConfigError("%s: %s" % (path, exc)) from None
         _merge(cfg, data)
     return _resolve(cfg, base, env)
 

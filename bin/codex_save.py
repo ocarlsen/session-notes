@@ -19,6 +19,8 @@ This splits a save into:
           Always exactly this text, so one saved rule (install.sh --codex offers it)
           approves it for good. It takes the reflect lock (waiting for another holder),
           applies this thread's queue in order, releases the lock and clears the queue.
+          If the global store moved, that queued change is set aside in a retired-*
+          folder for review and restaging against the current global store.
 
 What a staged change can be:
   --file NAME.md                 a memory file (content on stdin), created or replaced
@@ -52,6 +54,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
 
 BIN = os.path.dirname(os.path.realpath(__file__))
@@ -157,7 +160,7 @@ def check_frontmatter(name, content):
 
 def stage(args, content):
     store = resolve_store(args.store)
-    item = {"store": store, "ts": time.time()}
+    item = {"store": store, "store_kind": args.store, "ts": time.time()}
     harness = getattr(args, "harness", None)
     if harness and not (args.file or args.index_line):
         raise SaveError("--harness goes with --file or --index-line")
@@ -211,10 +214,10 @@ def _atomic_write(path, text):
     os.replace(tmp, path)
 
 
-def apply_item(item):
+def apply_item(item, cfg=None):
     """Apply one staged change. Returns a one-line report."""
     store = item["store"]
-    check_root(store, notes_config.load())
+    check_root(store, cfg or notes_config.load())
     if item["kind"] == "file":
         path = os.path.join(store, item["name"])
         _atomic_write(path, item["content"])
@@ -236,11 +239,11 @@ def apply_item(item):
     raise SaveError("unknown staged kind %r" % item.get("kind"))
 
 
-def commit_lock_paths(qdir, names):
+def commit_lock_paths(qdir, names, cfg=None):
     """The locks a commit takes, from the stores its queued items write (never the cwd): the state
     lock first, then <store>/.reflect.lock for each distinct item store under the shared stores
     dir, sorted, so every writer takes them in the same order as `reflect_lock.py`."""
-    cfg = notes_config.load()
+    cfg = cfg or notes_config.load()
     root = os.path.realpath(cfg["paths"]["shared_stores_dir"])
     stores = set()
     for n in names:
@@ -258,6 +261,17 @@ def commit_lock_paths(qdir, names):
         os.path.join(st, ".reflect.lock") for st in sorted(stores)]
 
 
+def _queued_global_store_moved(item, cfg):
+    paths = cfg["paths"]
+    store = os.path.realpath(item["store"])
+    if store == os.path.realpath(paths["global_store"]):
+        return False
+    if "store_kind" in item:
+        return item["store_kind"] == "global"
+    # Queues created before store_kind carry only the original destination.
+    return notes_config.global_shared(cfg) and store == os.path.realpath(paths["codex_global_store"])
+
+
 def commit(timeout=LOCK_TIMEOUT):
     d = queue_dir()
     names = sorted(n for n in os.listdir(d) if n.endswith(".json")) if os.path.isdir(d) else []
@@ -265,14 +279,28 @@ def commit(timeout=LOCK_TIMEOUT):
         print("nothing staged for this thread")
         return 0
     ident, label, pid, pid_source = reflect_lock.my_identity()
-    lock_list = commit_lock_paths(d, names)
-    deadline = time.time() + timeout
+    deadline = time.monotonic() + timeout
     said = False
     while True:
+        lock_list = commit_lock_paths(d, names)
         r = reflect_lock.acquire_all(ident, label, pid, pid_source, paths=lock_list)
         if r in ("acquired", "mine"):
-            break
-        if time.time() >= deadline:
+            # The switch may finish while this commit is waiting for the state lock.
+            # Confirm the other required locks against the config protected by that lock.
+            stable = False
+            try:
+                cfg = notes_config.load()
+                stable = lock_list == commit_lock_paths(d, names, cfg)
+            finally:
+                if not stable and r == "acquired":
+                    reflect_lock.release_all(ident, label, paths=lock_list)
+            if stable:
+                break
+            if time.monotonic() >= deadline:
+                print("reflect lock locations changed; retry commit (queue kept)", file=sys.stderr)
+                return 2
+            continue
+        if time.monotonic() >= deadline:
             print("timeout after %ds: reflect lock still held by %s; nothing written" % (timeout, r),
                   file=sys.stderr)
             return 2
@@ -282,13 +310,25 @@ def commit(timeout=LOCK_TIMEOUT):
         time.sleep(reflect_lock.POLL_SECS)
     took_it = r == "acquired"
     rc = 0
+    retired = None
     try:
         for n in names:
             p = os.path.join(d, n)
             with open(p, encoding="utf-8") as fh:
                 item = json.load(fh)
+            if _queued_global_store_moved(item, cfg):
+                if retired is None:
+                    retired = tempfile.mkdtemp(prefix="retired-", dir=d)
+                saved = os.path.join(retired, n)
+                os.rename(p, saved)
+                print("SKIPPED %s: the global store moved. Saved queued change in %s. "
+                      "Review the saved JSON against %s, then use codex_save.py stage --store global "
+                      "to restage it. For a RESUME, merge with the current file and use its fresh hash."
+                      % (item["store"], saved, cfg["paths"]["global_store"]))
+                rc = 1
+                continue
             try:
-                report = apply_item(item)
+                report = apply_item(item, cfg)
             except (SaveError, memory_index_lint.HookCapError, OSError) as exc:
                 report = "FAILED %s: %s" % (item.get("kind"), exc)
                 rc = 1

@@ -302,9 +302,9 @@ def test_launch_warning(tmp):
 def test_boot_budget_and_lock(tmp):
     import notes_config
     b = Box(tmp, "bb", extra='[global]\nshared = true\n')
-    w(os.path.join(b.shared, "MEMORY.md"), "# Index\n")
-    w(os.path.join(b.shared, "RESUME.md"), "# RESUME\n")
-    w(os.path.join(b.old_claude, "MEMORY.md"), "# old\n")
+    seed_old(b)
+    rc, out, err = b.run(SS, "enable-global")
+    check("boot_budget fixture migrated both old stores", rc == 0, out + err)
     BB = os.path.join(BIN, "boot_budget.py")
     w(os.path.join(b.claude, "CLAUDE.md"), "# mine\n")
     rc, out, _ = b.run(BB, "check")
@@ -464,12 +464,205 @@ def test_review_round_144(tmp):
           rc == 0 and "install.sh --codex" in out and "trust" in out, out + err)
 
 
+def test_honest_output_144(tmp):
+    """#144 review nits (honest output): each check fails on the pre-fix head."""
+    BB = os.path.join(BIN, "boot_budget.py")
+    # round 1 N5: a marked block edited to shared = false must not be reported as "shared"
+    b = Box(tmp, "n5")
+    seed_old(b)
+    w(b.cfg, "# session-notes:global-store begin (shared_store.py enable-global wrote this block)\n"
+             "[global]\nshared = false\n# session-notes:global-store end\n")
+    rc, out, err = b.run(SS, "enable-global")
+    check("N5: marked block says shared = false: no 'added' and no 'is now shared' claim, says it is NOT shared",
+          rc == 0 and "added the [global]" not in out and "Global store is now shared" not in out
+          and "NOT shared" in out, out + err)
+    # round 2 N4: no old stores at all, flag on: do not claim a copy
+    b = Box(tmp, "r2n4", extra="[global]\nshared = true\n")
+    rc, out, err = b.run(SS, "enable-global")
+    check("R2N4: no old stores: does not say the old stores are now copied, says there was nothing to copy",
+          rc == 0 and "now copied" not in out and "nothing was copied" in out, out + err)
+    # round 2 N3: an empty store holding a dot entry: the refusal names the hand step
+    b = Box(tmp, "r2n3")
+    seed_old(b)
+    os.makedirs(os.path.join(b.shared, ".backups"))
+    pre = snap(b.home)
+    rc, out, err = b.run(SS, "enable-global")
+    check("R2N3: dot entry in the empty shared store: refuses, names the hand step, writes nothing",
+          rc == 2 and ".backups" in err and "By hand" in err and "mv " in err and "enable-global again" in err
+          and snap(b.home) == pre, out + err)
+
+
+def test_migration_followups(tmp):
+    b = Box(tmp, "resume-limit")
+    seed_old(b)
+    w(b.cfg, '[[budget_file]]\npath = "%s/RESUME.md"\nbytes = 41\n' % b.old_claude)
+    w(os.path.join(b.old_codex, "RESUME.md"), "# RESUME\n\n- codex line\n")
+    for cmd in ("global-plan", "enable-global"):
+        rc, out, err = b.run(SS, cmd)
+        check(cmd + " warns about the merged RESUME against its followed budget",
+              rc == 0 and "WARN" in out and "RESUME.md" in out and "41" in out, out + err)
+
+    lock = os.path.join(BIN, "reflect_lock.py")
+    for agent in ("claude", "codex"):
+        b = Box(tmp, "busy-switch-" + agent)
+        seed_old(b)
+        rc, out, err = b.run(lock, "acquire", "--session", "active-reflect", agent=agent)
+        check(agent + " owns the lock before switching", rc == 0, out + err)
+        pre = snap(b.home)
+        rc, out, err = b.run(SS, "enable-global")
+        check("enable-global refuses a busy " + agent + " reflect and preserves config and stores",
+              rc != 0 and snap(b.home) == pre, out + err)
+        b.run(lock, "release", "--session", "active-reflect", agent=agent)
+        check("enable-global succeeds after " + agent + " releases", b.run(SS, "enable-global")[0] == 0)
+        w(os.path.join(b.shared, "MEMORY.md"), "edited after the copy\n")
+        check("normal edits after migration keep the shared state",
+              b.run(SS, "global-state")[1].strip() == "shared")
+
+    b = Box(tmp, "write-before-copy", extra="[global]\nshared = true\n")
+    seed_old(b)
+    w(os.path.join(b.shared, "fresh.md"), "new memory\n")
+    w(os.path.join(b.shared, "MEMORY.md"), "- [Fresh](fresh.md) - new memory\n")
+    pre = snap(b.home)
+    check("first write leaves uncopied old stores unmigrated",
+          b.run(SS, "global-state")[1].strip() == "unmigrated")
+    rc, out, err = b.run(SS, "global-plan")
+    check("plan still describes the outstanding copy after a write",
+          "already shared" not in out.lower() and snap(b.home) == pre, out + err)
+    for agent in ("claude", "codex"):
+        rc, out, err = b.run(os.path.join(BIN, "boot_budget.py"), "--agent", agent, "check")
+        check(agent + " reports the outstanding copy after a write",
+              rc == 1 and "enable-global" in out, out + err)
+    rc, out, err = b.run(SS, "enable-global")
+    check("repair refuses to overwrite the newer index and explains how to retry",
+          rc != 0 and "enable-global" in err and snap(b.home) == pre
+          and b.run(SS, "global-state")[1].strip() == "unmigrated", out + err)
+    aside = os.path.join(b.home, "saved-before-repair")
+    os.rename(b.shared, aside)
+    rc, out, err = b.run(SS, "enable-global")
+    check("after setting the newer files aside, retry copies both old stores and clears the finding",
+          rc == 0 and b.run(SS, "global-state")[1].strip() == "shared"
+          and all(os.path.isfile(os.path.join(b.shared, n)) for n in ("quiet.md", "tabs.md"))
+          and r(os.path.join(aside, "fresh.md")) == "new memory\n"
+          and "enable-global" not in b.run(os.path.join(BIN, "boot_budget.py"), "--agent", "codex", "check")[1],
+          out + err)
+
+    # An older/manual copy can already match exactly. Verify it and record completion once.
+    os.unlink(os.path.join(b.shared, "MIGRATED-FROM.txt"))
+    check("matching files alone do not claim migration",
+          b.run(SS, "global-state")[1].strip() == "unmigrated")
+    old_bytes = snap(b.old_claude, b.old_codex)
+    rc, out, err = b.run(SS, "enable-global")
+    check("a verified matching copy gains a migration record and leaves its sources untouched",
+          rc == 0 and b.run(SS, "global-state")[1].strip() == "shared"
+          and snap(b.old_claude, b.old_codex) == old_bytes, out + err)
+
+
+def test_review_154(tmp):
+    b = Box(tmp, "queued-before-switch")
+    seed_old(b)
+    runner = os.path.join(b.home, "run-save.py")
+    queue = os.path.join(b.home, "queue")
+    w(runner, "import sys\nsys.path.insert(0, %r)\nimport codex_save\n"
+              "codex_save.queue_root = lambda: %r\nsys.exit(codex_save.main())\n" % (BIN, queue))
+    b.env["CODEX_THREAD_ID"] = "writer"
+    rc, out, err = b.run(runner, "stage", "--store", "global", "--file", "queued.md", stdin="queued work\n")
+    check("stage a Codex global write before the switch", rc == 0, out + err)
+    old = snap(b.old_codex)
+    check("switch with a staged write", b.run(SS, "enable-global")[0] == 0)
+    rc, out, err = b.run(runner, "commit")
+    check("a pre-switch commit preserves pending work and the retired store",
+          rc != 0 and snap(b.old_codex) == old
+          and any("queued work" in r(path) for path in snap(queue)), out + err)
+
+    staged = [path for path in snap(queue) if "queued work" in r(path)]
+    check("the refusal names the saved queue item or its directory",
+          len(staged) == 1 and (staged[0] in out + err or os.path.dirname(staged[0]) in out + err), out + err)
+    rc, out, err = b.run(runner, "stage", "--store", "global", "--file", "after.md", stdin="after switch\n")
+    check("stage a fresh write against the shared store", rc == 0, out + err)
+    rc, out, err = b.run(runner, "commit")
+    check("fresh commits still work while the retired write awaits recovery",
+          rc == 0 and r(os.path.join(b.shared, "after.md")) == "after switch\n"
+          and len(staged) == 1 and os.path.isfile(staged[0]), out + err)
+
+    b = Box(tmp, "restored-source")
+    w(os.path.join(b.old_claude, "MEMORY.md"), "# Index\n")
+    check("switch while one old store is missing", b.run(SS, "enable-global")[0] == 0)
+    w(os.path.join(b.old_codex, "restored.md"), "restored later\n")
+    check("a restored source is outstanding until copied",
+          b.run(SS, "global-state")[1].strip() == "unmigrated")
+
+    # The original #144 receipt listed both paths even when a source was absent.
+    legacy = ("Merged by shared_store.py migrate from:\n  claude: %s\n  codex:  %s\n"
+              "Those stores were left untouched; delete them when you are satisfied.\n"
+              "A scope manifest (the `manifest` key) was NOT copied: it stays where the config "
+              "points, so do not delete it with the old store.\n")
+    marker = os.path.join(b.shared, "MIGRATED-FROM.txt")
+    w(marker, legacy % (b.old_claude, b.old_codex))
+    check("the old receipt cannot hide a restored source that never reached the destination",
+          b.run(SS, "global-state")[1].strip() == "unmigrated")
+
+    b = Box(tmp, "legacy-receipt")
+    seed_old(b)
+    check("create a complete fixture for the original receipt", b.run(SS, "enable-global")[0] == 0)
+    old_receipt = legacy % (b.old_claude, b.old_codex)
+    w(os.path.join(b.shared, "MIGRATED-FROM.txt"), old_receipt)
+    rc, out, err = b.run(SS, "enable-global")
+    check("a verified older migration can be upgraded without losing the original receipt",
+          rc == 0 and any(r(path) == old_receipt for path in snap(b.shared)), out + err)
+    w(os.path.join(b.shared, "MEMORY.md"), "edited after the receipt upgrade\n")
+    check("edits after confirming a legacy migration keep the completed state",
+          b.run(SS, "global-state")[1].strip() == "shared")
+
+    b = Box(tmp, "path-alias")
+    seed_old(b)
+    alias = os.path.join(b.home, "alias-parent")
+    os.symlink(os.path.dirname(b.old_claude), alias)
+    rc, out, err = b.run(SS, "enable-global", "--claude-store", os.path.join(alias, os.path.basename(b.old_claude)))
+    check("an equivalent path to the source keeps a verified copy shared",
+          rc == 0 and b.run(SS, "global-state")[1].strip() == "shared", out + err)
+    marker = os.path.join(b.shared, "MIGRATED-FROM.txt")
+    w(marker, "keep my recovery notes\n")
+    rc, out, err = b.run(SS, "enable-global")
+    check("repair preserves existing recovery notes",
+          any(r(path) == "keep my recovery notes\n" for path in snap(b.shared)), out + err)
+
+    b = Box(tmp, "edited-block")
+    seed_old(b)
+    rc, out, err = b.run(SS, "enable-global")
+    check("switch before editing the config", rc == 0, out + err)
+    edited = r(b.cfg).replace("shared = true", "shared = false").replace("\n", "\r\n")
+    with open(b.cfg, "wb") as fh:
+        fh.write(edited.encode())
+    before = snap(b.home)
+    rc, out, err = b.run(SS, "enable-global")
+    check("an unchanged edited block keeps its bytes and creates no backup",
+          rc == 0 and snap(b.home) == before, out + err)
+
+
+def test_project_migration_retry(tmp):
+    import notes_config
+    b = Box(tmp, "project-retry")
+    project = os.path.join(b.home, "pilot")
+    os.makedirs(project)
+    w(b.cfg, '[[scopes]]\nname = "pilot"\nroot = "%s"\nshared_store = true\n' % project)
+    slug = notes_config.encode_project_dir(project)
+    old = os.path.join(b.claude, "projects", slug, "memory")
+    w(os.path.join(old, "fact.md"), "copied fact\n")
+    os.makedirs(os.path.join(b.codex, "session-notes", "projects", slug))
+    dest = os.path.join(os.path.dirname(b.shared), slug)
+    os.makedirs(os.path.join(dest, ".backups"))
+    rc, out, err = b.run(SS, "migrate", "--scope", "pilot")
+    check("obstructed project migration points back to the project command",
+          rc != 0 and "migrate --scope pilot" in err and "enable-global" not in err, out + err)
+
+
 def main():
     tmp = os.path.realpath(tempfile.mkdtemp(prefix="sn-global-store-"))
     real_home = os.environ.get("HOME")
     try:
         for fn in (test_switch, test_global_import, test_codex_handlers, test_launch_warning,
-                   test_boot_budget_and_lock, test_install_dry_run, test_review_round_144):
+                   test_boot_budget_and_lock, test_install_dry_run, test_review_round_144,
+                   test_honest_output_144, test_migration_followups, test_review_154, test_project_migration_retry):
             fn(tmp)
     finally:
         if real_home is not None:

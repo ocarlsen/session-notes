@@ -160,6 +160,41 @@ def main():
         check("a Claude home present: state_dir is not pinned",
               r3.returncode == 0 and open(cfg3).read() in ("", shared_store.config_block()),
               (r3.stdout + r3.stderr)[-300:])
+        # stricter twin of the check above (the "" alternative there is slack): both agent homes, a new
+        # install, --yes: the switch to the shared store is deterministic, so the config is exactly the block
+        check("a Claude home present, new install: the config is exactly the marked [global] block",
+              open(cfg3).read() == shared_store.config_block(), repr(open(cfg3).read())[:300])
+
+        # Reinstall over a #144 copy, then simulate a normal reflect editing the shared copy.
+        import notes_config
+        slug = notes_config.encode_project_dir(home3)
+        legacy = os.path.join(home3, ".codex", "session-notes", "global")
+        dest = os.path.join(home3, ".local", "share", "session-notes", "stores", slug)
+        os.makedirs(legacy, exist_ok=True)
+        for folder in (legacy, dest):
+            with open(os.path.join(folder, "fact.md"), "w") as fh:
+                fh.write("copied fact\n")
+        receipt = ("Merged by shared_store.py migrate from:\n  claude: %s\n  codex:  %s\n"
+                   "Those stores were left untouched; delete them when you are satisfied.\n"
+                   "A scope manifest (the `manifest` key) was NOT copied: it stays where the config "
+                   "points, so do not delete it with the old store.\n"
+                   % (os.path.join(home3, ".claude", "projects", slug, "memory"), legacy))
+        with open(os.path.join(dest, "MIGRATED-FROM.txt"), "w") as fh:
+            fh.write(receipt)
+        preview = subprocess.run(["sh", "install.sh", "--codex", "--dry-run"], cwd=repo, env=e3,
+                                 capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+        check("legacy reinstall preview leaves confirmation for the apply step",
+              preview.returncode == 0 and "already shared" not in preview.stdout
+              and not os.path.exists(os.path.join(dest, ".MIGRATED-FROM.v2.txt")), preview.stdout[-300:])
+        reinstall = subprocess.run(r3.args, cwd=repo, env=e3, capture_output=True, text=True,
+                                   timeout=120, stdin=subprocess.DEVNULL)
+        with open(os.path.join(dest, "fact.md"), "a") as fh:
+            fh.write("edited since verification\n")
+        state = subprocess.run([sys.executable, "bin/shared_store.py", "global-state"], cwd=repo,
+                               env=e3, capture_output=True, text=True, check=True)
+        check("installer records the verified legacy copy before the next reflect",
+              reinstall.returncode == 0 and state.stdout.strip() == "shared",
+              state.stdout + reinstall.stderr[-300:])
 
         # 4. no --bin-dir: nothing linked, and it says so
         rc, out, err = install("--dry-run")
