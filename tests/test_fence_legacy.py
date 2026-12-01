@@ -236,6 +236,69 @@ def test_fence_edges(tmp):
     finally:
         os.chmod(c.old_codex, 0o755)
 
+    # (d) an old per-agent store FOLDER that is a symlink to the shared store is the live store
+    #     itself: nothing in it is a late write, and fold-late must never move the shared files
+    import shared_store
+    for kind in ("scope", "global"):
+        for agent in notes_config.AGENTS:
+            tag = "%s-%s" % (kind, agent)
+            if kind == "scope":
+                d = dd.project_box(tmp, "edge-d-" + tag)
+                name, shared = "pilot", d.pshared
+                age(*[os.path.join(x, n) for x in (d.pold_claude, d.pold_codex) for n in os.listdir(x)], secs=14400)
+            else:
+                d = Box(tmp, "edge-d-" + tag, extra="[global]\nshared = true\n")
+                seed_old_resumes(d)
+                name, shared = "global", d.shared
+            rc, out, err = d.run(SS, "migrate", "--scope", name)
+            check("symlinked old folder (%s): fixture migrates" % tag, rc == 0, out + err)
+            backdate_record(shared)
+            os.environ["SESSION_NOTES_CONFIG"] = d.cfg
+            cfg = notes_config.load()
+            old = shared_store.legacy_stores(cfg, shared_store.find_scope(cfg, name))[agent]
+            shutil.rmtree(old)
+            os.symlink(shared, old)
+            late(os.path.join(shared, "RESUME.md"), "# RESUME\n\n- written since the switch\n")
+            late(os.path.join(shared, "topic-since.md"), "---\nname: topic-since\n---\nnew\n")
+            before = tg.snap(shared)
+            contents = {k: r(k) for k in before if not os.path.islink(k)}
+            for ck in notes_config.AGENTS:
+                rc, out, err = d.run(BB, "--agent", ck, "check")
+                check("symlinked old folder (%s): %s check has no late-write finding" % (tag, ck),
+                      "newer than" not in out and "Traceback" not in out + err, (rc, out, err))
+            rc, out, err = d.run(SS, "fold-late", "--scope", name)
+            check("symlinked old folder (%s): fold-late exits 0 and folds nothing" % tag,
+                  rc == 0 and "nothing to fold" in out, (rc, out, err))
+            check("symlinked old folder (%s): the shared store is byte-identical, no .folded/" % tag,
+                  tg.snap(shared) == before and not os.path.exists(os.path.join(shared, ".folded"))
+                  and all(r(k) == v for k, v in contents.items()), (before, tg.snap(shared)))
+            check("symlinked old folder (%s): everything written sits under the sandbox" % tag,
+                  d.under(tg.snap(d.home).keys()))
+    # (e) defense in depth: fold-late refuses (exit 2, nothing moved) if a path it would move sits
+    #     inside the shared store, even when late_writes reports one
+    e = Box(tmp, "edge-e", extra="[global]\nshared = true\n")
+    seed_old_resumes(e)
+    rc, out, err = e.run(SS, "migrate", "--scope", "global")
+    backdate_record(e.shared)
+    late(os.path.join(e.shared, "inside.md"), "---\nname: inside\n---\nx\n")
+    os.environ["SESSION_NOTES_CONFIG"] = e.cfg
+    before = tg.snap(e.shared)
+    real = shared_store.late_writes
+    shared_store.late_writes = lambda cfg, scope, over=None: (0.0, [os.path.join(e.shared, "inside.md")], [])
+    try:
+        import argparse
+        import contextlib
+        import io
+        eo, ee = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(eo), contextlib.redirect_stderr(ee):
+            rc = shared_store.cmd_fold_late(argparse.Namespace(scope="global", done=[]))
+    finally:
+        shared_store.late_writes = real
+    check("fold-late: a path inside the shared store is refused with exit 2 and a plain message",
+          rc == 2 and "refusing to fold" in ee.getvalue() and "nothing was moved" in ee.getvalue(), (rc, eo.getvalue(), ee.getvalue()))
+    check("fold-late: ... and nothing moved, no .folded/",
+          tg.snap(e.shared) == before and not os.path.exists(os.path.join(e.shared, ".folded")))
+
 
 def test_nightly_counts():
     import nightly_check

@@ -831,6 +831,8 @@ def late_writes(cfg, scope, over=None):
     for store in legacy_stores(cfg, scope, over).values():
         if not os.path.isdir(store):
             continue
+        if notes_config._under(store, shared):
+            continue    # the old folder resolves into the shared store: it is the live store, not an old one
         skip = _skip_names(scope, store)
         try:
             names = sorted(os.listdir(store))
@@ -876,6 +878,11 @@ def cmd_fold_late(args):
             print("PROBLEM cannot read old store %s" % e, file=sys.stderr)
         if record is None:
             print("shared_store: %s has no completed-migration record; run migrate first" % dest, file=sys.stderr)
+            return 2
+        inside = [o for o in late if notes_config._under(os.path.dirname(o), dest)]
+        if inside:
+            print("shared_store: refusing to fold: %s resolves inside the shared store %s; nothing was moved"
+                  % (inside[0], dest), file=sys.stderr)
             return 2
         stamp = time.strftime("%Y%m%d-%H%M%S")
         pending = 0
