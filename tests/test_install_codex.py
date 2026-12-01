@@ -185,6 +185,27 @@ def main():
               "(recommended)" not in r5.stdout and "[Y/n]" not in r5.stdout and "opt-in" in r5.stdout,
               r5.stdout[-400:])
 
+        # N1: a user who ALREADY turned the flag on (state `unmigrated`: copy pending) keeps the old
+        # behavior: `--yes` completes the copy. Opt-in only changes the new/upgrade states.
+        home6 = os.path.join(tmp, "home6")
+        os.makedirs(os.path.join(home6, ".claude"))
+        os.makedirs(os.path.join(home6, ".codex", "session-notes", "global"))
+        with open(os.path.join(home6, ".codex", "session-notes", "global", "fact.md"), "w") as fh:
+            fh.write("an old fact\n")
+        cfg6 = os.path.join(tmp, "config6.toml")
+        with open(cfg6, "w") as fh:
+            fh.write(shared_store.config_block())
+        e6 = dict(env, HOME=home6, SESSION_NOTES_CONFIG=cfg6)
+        st6 = subprocess.run([sys.executable, "bin/shared_store.py", "global-state"], cwd=repo, env=e6,
+                             capture_output=True, text=True).stdout.strip()
+        r6 = subprocess.run(["sh", "install.sh", "--codex", "--yes", "--bin-dir", os.path.join(tmp, "bin6")],
+                            cwd=repo, env=e6, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+        st6b = subprocess.run([sys.executable, "bin/shared_store.py", "global-state"], cwd=repo, env=e6,
+                              capture_output=True, text=True).stdout.strip()
+        check("flag already on, copy pending: --yes completes the copy (state unmigrated -> shared)",
+              r6.returncode == 0 and st6 == "unmigrated" and st6b == "shared",
+              "%s -> %s\n%s" % (st6, st6b, (r6.stdout + r6.stderr)[-400:]))
+
         # Reinstall over a #144 copy, then simulate a normal reflect editing the shared copy.
         import notes_config
         slug = notes_config.encode_project_dir(home3)

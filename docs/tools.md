@@ -424,10 +424,18 @@ home, and outside the state dir, which holds no memory.
 ### The shared global store
 
 **Opt-in and experimental.** Nothing turns this on by default: a new install or an upgrade asks one
-`[y/N]` (default no), and `install.sh --yes` never enables it, it prints the command. Turn it on with
-`python3 bin/shared_store.py enable-global`. Turn it off by deleting the marked `[global]` block from the
-config (the old per-agent stores were copied, never moved, so they are still there; anything written to
-the shared store since is not copied back), then rerun `install.sh` to drop the CLAUDE.md import block.
+`[y/N]` (default no), and `install.sh --yes` never enables it, it prints the command (it only finishes a
+copy for a user who already turned the flag on). Turn it on with
+`python3 bin/shared_store.py enable-global`.
+
+**Turning it off.** (1) Delete the marked `[global]` block from the config; with `shared` off, Codex
+reads its own store again with no rerun. (2) For Claude, run
+`python3 bin/rules_block.py global-import --file ~/.claude/CLAUDE.md`: it rewrites the marked
+`@import` block in CLAUDE.md to point at the per-agent (old) global store, or removes the block if
+CLAUDE.md already imports those files itself. (3) If you set `autoMemoryDirectory` for your home folder
+(`shared_store.py settings-line --scope global`), remove that line from
+`<home>/.claude/settings.local.json`. The old stores were copied, never moved, so they are still there;
+anything written to the shared store since is not copied back.
 
 `[global] shared = true` in the config makes the GLOBAL store one store shared by your installed agents, at
 `<paths.shared_stores_dir>/<slug of ~>`. It holds everything (MEMORY.md, REFERENCE.md, RESUME.md,

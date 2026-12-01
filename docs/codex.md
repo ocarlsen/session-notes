@@ -45,6 +45,15 @@ The project handler then loads only the project store and the live block, with i
 Both agents take `<global store>/.reflect.lock` on every reflect, and the `codex_save.py commit`
 command line is unchanged, so the one saved approval rule still covers it.
 
+**Turning it off.** (1) Delete the marked `[global]` block from the config; with `shared` off, Codex
+reads its own store again with no rerun. (2) For Claude, run
+`python3 bin/rules_block.py global-import --file ~/.claude/CLAUDE.md`: it rewrites the marked
+`@import` block in CLAUDE.md to point at the per-agent (old) global store, or removes the block if
+CLAUDE.md already imports those files itself. (3) If you set `autoMemoryDirectory` for your home folder
+(`shared_store.py settings-line --scope global`), remove that line from
+`<home>/.claude/settings.local.json`. The old stores were copied, never moved, so they are still there;
+anything written to the shared store since is not copied back.
+
 In codex mode a resolved store under `paths.claude_home` is a config error, not
 a warning. `python3 bin/notes_config.py --stores` prints the stores for the
 current folder.

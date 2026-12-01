@@ -213,7 +213,7 @@ offer_state_home() {
 
 # The global memory store: ONE store shared by your installed agents (bin/shared_store.py global-*), shared
 # in EVERY folder, isolated scopes included. It is opt-in and experimental: a
-# new install or an upgrade shows the plan and asks one [y/N] (default no); --yes never enables it. The old stores are copied, never moved or
+# new install or an upgrade shows the plan and asks one [y/N] (default no); --yes never enables it (it only finishes a copy you already turned on). The old stores are copied, never moved or
 # deleted. With one agent installed there is nothing to share yet.
 offer_global_store() {
   echo
@@ -247,8 +247,11 @@ offer_global_store() {
   if ! python3 "$REPO/bin/shared_store.py" global-plan; then echo "Global store: not switched (see above)."; return 0; fi
   go=0
   if [ "$DRY" = 1 ]; then return 0
-  elif [ "$ASK" = 1 ] && [ "$YES" = 0 ]; then
-    if ask "Use ONE global store shared by your installed agents (experimental; the old stores are kept untouched)?"; then go=1; fi
+  elif [ "$ASK" = 1 ] && { [ "$YES" = 0 ] || [ "$GSTATE" = unmigrated ]; }; then
+    # --yes completes the copy only for a user who already turned the flag on (unmigrated)
+    if [ "$GSTATE" = unmigrated ]; then q="Finish copying the old stores into the shared global store you turned on (they are kept untouched)?"
+    else q="Use ONE global store shared by your installed agents (experimental; the old stores are kept untouched)?"; fi
+    if ask "$q"; then go=1; fi
     if [ "$go" = 1 ]; then
       python3 "$REPO/bin/shared_store.py" enable-global || echo "Not switched (see above); the old stores are untouched."
     else echo "Skipped; the global store stays per agent."; fi
