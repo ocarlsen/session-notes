@@ -12,7 +12,7 @@
 #     (it shows what it would add and keeps a .bak-session-notes copy first);
 #     not in a terminal, or with --dry-run, it prints both for you to paste
 #   - with --all: every skill in skills/, every tool, and the optional hooks
-#   - offers the standing rules (rules/core.md, plus an optional private addendum): in
+#   - offers the standing rules (rules/core.md, the opt-in workflow pack when [workflow] enabled, plus an optional private addendum): in
 #     CLAUDE.md as @import lines; for Codex as a marked block in ~/.codex/AGENTS.md that
 #     every install rewrites (bin/rules_block.py)
 #   - with --codex, writes one small launcher (~/.local/bin/session-notes) that every Codex

@@ -126,6 +126,11 @@ DEFAULTS = {
         # normal; an unreadable one is an error. Empty = no addendum.
         "local": "~/.config/session-notes/rules.local.md",
     },
+    "workflow": {
+        # Opt-in workflow pack (rules/workflow.md + rules/review-contract.md). Off = only
+        # rules/core.md loads as always-on rules.
+        "enabled": False,
+    },
     "budgets": {
         # Boot-prefix budgets, in bytes, checked by boot_budget.py.
         "global_index_bytes": 45000,
@@ -180,6 +185,10 @@ DEFAULTS = {
     "review": {
         # Extra fnmatch globs for files the test-edit check treats as tests/fixtures/guards.
         "test_globs": [],
+        # Model for the reviewer sub-agent (Claude Code) and for the Codex reviewer. Empty =
+        # the strongest model available to you, at high effort.
+        "model": "",
+        "codex_model": "",
     },
     # Each scope is a project folder with its own memory store. `store` may be
     # empty, meaning ~/.claude/projects/<encoded root>/memory. `shared_store = true` opts the
@@ -485,6 +494,8 @@ def _resolve(cfg, base=None, env=None):
     tg = cfg["review"]["test_globs"]
     if not isinstance(tg, list) or not all(isinstance(x, str) and x.strip() for x in tg):
         raise ConfigError("review.test_globs must be a list of glob strings, got %r" % (tg,))
+    for k in ("model", "codex_model"):
+        cfg["review"][k] = cfg["review"][k].strip()   # _merge already enforced the type
     w["root"] = _abs(w["root"], base) if w["root"].strip() else ""
     w["public_repos"] = [_abs(x, base) for x in w["public_repos"]]
     w["leak_terms"] = _abs(w["leak_terms"], base)
@@ -969,6 +980,30 @@ store = "/tmp/beta-store"
             check("review.test_globs non-list refused", False)
         except ConfigError as exc:
             check("review.test_globs non-list refused", "review.test_globs" in str(exc))
+    # [workflow].enabled and [review].model / codex_model: defaults, kept values, bad types named.
+    with tempfile.TemporaryDirectory() as d:
+        f = os.path.join(d, "w.toml")
+        dflt = load(os.path.join(d, "none.toml"))
+        check("workflow.enabled defaults off", dflt["workflow"]["enabled"] is False)
+        check("review.model and codex_model default empty",
+              dflt["review"]["model"] == "" and dflt["review"]["codex_model"] == "")
+        with open(f, "w") as fh:
+            fh.write('[workflow]\nenabled = true\n[review]\nmodel = " big "\ncodex_model = "cx"\n')
+        got = load(f)
+        check("workflow.enabled true kept", got["workflow"]["enabled"] is True)
+        check("review.model and codex_model kept (trimmed)",
+              got["review"]["model"] == "big" and got["review"]["codex_model"] == "cx")
+        for body, key in (('[workflow]\nenabled = "yes"\n', "workflow.enabled"),
+                          ('[workflow]\nenabled = 1\n', "workflow.enabled"),
+                          ('[review]\nmodel = 3\n', "review.model"),
+                          ('[review]\ncodex_model = true\n', "review.codex_model")):
+            with open(f, "w") as fh:
+                fh.write(body)
+            try:
+                load(f)
+                check("%s bad value refused" % key, False)
+            except ConfigError as exc:
+                check("%s bad value refused: %s" % (key, body.split("\n")[1]), key in str(exc))
     # shared_store: default off, one resolver for both agents, refused where it would leak.
     with tempfile.TemporaryDirectory() as d:
         f = os.path.join(d, "s.toml")
