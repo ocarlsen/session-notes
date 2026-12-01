@@ -482,21 +482,18 @@ def late_write_findings():
         targets.append(("GLOBAL STORE", shared_store.global_scope(cfg), "global"))
     out = []
     for label, scope, name in targets:
-        record, late = shared_store.late_writes(cfg, scope)
+        record, late, errors = shared_store.late_writes(cfg, scope)
+        for e in errors:
+            out.append(f"{label}: cannot read an old per-agent store, so late writes there cannot be checked: {e}")
         if not late:
             continue
         shown = ", ".join(_display(p) for p in late[:LATE_LIST_MAX])
         more = f" (+{len(late) - LATE_LIST_MAX} more)" if len(late) > LATE_LIST_MAX else ""
-        if scope.get("is_global"):
-            fold = ("Copy each into the shared store by hand (never over a file that already exists there; "
-                    "enable-global does not re-copy), then move it out of the old store")
-        else:
-            fold = (f"Fold them in: {shared_store.migrate_command(name, cfg, scope, include_existing=True)} "
-                    f"(it never overwrites a differing file and names any; copy those lines in by hand), "
-                    f"then move the old files out of the old store")
-        out.append(f"{label}: {len(late)} file(s) in an old per-agent store are newer than the migration record "
-                   f"in {_display(scope['store'])}, so they were written where no agent boots from: "
-                   f"{shown}{more}. {fold}.")
+        out.append(f"{label}: {len(late)} .md file(s) in an old per-agent store are newer than the migration "
+                   f"record in {_display(scope['store'])}, so they were written where no agent boots from: "
+                   f"{shown}{more}. Fold them in: {shared_store.fold_late_command(name)} (copies a file the "
+                   f"shared store lacks; for one that differs it prints a diff, never overwrites, and you merge by "
+                   f"hand then re-run with --done FILE; each folded original moves to <old store>/.folded/).")
     return out
 
 

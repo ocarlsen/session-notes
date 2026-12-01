@@ -18,6 +18,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_global_store as tg  # noqa: E402
+import notes_config  # noqa: E402
 import test_default_deny as dd  # noqa: E402
 from test_global_store import BIN, HOOKS, Box, check, r, w  # noqa: E402
 
@@ -91,7 +92,7 @@ def test_late_write_global(tmp):
     rc, out, err = b.run(SS, "migrate", "--scope", "global")
     check("fixture: global migrates", rc == 0, out + err)
     backdate_record(b.shared)
-    for agent in ("claude", "codex"):
+    for agent in notes_config.AGENTS:
         rc, out, err = b.run(BB, "--agent", agent, "check")
         check("late write (%s): none yet, so no finding" % agent, "newer than" not in out, (rc, out, err))
     late(os.path.join(b.old_claude, "stray.md"), "---\nname: stray\n---\nstray\n")
@@ -100,14 +101,14 @@ def test_late_write_global(tmp):
     w(os.path.join(b.old_claude, "tabs.md.lock"), "")
     for p in (".reflect.lock", "tabs.md.lock"):
         late(os.path.join(b.old_claude, p), "")
-    for agent in ("claude", "codex"):
+    for agent in notes_config.AGENTS:
         rc, out, err = b.run(BB, "--agent", agent, "check")
         check("late write (%s): finding, exit 1, names both files" % agent,
               rc == 1 and "stray.md" in out and "RESUME.md" in out and "newer than" in out, (rc, out, err))
         check("late write (%s): dot entries and .md.lock files are not named" % agent,
               ".reflect.lock" not in out and "tabs.md.lock" not in out, out)
-        check("late write (%s): says how to fold them in and then move them out of the old store" % agent,
-              "by hand" in out and "move" in out, out)
+        check("late write (%s): names the pasteable fold-late command for the global store" % agent,
+              "shared_store.py" in out and "fold-late --scope global" in out, out)
         check("late write (%s): the line leads with a prefix nightly_check counts" % agent,
               any(ln.startswith("GLOBAL STORE") for ln in out.splitlines()), out)
     check("everything written sits under the sandbox", b.under(tg.snap(b.home).keys()))
@@ -124,23 +125,116 @@ def test_late_write_scope(tmp):
     rc, out, err = b.run(SS, "migrate", "--scope", "pilot")
     check("fixture: scope migrates", rc == 0, out + err)
     backdate_record(b.pshared)
-    for agent in ("claude", "codex"):
+    for agent in notes_config.AGENTS:
         rc, out, err = b.run(BB, "--agent", agent, "check")
         check("scope late write (%s): none yet, so no finding" % agent, "newer than" not in out, (rc, out, err))
     late(os.path.join(b.pold_claude, "stray.md"), "---\nname: stray\n---\nstray\n")
-    for agent in ("claude", "codex"):
+    for agent in notes_config.AGENTS:
         rc, out, err = b.run(BB, "--agent", agent, "check")
         check("scope late write (%s): finding names the scope and the file" % agent,
               "newer than" in out and "pilot" in out and "stray.md" in out, (rc, out, err))
     rc, out, err = b.run(BB, "--agent", "claude", "check")
-    cmd = [ln for ln in out.splitlines() if "include-existing" in ln]
-    check("scope late write: the finding names `migrate --include-existing`", bool(cmd), out)
-    rc, out, err = b.run(SS, "migrate", "--scope", "pilot", "--include-existing")
-    check("fixture: the named command runs", rc == 0, out + err)
+    check("scope late write: the finding names the fold-late command", "fold-late --scope pilot" in out, out)
+    rc, out, err = b.run(SS, "fold-late", "--scope", "pilot")
+    check("fold-late: runs", rc == 0, out + err)
     rc, out, err = b.run(BB, "--agent", "claude", "check")
-    check("scope late write: after the named fold-in the finding is gone", "newer than" not in out, (rc, out, err))
-    check("... and the stray file landed in the shared store", os.path.isfile(os.path.join(b.pshared, "stray.md")))
+    check("scope late write: after fold-late the finding is gone", "newer than" not in out, (rc, out, err))
+    check("... the stray file landed in the shared store", os.path.isfile(os.path.join(b.pshared, "stray.md")))
+    check("... and the old copy moved into a dot folder of the old store",
+          not os.path.exists(os.path.join(b.pold_claude, "stray.md"))
+          and any(os.path.isfile(os.path.join(c, f)) for c, _d, fs in os.walk(os.path.join(b.pold_claude, ".folded")) for f in fs))
     check("everything written sits under the sandbox", b.under(tg.snap(b.home).keys()))
+
+
+def test_fold_late_hard_cases(tmp):
+    """The cases a store in use hits: the shared copy was edited since the migration, a late line in
+    an old index, an identical late copy, a late directory / non-.md entry."""
+    for kind in ("scope", "global"):
+        if kind == "scope":
+            b = dd.project_box(tmp, "fl-s")
+            olds, shared, name = (b.pold_claude, b.pold_codex), b.pshared, "pilot"
+        else:
+            b = Box(tmp, "fl-g", extra="[global]\nshared = true\n")
+            seed_old_resumes(b)
+            olds, shared, name = (b.old_claude, b.old_codex), b.shared, "global"
+        for d in olds:
+            os.makedirs(d, exist_ok=True)
+            age(*[os.path.join(d, n) for n in os.listdir(d)], secs=14400)
+        rc, out, err = b.run(SS, "migrate", "--scope", name)
+        check("%s: fixture migrates" % kind, rc == 0, out + err)
+        backdate_record(shared)
+        # the shared RESUME is in use: a reflect appended to it since the migration
+        with open(os.path.join(shared, "RESUME.md"), "a") as fh:
+            fh.write("- written by a reflect since the switch\n")
+        live = r(os.path.join(shared, "RESUME.md"))
+        late(os.path.join(olds[0], "RESUME.md"), r(os.path.join(olds[0], "RESUME.md")) + "- late line in the old RESUME\n")
+        late(os.path.join(olds[0], "stray.md"), "---\nname: stray\n---\nstray\n")
+        late(os.path.join(olds[1], "same.md"), "same\n")
+        w(os.path.join(shared, "same.md"), "same\n")          # identical to a copy already shared
+        late(os.path.join(olds[1], "notes.txt"), "not memory\n")
+        os.makedirs(os.path.join(olds[0], "archive"))
+        rc, out, err = b.run(BB, "--agent", "codex", "check")
+        check("%s: a late directory or non-.md entry is not memory and is not named" % kind,
+              "notes.txt" not in out and "archive" not in out and "fold-late" in out, out)
+        rc, out, err = b.run(SS, "fold-late", "--scope", name)
+        check("%s: fold-late with a differing shared RESUME exits 1 and shows a diff" % kind,
+              rc == 1 and "RESUME.md" in out and "late line in the old RESUME" in out and "--done RESUME.md" in out, (rc, out, err))
+        check("%s: the live shared RESUME is untouched (byte for byte)" % kind, r(os.path.join(shared, "RESUME.md")) == live)
+        check("%s: the new file was folded in, the identical one dropped, the differing one kept in the old store" % kind,
+              os.path.isfile(os.path.join(shared, "stray.md")) and not os.path.exists(os.path.join(olds[0], "stray.md"))
+              and not os.path.exists(os.path.join(olds[1], "same.md"))
+              and os.path.isfile(os.path.join(olds[0], "RESUME.md")), (out, err))
+        rc, out, err = b.run(BB, "--agent", "claude", "check")
+        check("%s: the finding now names only RESUME.md" % kind, "RESUME.md" in out and "stray.md" not in out, out)
+        rc, out, err = b.run(SS, "fold-late", "--scope", name, "--done", "RESUME.md")
+        check("%s: --done after merging by hand folds the last one" % kind, rc == 0, (rc, out, err))
+        check("%s: --done still leaves the live shared RESUME untouched" % kind, r(os.path.join(shared, "RESUME.md")) == live)
+        for agent in notes_config.AGENTS:
+            rc, out, err = b.run(BB, "--agent", agent, "check")
+            check("%s: %s check shows no late-write finding after the folds" % (kind, agent), "newer than" not in out, out)
+        # a late line in the old MEMORY.md (native auto memory with the settings line missing)
+        mem = os.path.join(olds[0], "MEMORY.md")
+        if os.path.isfile(mem):
+            late(mem, r(mem) + "- [New](new.md) - saved to the old store\n")
+            late(os.path.join(olds[0], "new.md"), "new\n")
+            rc, out, err = b.run(SS, "fold-late", "--scope", name)
+            check("%s: a late MEMORY.md line is shown as a diff and never overwrites" % kind,
+                  rc == 1 and "saved to the old store" in out and "saved to the old store" not in r(os.path.join(shared, "MEMORY.md"))
+                  and os.path.isfile(os.path.join(shared, "new.md")), (rc, out, err))
+        check("%s: everything written sits under the sandbox" % kind, b.under(tg.snap(b.home).keys()))
+
+
+def test_fence_edges(tmp):
+    # (a) a legacy RESUME that is a symlink to the shared RESUME must not fence the shared file
+    b = Box(tmp, "edge-a", extra="[global]\nshared = true\n")
+    seed_old_resumes(b)
+    rc, out, err = b.run(SS, "migrate", "--scope", "global")
+    os.unlink(os.path.join(b.old_codex, "RESUME.md"))
+    os.symlink(os.path.join(b.shared, "RESUME.md"), os.path.join(b.old_codex, "RESUME.md"))
+    backdate_record(b.shared)
+    rc, out, err = hook(b, "Edit", os.path.join(b.shared, "RESUME.md"), old_string="- claude line", new_string="- claude line\n- ok")
+    check("fence: a legacy symlink to the shared RESUME does not fence the shared RESUME", rc == 0, (rc, err))
+    rc, out, err = b.run(BB, "--agent", "claude", "check")
+    check("fence: ... and is not reported as a late write", "newer than" not in out, out)
+    # (b) flag on, not migrated: the refusal must not say "migrated"
+    u = Box(tmp, "edge-b", extra="[global]\nshared = true\n")
+    seed_old_resumes(u)
+    rc, out, err = hook(u, "Edit", os.path.join(u.old_claude, "RESUME.md"), old_string="- claude line", new_string="- x")
+    check("fence: unmigrated global store: refused with the migrate wording, not 'migrated'",
+          rc == 2 and "not migrated yet" in err and "no longer read" not in err and "migrate --scope global" in err, (rc, err))
+    # (c) an unreadable old store is a finding, not a traceback
+    c = Box(tmp, "edge-c", extra="[global]\nshared = true\n")
+    seed_old_resumes(c)
+    rc, out, err = c.run(SS, "migrate", "--scope", "global")
+    backdate_record(c.shared)
+    os.chmod(c.old_codex, 0)
+    try:
+        for agent in notes_config.AGENTS:
+            rc, out, err = c.run(BB, "--agent", agent, "check")
+            check("late write (%s): an unreadable old store is a finding, not a traceback" % agent,
+                  rc == 1 and "Traceback" not in out + err and "cannot read" in out, (rc, out, err))
+    finally:
+        os.chmod(c.old_codex, 0o755)
 
 
 def test_nightly_counts():
@@ -155,7 +249,8 @@ def main():
     real_home = os.environ.get("HOME")
     try:
         test_nightly_counts()
-        for fn in (test_global_write_fence, test_late_write_global, test_late_write_scope):
+        for fn in (test_global_write_fence, test_late_write_global, test_late_write_scope,
+                   test_fold_late_hard_cases, test_fence_edges):
             fn(tmp)
     finally:
         if real_home is not None:

@@ -174,12 +174,16 @@ def legacy_resumes(cfg):
         g = shared_store.global_scope(cfg)
         shared = os.path.join(g["store"], "RESUME.md")
         for st in shared_store.legacy_stores(cfg, g).values():
-            out[os.path.realpath(os.path.join(st, "RESUME.md"))] = shared
+            key = os.path.realpath(os.path.join(st, "RESUME.md"))
+            if key != os.path.realpath(shared):  # a symlink to the shared file is the shared file
+                out[key] = shared
     for s in cfg.get("scopes", []):
         if s.get("shared_store"):
             shared = os.path.join(s["store"], "RESUME.md")
             for st in shared_store.legacy_stores(cfg, s).values():
-                out[os.path.realpath(os.path.join(st, "RESUME.md"))] = shared
+                key = os.path.realpath(os.path.join(st, "RESUME.md"))
+                if key != os.path.realpath(shared):
+                    out[key] = shared
     return out
 
 
@@ -191,6 +195,14 @@ def legacy_refusal(path, cfg):
     """The refusal for a write to a migrated scope's old RESUME.md, else None."""
     rp = os.path.realpath(os.path.expanduser(str(path)))
     shared = legacy_resumes(cfg).get(rp)
+    if shared and notes_config.global_shared(cfg):
+        import shared_store
+        g = shared_store.global_scope(cfg)
+        is_global_old = any(os.path.realpath(os.path.join(st, "RESUME.md")) == rp
+                            for st in shared_store.legacy_stores(cfg, g).values())
+        if is_global_old and shared_store.global_state(cfg) == "unmigrated":
+            return ("%s is an old per-agent global RESUME.md and the global store is not migrated yet, so no "
+                    "RESUME.md is writable. %s" % (path, shared_store.unmigrated_line("global")))
     return LEGACY_REFUSAL % (path, shared) if shared else None
 
 
