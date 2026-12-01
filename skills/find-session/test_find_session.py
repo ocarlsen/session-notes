@@ -104,6 +104,22 @@ class T(unittest.TestCase):
             fs.paths()
         self.assertEqual(cm.exception.code, 2)
 
+    def test_real_import_guard_records_the_error(self):
+        # Drives the module-level try/except itself, not hand-set globals.
+        import importlib
+        real = sys.modules.get("session_lineage") or __import__("session_lineage")
+        sys.modules["session_lineage"] = None   # makes `import session_lineage` raise ImportError
+        try:
+            importlib.reload(fs)
+            self.assertIsInstance(fs._LINEAGE_ERROR, ImportError)
+            self.assertIsNone(fs.session_lineage)
+            with self.assertRaises(SystemExit) as cm:
+                fs.paths()
+            self.assertEqual(cm.exception.code, 2)
+        finally:
+            sys.modules["session_lineage"] = real
+            importlib.reload(fs)
+
 
 if __name__ == "__main__":
     unittest.main()

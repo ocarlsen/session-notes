@@ -14,6 +14,10 @@ about X" all mean this.
 ## Run the script, do not hand-roll the search
 
 `$SESSION_NOTES` is the session-notes checkout (`install.sh` sets it in settings.json's `env`).
+If the variable is unset (for example the session started before it was
+configured), find the checkout first (the directory holding
+`skills/find-session/find_session.py`) and say so once. The commands below
+stay `$SESSION_NOTES/...`.
 
 ```
 python3 $SESSION_NOTES/skills/find-session/find_session.py '<words>'            # live sessions
