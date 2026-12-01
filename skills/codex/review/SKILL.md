@@ -23,7 +23,7 @@ be an older version without the Codex code. If neither works, stop and say so.
 2. Read `$SESSION_NOTES/skills/review/SKILL.md` in full, and follow it with every substitution
    from the adapter applied. In particular:
    - Step 3 (the reviewer): spawn a native `spawn_agent` child with the model set explicitly to
-     `[review] codex_model` from the session-notes config when it is non-empty, otherwise the
+     `review.codex_model` from `SESSION_NOTES_AGENT=codex python3 $SESSION_NOTES/bin/notes_config.py` (JSON) when it is non-empty, otherwise the
      strongest model available to you, and the reasoning effort set explicitly to HIGH on the call: a child defaults to effort LOW, and a review at LOW is not a review.
      The child's prompt is one instruction: read the whole prompt file, giving its path (real
      prompts are too large to paste), and follow it; add nothing else. The call, as confirmed

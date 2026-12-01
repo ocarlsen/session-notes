@@ -130,8 +130,9 @@ a terminal it makes the links and prints the edits for you to paste.
 8. **Nightly memory checks** (macOS). A LaunchAgent that runs them every night.
 9. **bus_nudge loop** (macOS). A LaunchAgent that keeps the loop running.
 
-The guards and the rules are my own working policy, and a fresh install ships them. There is
-no switch for the rules or the guards other than the ones above (declining the step, `exempt_repos`, the `resume_bytes` budget). [#159](https://github.com/ocarlsen/session-notes/issues/159) tracks making them opt-in.
+The guards are my own working policy, and a fresh install ships them. There is no switch for
+the guards other than the ones above (declining the step, `exempt_repos`, the `resume_bytes` budget). The rules are opt-in:
+only the one-rule core loads unless you set `[workflow] enabled = true` ([#159](https://github.com/ocarlsen/session-notes/issues/159)).
 
 `sh install.sh --all` adds the rest of the toolkit (every skill in `skills/`, including `/find-session` and `/review`, memory checks, the
 message bus for scripts, a clock hook, and an example guard hook), described in

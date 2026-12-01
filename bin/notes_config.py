@@ -495,12 +495,7 @@ def _resolve(cfg, base=None, env=None):
     if not isinstance(tg, list) or not all(isinstance(x, str) and x.strip() for x in tg):
         raise ConfigError("review.test_globs must be a list of glob strings, got %r" % (tg,))
     for k in ("model", "codex_model"):
-        if not isinstance(cfg["review"][k], str):
-            raise ConfigError("review.%s must be a string, got %r" % (k, cfg["review"][k]))
-        cfg["review"][k] = cfg["review"][k].strip()
-    if type(cfg["workflow"]["enabled"]) is not bool:
-        raise ConfigError("workflow.enabled must be true or false, got %r"
-                          % (cfg["workflow"]["enabled"],))
+        cfg["review"][k] = cfg["review"][k].strip()   # _merge already enforced the type
     w["root"] = _abs(w["root"], base) if w["root"].strip() else ""
     w["public_repos"] = [_abs(x, base) for x in w["public_repos"]]
     w["leak_terms"] = _abs(w["leak_terms"], base)

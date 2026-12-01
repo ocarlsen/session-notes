@@ -441,8 +441,12 @@ def cmd_claude_apply(path, dry, repo=REPO, local=None, workflow=None):
         if b.startswith("@") and len(b) > 1:
             p = os.path.expanduser(b[1:])
             imported.add(os.path.realpath(p if os.path.isabs(p) else os.path.join(here, p)))
-    missing = [line for line, target in claude_targets(repo, local, workflow)
-               if os.path.realpath(target) not in imported]
+    targets = claude_targets(repo, local, workflow)
+    missing = [line for line, target in targets if os.path.realpath(target) not in imported]
+    add = addendum_path(local)
+    add_real = os.path.realpath(add) if add and os.path.exists(add) else None
+    pack_missing = [line for line, target in targets
+                    if os.path.realpath(target) not in imported and os.path.realpath(target) != add_real]
     if not workflow_enabled(workflow):
         left = [rel for rel in (WORKFLOW, REVIEW)
                 if os.path.realpath(os.path.join(repo, rel)) in imported]
@@ -463,7 +467,17 @@ def cmd_claude_apply(path, dry, repo=REPO, local=None, workflow=None):
         head = lines[:i]
         if head and not head[-1].endswith("\n"):
             head[-1] += "\n"
-        new = "".join(head) + "".join(m + "\n" for m in missing) + "".join(lines[i:])
+        # New pack lines go before an existing addendum import: the addendum loads last.
+        start = bare.index(CLAUDE_HEADING) + 1
+        j = next((k for k in range(i - 1, start - 1, -1) if lines[k].strip().startswith("@")
+                  and add_real and os.path.realpath(
+                      os.path.expanduser(lines[k].strip()[1:])) == add_real), None)
+        if j is not None and pack_missing:
+            # the addendum import is present, so every missing line is a pack line
+            new = ("".join(head[:j]) + "".join(m + "\n" for m in pack_missing)
+                   + "".join(head[j:]) + "".join(lines[i:]))
+        else:
+            new = "".join(head) + "".join(m + "\n" for m in missing) + "".join(lines[i:])
     else:
         text = ensure_nl("".join(lines)) if old else ""
         if text.strip():
@@ -942,16 +956,53 @@ def selftest():
             _cmd_claude_apply(pk, False, repo, local, False)
         check("claude-apply pack off: existing pack lines are kept and reported, nothing removed",
               open(pk).read() == before and "left as is" in ebuf.getvalue())
-        cfgd = os.path.join(tmp, "cfghome")
-        os.makedirs(cfgd)
-        cfgf = os.path.join(cfgd, "config.toml")
-        for val, want in (("true", True), ("false", False)):
-            open(cfgf, "w").write("[workflow]\nenabled = %s\n" % val)
-            import notes_config
-            check("workflow.enabled = %s read from the config when no flag is passed" % val,
-                  notes_config.load(cfgf)["workflow"]["enabled"] is want)
+        # The default path: no workflow argument, so the config decides. SESSION_NOTES_CONFIG
+        # points at a temp config and HOME at a temp dir, and both are restored after.
+        saved = {k: os.environ.get(k) for k in ("HOME", "SESSION_NOTES_CONFIG")}
+        fhome = os.path.join(tmp, "fakehome")
+        os.makedirs(fhome)
+        os.environ["HOME"] = fhome
+        try:
+            cfgf = os.path.join(tmp, "default-path.toml")
+            for label, body, pack in (("key absent", "", False),
+                                      ("workflow.enabled = false", "[workflow]\nenabled = false\n", False),
+                                      ("workflow.enabled = true", "[workflow]\nenabled = true\n", True)):
+                open(cfgf, "w").write(body)
+                os.environ["SESSION_NOTES_CONFIG"] = cfgf
+                text = _render(repo, local)
+                names = [l.rsplit("/", 1)[1] for l in _claude_lines(repo, local)]
+                want = ["core.md", "workflow.md", "review-contract.md"] if pack else ["core.md"]
+                check("no-flag render, %s: pack %s" % (label, "loaded" if pack else "not loaded"),
+                      ("## Rule two" in text) == pack and ("# Review contract" in text) == pack
+                      and "## Rule one" in text)
+                check("no-flag claude-lines, %s: %s" % (label, ", ".join(want)), names == want)
+            cmf = os.path.join(tmp, "default-cm.md")
+            open(cfgf, "w").write("")
+            quiet(lambda: _cmd_claude_apply(cmf, False, repo, local))
+            check("no-flag claude-apply, key absent: only core imported",
+                  open(cmf).read().count("@") == 1 and "workflow.md" not in open(cmf).read())
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
         check("an explicit workflow flag wins over the config",
               workflow_enabled(True) is True and workflow_enabled(False) is False)
+
+        # claude-apply upgrade with the pack on: pack lines land BEFORE an existing addendum
+        # import (the addendum loads last, as core.md says); idempotent afterwards.
+        up = os.path.join(tmp, "upgrade.md")
+        c_line = "@" + tilde(os.path.join(repo, "rules", "core.md"))
+        open(up, "w").write("# mine\n\n" + CLAUDE_HEADING + "\n" + c_line + "\n@" + tilde(add) + "\n\n## Other\nz\n")
+        quiet(lambda: cmd_claude_apply(up, False, repo, add, True))
+        text = open(up).read()
+        order = [text.index(x) for x in ("rules/core.md", "rules/workflow.md",
+                                         "rules/review-contract.md", tilde(add), "## Other")]
+        check("claude-apply upgrade puts new pack lines before the existing addendum import",
+              order == sorted(order) and text.endswith("## Other\nz\n"))
+        rc, out = quiet(lambda: cmd_claude_apply(up, False, repo, add, True))
+        check("claude-apply upgrade case idempotent", "unchanged" in out and open(up).read() == text)
 
         # codex-defaults
         cfg = os.path.join(tmp, "config.toml")
