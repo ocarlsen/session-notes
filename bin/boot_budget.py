@@ -451,6 +451,20 @@ def native_memory_path(root):
     return os.path.join(_config_dir(), "projects", scope_slug(root), "memory", "MEMORY.md")
 
 
+def unmigrated_findings():
+    """One finding per shared-store scope that is unmigrated (the old per-agent stores hold
+    content and the shared store has no completed migration): its writes are refused until
+    `shared_store.py migrate` runs. Agent-independent, so both check modes report it."""
+    import shared_store
+    out = []
+    for s in _cfg().get("scopes", []):
+        if s.get("shared_store") and shared_store.scope_state(_cfg(), s) == "unmigrated":
+            out.append(f"SHARED STORE {s['name']}: unmigrated: the old per-agent stores hold content and the "
+                       f"shared store has no completed migration, so writes to it are refused. "
+                       f"Run: {shared_store.migrate_command(s['name'])}")
+    return out
+
+
 def shared_store_findings():
     """One finding per shared-store scope whose Claude settings do not point native auto memory
     at the shared store: until `autoMemoryDirectory` is set in the scope's
@@ -961,6 +975,7 @@ def codex_check_mode():
     blind_reset()
     reports = codex_boot_report()
     violations = codex_violations(reports)
+    violations.extend(unmigrated_findings())
     violations.extend(global_common_findings())
     violations.extend(blind_lines())
     warnings = codex_warnings(reports)
@@ -1018,6 +1033,7 @@ def check_mode():
     for path, chars, budget in file_violations():
         violations.append(f"FILE {_display(path)}: {chars:,} chars over budget {budget:,}")
     violations.extend(unlisted_claude_md_findings())
+    violations.extend(unmigrated_findings())
     violations.extend(shared_store_findings())
     violations.extend(global_store_findings())
     violations.extend(blind_lines())

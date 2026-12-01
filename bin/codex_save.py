@@ -278,6 +278,21 @@ def commit(timeout=LOCK_TIMEOUT):
     if not names:
         print("nothing staged for this thread")
         return 0
+    cfg = notes_config.load()
+    queued = set()
+    for n in names:
+        try:
+            with open(os.path.join(d, n), encoding="utf-8") as fh:
+                store = json.load(fh).get("store")
+        except (OSError, ValueError):
+            continue
+        if isinstance(store, str) and store:
+            queued.add(store)
+    for st in sorted(queued):
+        refusal = shared_store.store_refusal(cfg, st)
+        if refusal:
+            print("REFUSED: " + refusal + " (queue kept)", file=sys.stderr)
+            return 2
     ident, label, pid, pid_source = reflect_lock.my_identity()
     deadline = time.monotonic() + timeout
     said = False

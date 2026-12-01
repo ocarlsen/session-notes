@@ -107,7 +107,12 @@ def plan_global(cfg=None):
 
 
 def build_context(cfg=None):
-    return plan_global(cfg)[0]
+    cfg = cfg or notes_config.load()
+    import shared_store
+    text = plan_global(cfg)[0]
+    line = shared_store.global_boot_line(cfg)
+    # unmigrated: one line naming the migrate command, after whatever the store already holds
+    return "\n\n".join(p for p in (text, line) if p)
 
 
 def _trace():

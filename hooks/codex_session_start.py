@@ -280,8 +280,13 @@ def live_path(cwd, cfg):
 
 
 def build_context(cwd, cfg=None):
-    """The additionalContext text for cwd, or "" when the stores hold nothing."""
-    return plan_context(cwd, cfg)[0]
+    """The additionalContext text for cwd, or "" when the stores hold nothing. A shared scope
+    whose old stores are not migrated yet adds one line naming the migrate command."""
+    cfg = cfg or notes_config.load()
+    import shared_store
+    text = plan_context(cwd, cfg)[0]
+    lines = shared_store.boot_lines(cfg, cwd, which=("scope",))
+    return "\n\n".join(p for p in [text] + lines if p)
 
 
 def _trace_dir():

@@ -38,7 +38,16 @@ def main():
             payload = {}
         if not isinstance(payload, dict):
             payload = {}
-        line = notes_config.launch_warning(payload.get("cwd") or os.getcwd())
+        cwd = payload.get("cwd") or os.getcwd()
+        line = notes_config.launch_warning(cwd)
+        agent = (os.environ.get("SESSION_NOTES_AGENT") or "claude").strip()
+        if agent != "codex":  # Codex's own start hooks print the unmigrated lines
+            try:
+                import shared_store
+                lines = shared_store.boot_lines(notes_config.load(), cwd)
+                line = "\n".join([x for x in [line] + lines if x])
+            except Exception:
+                pass
         if line:
             print(output(line, (os.environ.get("SESSION_NOTES_AGENT") or "claude").strip()))
     except Exception:

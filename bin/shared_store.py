@@ -467,10 +467,17 @@ def cmd_migrate(args, retry):
               "entry first" % scope["name"], file=sys.stderr)
         return 2
     labels, over = _parse_labels(args.label), _over(args)
-    if scope.get("is_global"):
-        with _global_reflect_locks() as current:
-            return _do_migrate(current, global_scope(current), labels, over)
-    return _do_migrate(cfg, scope, labels, over, retry=retry)
+    is_global = bool(scope.get("is_global"))
+    # Both agents' state locks, held until the last verification: a reflect cannot write the
+    # old stores or the destination mid-copy, and a second migration of the same destination
+    # (one shared staging directory) is refused instead of racing the first.
+    with _global_reflect_locks("migration of %s" % scope["name"]) as current:
+        scope = find_scope(current, args.scope)  # the config may have changed while we waited
+        if not scope.get("shared_store"):
+            print("shared_store: scope %s is not opted in any more; nothing migrated" % scope["name"],
+                  file=sys.stderr)
+            return 2
+        return _do_migrate(current, scope, labels, over, retry=None if is_global else retry)
 
 
 def _do_migrate(cfg, scope, labels, over, budget_cfg=None, retry=None):
@@ -731,6 +738,73 @@ def global_state(cfg, over=None):
     return "new"
 
 
+def migrate_command(name):
+    """The exact command that migrates scope `name` ("global" for the global store)."""
+    return "python3 %s migrate --scope %s" % (shlex.quote(os.path.realpath(__file__)), shlex.quote(name))
+
+
+def scope_state(cfg, scope, over=None):
+    """"shared" | "unmigrated" for a scope that opted in. unmigrated = the shared store has no
+    completed-migration record (MIGRATED-FROM.txt) while an old per-agent store for the scope
+    still holds content: a write then would fork the store (migrate refuses a destination whose
+    content differs). A scope with no old content (a new user) is shared."""
+    if _read_migration_manifest(scope["store"]) is not None:
+        return "shared"
+    if any(_legacy_has_content(s) for s in legacy_stores(cfg, scope, over).values()):
+        return "unmigrated"
+    return "shared"
+
+
+def unmigrated_line(name):
+    return ("session-notes: shared memory for %s is not migrated yet (the old per-agent stores still hold "
+            "content), so writes to it are refused. Run: %s"
+            % ("the global store" if name == "global" else "scope " + name, migrate_command(name)))
+
+
+def scope_boot_line(cfg, scope):
+    """The one boot line for an unmigrated shared scope, else None."""
+    if scope and scope.get("shared_store") and scope_state(cfg, scope) == "unmigrated":
+        return unmigrated_line(scope["name"])
+    return None
+
+
+def global_boot_line(cfg):
+    """The one boot line for an unmigrated shared global store, else None."""
+    if notes_config.global_shared(cfg) and global_state(cfg) == "unmigrated":
+        return unmigrated_line("global")
+    return None
+
+
+def boot_lines(cfg, cwd, which=("scope", "global")):
+    """The unmigrated boot lines for a session started in `cwd`: the scope holding cwd (if it
+    opted in and is unmigrated) and/or the global store. [] in every other state."""
+    out = []
+    if "scope" in which:
+        name = notes_config.stores_for(cwd, cfg).get("scope")
+        scope = next((s for s in cfg["scopes"] if s["name"] == name), None) if name else None
+        line = scope_boot_line(cfg, scope)
+        if line:
+            out.append(line)
+    if "global" in which:
+        line = global_boot_line(cfg)
+        if line:
+            out.append(line)
+    return out
+
+
+def store_refusal(cfg, store):
+    """None, or the refusal text, when `store` is a shared store (a shared_store scope's, or the
+    shared global store) that is unmigrated. The writers (codex_save commit, reflect_lock acquire)
+    call this: default-deny, so a write can never create a shared store ahead of its migration."""
+    real = os.path.realpath(store)
+    if notes_config.global_shared(cfg) and real == os.path.realpath(cfg["paths"]["global_store"]):
+        return unmigrated_line("global") if global_state(cfg) == "unmigrated" else None
+    for s in cfg["scopes"]:
+        if s.get("shared_store") and os.path.realpath(s["store"]) == real:
+            return scope_boot_line(cfg, s)
+    return None
+
+
 def _global_cfg(agent="claude", text=None):
     """Resolve the config for an explicit agent, independent of the command's caller."""
     return notes_config.load(env=dict(os.environ, SESSION_NOTES_AGENT=agent), text=text)
@@ -743,13 +817,14 @@ def _global_reflect_paths(cfg):
 
 
 @contextmanager
-def _global_reflect_locks():
-    """Hold both agents' state locks. Every cooperating writer takes its state lock
-    before its store locks, so the destination can be installed by directory rename."""
+def _global_reflect_locks(what="global migration"):
+    """Hold both agents' state locks (the global switch and a project migration both use it).
+    Every cooperating writer takes its state lock before its store locks, so the destination
+    can be installed by directory rename."""
     cfg = _global_cfg()
     paths = _global_reflect_paths(cfg)
     # A migration must conflict even with a reflect in the same session.
-    label = "global migration (pid %d)" % os.getpid()
+    label = "%s (pid %d)" % (what, os.getpid())
     with ExitStack() as held:
         for path in paths:
             result = reflect_lock.acquire_all(label, label, os.getpid(), "shell", paths=[path])
@@ -758,7 +833,7 @@ def _global_reflect_locks():
             held.callback(reflect_lock.release_all, label, label, paths=[path])
         cfg = _global_cfg()
         if _global_reflect_paths(cfg) != paths:
-            raise MigrationError("the reflect lock locations changed; retry the global migration")
+            raise MigrationError("the reflect lock locations changed; retry the migration")
         yield cfg
 
 

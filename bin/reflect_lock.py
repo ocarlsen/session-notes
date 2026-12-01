@@ -914,6 +914,21 @@ def _selftest():
     return 1 if fails else 0
 
 
+def _unmigrated_refusal():
+    """Default-deny: the text refusing a reflect whose shared store (the scope's, or the global
+    one) has no completed migration while an old per-agent store still holds content, else None.
+    A write then would create the shared store ahead of its migration and fork it."""
+    if LOCK is not None:
+        return None
+    cfg = notes_config.load()
+    import shared_store
+    for lock in lock_paths(cfg)[1:]:
+        text = shared_store.store_refusal(cfg, os.path.dirname(lock))
+        if text:
+            return text
+    return None
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     if "--selftest" in sys.argv[1:]:
@@ -938,6 +953,11 @@ def main():
         print("reflect_lock: cannot tell which scope this is: the working folder is gone (%s). "
               "cd to the scope folder or pass --scope NAME." % exc, file=sys.stderr)
         return 3
+    if args.cmd in ("acquire", "wait"):
+        refusal = _unmigrated_refusal()
+        if refusal:
+            print("reflect_lock: " + refusal, file=sys.stderr)
+            return 4
     ident, label, pid, pid_source = my_identity()
     if args.session:
         # An explicit --session names BOTH, so a caller that passes one keeps the
