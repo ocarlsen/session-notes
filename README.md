@@ -110,18 +110,31 @@ sh install.sh --dry-run --bin-dir ~/bin      # see what it would do
 sh install.sh --bin-dir ~/bin                # link the three skills and four commands
 ```
 
-`install.sh` asks `[y/N]` before each of four steps and shows exactly what it
-would do: link the skills, link the commands (it never overwrites a real
-file), add its hooks to `~/.claude/settings.json` (with `SESSION_NOTES` in its
-`env`, which the skills use to find the tools), and add five lines
-([`CLAUDE.snippet.md`](CLAUDE.snippet.md)) to `~/.claude/CLAUDE.md` that tell
-Claude the commands exist and that `bcast` is yours, not its. It keeps a
-`.bak-session-notes` copy of a file before changing it, and a second run adds
-nothing twice. Outside a terminal it makes the links and prints the two edits
-for you to paste; `--dry-run` only shows what it would do. The hooks record which session launched which,
-whether each one is working or idle, and deliver parked specs. `sh install.sh --all` adds the rest of the
-toolkit (the `/find-session` skill, memory checks, the message
-bus for scripts, a clock hook and an example guard hook), described in
+`install.sh` shows what it would do and asks `[y/N]` before each step below (no
+answer means no). In a terminal on macOS it asks up to nine questions. Each edit keeps a
+`.bak-session-notes` copy of the file first, and a second run adds nothing twice. Outside
+a terminal it makes the links and prints the edits for you to paste.
+
+1. **Skills.** Links `/reflect`, `/refresh` and `/rnr` into `~/.claude/skills`.
+2. **Commands** (only with `--bin-dir`). Links `handoff_session`, `session_peers`, `bcast` and `wt` into that directory. It never overwrites a real file.
+3. **Hooks and settings.** Adds hooks to `~/.claude/settings.json` and two `env` entries: `SESSION_NOTES` (the skills use it to find the tools) and `CLAUDE_CODE_SUBAGENT_EFFORT=medium`, unless the effort already has a value. Most of the hooks only record or deliver: the session registry (which session launched which, working or idle), bus mail and parked specs, the live-context load, and `merge_consent`, which records your "yes" to one merge. Three of them **refuse actions**:
+   - `checkout_guard` blocks edits to tracked files in a repo's main checkout while it is on the default branch, any raw `gh pr merge`, and destructive git (`checkout -f`, `restore`, `reset --hard`, `clean -fd`) on a dirty tree. The only off switch is `exempt_repos` (and `exempt_paths`) under `[checkout_guard]` in `~/.config/session-notes/config.toml`.
+   - `resume_size_guard` blocks a write to a `RESUME.md` that goes over its size budget.
+   - `merge_consent` blocks nothing itself, but `wt merge` refuses without it.
+
+   Declining this step skips all of them, including the session tracking.
+4. **CLAUDE.md lines.** Adds five lines ([`CLAUDE.snippet.md`](CLAUDE.snippet.md)) to `~/.claude/CLAUDE.md` that tell Claude the commands exist and that `bcast` is yours, not its.
+5. **Standing rules.** Adds `@import` lines to `~/.claude/CLAUDE.md` that load [`rules/core.md`](rules/core.md) and [`rules/review-contract.md`](rules/review-contract.md) into every session, plus your own file if `[rules] local` points at one. These are my working rules: check the premise before building, a worktree and a PR for every change, commit only when asked, a builder and reviewer split with a model table, and merges only on a reviewer's verdict and your "yes". Declining this question is the way to leave them out.
+6. **Environment file.** Copies a blank `templates/environment.md` to `~/.config/session-notes/environment.md`. Nothing reads it until you run `environment_render.py apply`, which shows a diff first.
+7. **State home.** Moves runtime state from an older layout into `~/.local/state/session-notes`. It asks only when there is something to move.
+8. **Nightly memory checks** (macOS). A LaunchAgent that runs them every night.
+9. **bus_nudge loop** (macOS). A LaunchAgent that keeps the loop running.
+
+The guards and the rules are my own working policy, and a fresh install ships them. There is
+no switch for the rules or the guards other than the ones above. [#159](https://github.com/ocarlsen/session-notes/issues/159) tracks making them opt-in.
+
+`sh install.sh --all` adds the rest of the toolkit (the `/find-session` skill, memory checks, the
+message bus for scripts, a clock hook, and an example guard hook), described in
 [docs/tools.md](docs/tools.md).
 `bin/wt.py` gives any git repo a worktree per change and a PR that merges only on a recorded
 review verdict, green CI and the user's own yes (also in docs/tools.md).
@@ -131,7 +144,14 @@ review verdict, green CI and the user's own yes (also in docs/tools.md).
 No Claude Code on the machine? `sh install.sh --codex --bin-dir ~/.local/bin` is the whole install:
 the four Codex skills, the commands (`wt`, `handoff_session`, `session_peers`, `bcast`, `session_bus`,
 `bus_nudge`, ...) linked into `--bin-dir` (put it on your `PATH`), the hooks and the standing rules.
-It never creates `~/.claude`. Details in [docs/codex.md](docs/codex.md).
+It asks `[y/N]` before each edit, as above, and never creates `~/.claude`. Beyond the skills and commands:
+
+- `~/.codex/hooks.json` gets the boot load, pane registry, bus mail, `checkout_guard` and `merge_consent`, plus the em-dash guard and `time_sense`, which Claude only gets with `--all`. There is no `resume_size_guard` hook on Codex.
+- One marked block in `~/.codex/AGENTS.md` holds the session-notes lines and the same standing rules. They come in together, so there is no way to take one without the other.
+- `~/.codex/config.toml` gets `model` and `model_reasoning_effort` (`gpt-6.2-astra`, `medium`) where unset, a `[shell_environment_policy]` entry, and the `[sandbox_workspace_write]` `writable_roots`. It also creates `build` and `review` profiles in `~/.codex` where missing.
+- The same state-home, environment-file and nightly-job questions as above.
+
+Details in [docs/codex.md](docs/codex.md).
 
 ## Works with Codex
 
@@ -139,7 +159,7 @@ The memory loop also runs in OpenAI Codex, in the CLI and the desktop app.
 `sh install.sh --codex` links `$refresh`, `$reflect`, `$rnr` and `$review` into
 `~/.codex/skills` and registers hooks in `~/.codex/hooks.json`: the boot load of the index
 and RESUME (startup, resume, compaction) plus the per-prompt hooks Claude Code gets (time
-sense, pane registry, bus mail, em-dash guard). Trust them once in `/hooks`. Codex keeps its own store
+sense, pane registry, bus mail, em-dash guard, `checkout_guard`, `merge_consent`). Trust them once in `/hooks`. Codex keeps its own store
 under `~/.codex/session-notes`, separate from Claude's, and the tools refuse a
 Codex path under `~/.claude`. The three tmux commands are Claude Code only for now, but
 `bcast` and the bus reach Codex panes too: under `codex --no-daemon` bus mail arrives on the
