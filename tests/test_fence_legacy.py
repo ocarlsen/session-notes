@@ -229,7 +229,14 @@ def test_fence_edges(tmp):
     backdate_record(c.shared)
     os.chmod(c.old_codex, 0)
     try:
-        for agent in notes_config.AGENTS:
+        try:
+            os.listdir(c.old_codex)
+            hidden = False    # mode 0 does not hide a folder from root (CI runs in a root container)
+        except OSError:
+            hidden = True
+        if not hidden:
+            print("skipped: the unreadable old store case (this user can still read a mode-0 folder)")
+        for agent in (notes_config.AGENTS if hidden else ()):
             rc, out, err = c.run(BB, "--agent", agent, "check")
             check("late write (%s): an unreadable old store is a finding, not a traceback" % agent,
                   rc == 1 and "Traceback" not in out + err and "cannot read" in out, (rc, out, err))
@@ -406,6 +413,55 @@ def test_fence_identity(tmp):
     print("identity spellings exercised: %d" % ran)
 
 
+def test_fence_hardlink_backstop(tmp):
+    """fold-late never moves a file that IS a shared file (same inode), reached by a path that does
+    not string-match the shared store. A hard link works on every filesystem, so this runs on CI
+    where the case and firmlink spellings above are skipped."""
+    import argparse
+    import contextlib
+    import io
+    import shared_store
+    for kind in ("scope", "global"):
+        tag = "hardlink-" + kind
+        if kind == "scope":
+            d = dd.project_box(tmp, "edge-" + tag)
+            name, shared = "pilot", d.pshared
+            age(*[os.path.join(x, n) for x in (d.pold_claude, d.pold_codex) for n in os.listdir(x)], secs=14400)
+        else:
+            d = Box(tmp, "edge-" + tag, extra="[global]\nshared = true\n")
+            seed_old_resumes(d)
+            name, shared = "global", d.shared
+        rc, out, err = d.run(SS, "migrate", "--scope", name)
+        check("hard link (%s): fixture migrates" % kind, rc == 0, out + err)
+        backdate_record(shared)
+        late(os.path.join(shared, "RESUME.md"), "# RESUME\n\n- written since the switch\n")
+        elsewhere = os.path.join(tmp, "edge-%s-elsewhere" % tag)
+        os.makedirs(elsewhere)
+        link = os.path.join(elsewhere, "RESUME.md")
+        os.link(os.path.join(shared, "RESUME.md"), link)
+        os.environ["SESSION_NOTES_CONFIG"] = d.cfg
+        before = tg.snap(shared)
+        contents = {k: r(k) for k in before if not os.path.islink(k)}
+        real = shared_store.late_writes
+        shared_store.late_writes = lambda cfg, scope, over=None: (0.0, [link], [])
+        try:
+            eo, ee = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(eo), contextlib.redirect_stderr(ee):
+                rc = shared_store.cmd_fold_late(argparse.Namespace(scope=name, done=[]))
+        finally:
+            shared_store.late_writes = real
+        check("hard link (%s): fold-late refuses a file that is the shared file, exit 2" % kind,
+              rc == 2 and "refusing to fold" in ee.getvalue() and "nothing was moved" in ee.getvalue(),
+              (rc, eo.getvalue(), ee.getvalue()))
+        check("hard link (%s): the link is not moved, shared store byte-identical, no .folded/" % kind,
+              os.path.isfile(link) and tg.snap(shared) == before
+              and all(r(k) == v for k, v in contents.items())
+              and not os.path.exists(os.path.join(shared, ".folded"))
+              and not os.path.exists(os.path.join(elsewhere, ".folded")), (before, tg.snap(shared)))
+        check("hard link (%s): everything written sits under the sandbox" % kind,
+              d.under(tg.snap(d.home).keys()))
+
+
 def test_nightly_counts():
     import nightly_check
     text = "SHARED STORE a: x\nGLOBAL STORE: y\nFILE z\n"
@@ -419,7 +475,8 @@ def main():
     try:
         test_nightly_counts()
         for fn in (test_global_write_fence, test_late_write_global, test_late_write_scope,
-                   test_fold_late_hard_cases, test_fence_edges, test_fence_identity):
+                   test_fold_late_hard_cases, test_fence_edges, test_fence_identity,
+                   test_fence_hardlink_backstop):
             fn(tmp)
     finally:
         if real_home is not None:
