@@ -289,7 +289,7 @@ def commit(timeout=LOCK_TIMEOUT):
         if isinstance(store, str) and store:
             queued.add(store)
     for st in sorted(queued):
-        refusal = shared_store.store_refusal(cfg, st)
+        refusal = shared_store.check_or_record(cfg, st)
         if refusal:
             print("REFUSED: " + refusal + " (queue kept)", file=sys.stderr)
             return 2

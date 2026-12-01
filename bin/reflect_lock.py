@@ -923,7 +923,7 @@ def _unmigrated_refusal():
     cfg = notes_config.load()
     import shared_store
     for lock in lock_paths(cfg)[1:]:
-        text = shared_store.store_refusal(cfg, os.path.dirname(lock))
+        text = shared_store.check_or_record(cfg, os.path.dirname(lock))
         if text:
             return text
     return None

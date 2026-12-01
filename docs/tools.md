@@ -396,6 +396,16 @@ home, and outside the state dir, which holds no memory.
   (`launch_warning.py`) and both Codex start hooks add one line naming that command (after whatever the store holds), and
   `boot_budget.py check` reports an `unmigrated` finding in both agent modes (exit 1). Every other
   state is silent, and a new user with no old content writes as before.
+- **Recovery and fresh stores.** "Old content" means files `migrate` would merge (a scope
+  `manifest` file, dot entries and lock files do not count). The first writer to a shared scope
+  with nothing to copy writes its `MIGRATED-FROM.txt` ("nothing to copy"), so a later stray write
+  to an old path never locks it out; `migrate` also records a store that already matches the
+  merge. A store written before its migration (it has files, no record) is recovered with
+  `migrate --scope NAME --include-existing`: the shared store's files are kept byte for byte, a
+  same-name file that differs is NOT overwritten (the command lists those names and what to do),
+  and the previous folder is kept as `.before-migrate-*` beside it. The command printed by the
+  refusal is pasteable: it adds `--<agent>-store "$(mktemp -d)"` for an agent that never had a
+  store folder, and `--include-existing` when the shared store already has files.
 - **Migration takes locks.** `migrate` (a scope or global) holds both agents' state locks until its
   last verification, so a reflect cannot write mid-copy and a second `migrate` of the same store
   is refused with the held lock named instead of racing it in the shared staging directory.

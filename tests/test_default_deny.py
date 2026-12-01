@@ -251,10 +251,10 @@ def test_migration_locks(tmp):
         seen = {}
         real = shared_store._do_migrate
 
-        def spy(cfg, scope, labels, over, budget_cfg=None, retry=None):
+        def spy(cfg, scope, labels, over, *a, **k):
             seen["held"] = [_held(p) for p in paths]
             seen["scope_store"] = scope["store"]
-            rc_ = real(cfg, scope, labels, over, budget_cfg, retry)
+            rc_ = real(cfg, scope, labels, over, *a, **k)
             seen["held_after"] = [_held(p) for p in paths]
             return rc_
 
@@ -281,12 +281,113 @@ def test_migration_locks(tmp):
                 os.environ[k] = v
 
 
+def test_manifest_only_store(tmp):
+    """B1: an old Claude store holding only the scope manifest is NOT content (build() skips it)."""
+    b = project_box(tmp, "b1", extra='manifest = "MANIFEST_PATH"\n', seed=False)
+    w(b.cfg, r(b.cfg).replace("MANIFEST_PATH", os.path.join(b.pold_claude, "reflect-scope.md")))
+    w(os.path.join(b.pold_claude, "reflect-scope.md"), "# scope manifest\n")
+    rc, out, err = b.run(RL, "acquire", "--scope", "pilot", agent="claude")
+    check("a scope whose old store holds only its manifest is not refused", rc == 0 and "migrate" not in out + err,
+          (rc, out, err))
+    b.run(RL, "release", "--scope", "pilot", agent="claude")
+    rc, out, err = b.run(BB, "--agent", "codex", "check")
+    check("... and boot_budget reports no unmigrated finding for it", "unmigrated" not in out, out)
+    rc, text, out, err = hook_text(b, "codex_session_start.py", b.project, "codex")
+    check("... and the boot hook is silent about migration", "migrate --scope" not in text, text)
+    # one predicate: a real memory file next to the manifest does count
+    c = project_box(tmp, "b1b", extra='manifest = "MANIFEST_PATH"\n', seed=False)
+    w(c.cfg, r(c.cfg).replace("MANIFEST_PATH", os.path.join(c.pold_claude, "reflect-scope.md")))
+    w(os.path.join(c.pold_claude, "reflect-scope.md"), "# scope manifest\n")
+    w(os.path.join(c.pold_claude, "fact.md"), "---\nname: fact\n---\nfact\n")
+    rc, out, err = c.run(RL, "acquire", "--scope", "pilot", agent="claude")
+    check("a memory file beside the manifest makes the scope unmigrated", rc != 0 and "migrate" in out + err,
+          (rc, out, err))
+    c.run(RL, "release", "--scope", "pilot", agent="claude")
+
+
+def test_fresh_record(tmp):
+    """B2a + N2: a fresh store gets its record at the first write; identical-no-record is recorded."""
+    f = project_box(tmp, "fresh-rec", scope="fresh", seed=False)
+    rc, out, err = f.run(RL, "acquire", "--scope", "fresh", agent="claude")
+    f.run(RL, "release", "--scope", "fresh", agent="claude")
+    check("a writer on a store with nothing to copy records it (MIGRATED-FROM.txt)",
+          rc == 0 and os.path.isfile(os.path.join(f.pshared, "MIGRATED-FROM.txt")), (rc, out, err))
+    w(os.path.join(f.pold_claude, "stray.md"), "---\nname: stray\n---\nstray\n")
+    rc, out, err = f.run(RL, "acquire", "--scope", "fresh", agent="codex")
+    f.run(RL, "release", "--scope", "fresh", agent="codex")
+    check("a later stray write to an old path does not lock the recorded store out",
+          rc == 0 and "migrate" not in out + err, (rc, out, err))
+    with Commit(f, f.project) as c:
+        c.run(["stage", "--store", "project", "--file", "x.md"], BODY)
+        rc, out, err = c.run(["commit"])
+        check("... nor a Codex commit", rc == 0 and os.path.isfile(os.path.join(f.pshared, "x.md")), (rc, out, err))
+    # N2: identical content, record missing
+    b = project_box(tmp, "n2")
+    rc, out, err = b.run(SS, "migrate", "--scope", "pilot")
+    os.unlink(os.path.join(b.pshared, "MIGRATED-FROM.txt"))
+    rc, out, err = b.run(RL, "acquire", "--scope", "pilot", agent="claude")
+    check("fixture: a store identical to the merge but without a record is refused", rc != 0, (rc, out, err))
+    rc, out, err = b.run(SS, "migrate", "--scope", "pilot")
+    check("migrate on it writes the record instead of only saying already migrated",
+          rc == 0 and os.path.isfile(os.path.join(b.pshared, "MIGRATED-FROM.txt")), (rc, out, err))
+    rc, out, err = b.run(RL, "acquire", "--scope", "pilot", agent="claude")
+    check("... and writes work again", rc == 0, (rc, out, err))
+    b.run(RL, "release", "--scope", "pilot", agent="claude")
+
+
+def test_forked_recovery(tmp):
+    """B2b: a store written before its migration is recoverable with --include-existing, never overwritten."""
+    b = project_box(tmp, "fork")
+    w(os.path.join(b.pshared, "solo.md"), "---\nname: solo\n---\nonly in the shared store\n")
+    w(os.path.join(b.pshared, "fact.md"), "---\nname: fact\n---\nDIFFERENT from the old store\n")
+    rc, out, err = b.run(RL, "acquire", "--scope", "pilot", agent="claude")
+    check("the refusal of a forked store names the --include-existing command",
+          rc != 0 and "migrate --scope pilot --include-existing" in out + err, (rc, out, err))
+    rc, out, err = b.run(SS, "migrate", "--scope", "pilot")
+    check("plain migrate on it refuses and names --include-existing", rc == 2 and "--include-existing" in err, (rc, err))
+    before = tg.snap(b.pshared)
+    rc, out, err = b.run(SS, "migrate", "--scope", "pilot", "--include-existing")
+    check("--include-existing refuses a same-name file that differs, listing it",
+          rc == 2 and "fact.md" in err and "will not overwrite" in err, (rc, out, err))
+    check("... and changed nothing", tg.snap(b.pshared) == before)
+    os.unlink(os.path.join(b.pshared, "fact.md"))
+    rc, out, err = b.run(SS, "migrate", "--scope", "pilot", "--include-existing")
+    check("with the conflict resolved it migrates", rc == 0, (rc, out, err))
+    check("the shared store's own file survived byte for byte",
+          r(os.path.join(b.pshared, "solo.md")).endswith("only in the shared store\n"))
+    check("the old stores' files landed and the record exists",
+          os.path.isfile(os.path.join(b.pshared, "fact.md")) and os.path.isfile(os.path.join(b.pshared, "MIGRATED-FROM.txt")))
+    check("the previous shared folder was kept aside, not deleted",
+          any(n.startswith(".before-migrate-") for n in os.listdir(os.path.dirname(b.pshared))))
+    rc, out, err = b.run(RL, "acquire", "--scope", "pilot", agent="claude")
+    check("writes work after the recovery", rc == 0, (rc, out, err))
+    b.run(RL, "release", "--scope", "pilot", agent="claude")
+
+
+def test_pasteable_command(tmp):
+    """N1: the printed command works as pasted when Codex never had a store folder."""
+    import subprocess
+    b = project_box(tmp, "paste")
+    shutil.rmtree(b.pold_codex)
+    rc, out, err = b.run(RL, "acquire", "--scope", "pilot", agent="claude")
+    text = out + err
+    line = next((ln for ln in text.splitlines() if "Run: " in ln), "")
+    cmd = line.split("Run: ", 1)[1] if line else ""
+    check("the refusal carries --codex-store for an agent that never had a store", "--codex-store" in cmd, text)
+    p = subprocess.run(["sh", "-c", cmd], env=dict(b.env, TMPDIR=tmp), capture_output=True, text=True, cwd=b.home)
+    check("pasting the printed command succeeds", p.returncode == 0, (p.returncode, p.stdout, p.stderr))
+    rc, out, err = b.run(RL, "acquire", "--scope", "pilot", agent="claude")
+    check("... and unblocks the writer", rc == 0, (rc, out, err))
+    b.run(RL, "release", "--scope", "pilot", agent="claude")
+
+
 def main():
     tmp = os.path.realpath(tempfile.mkdtemp(prefix="sn-default-deny-"))
     real_home = os.environ.get("HOME")
     try:
         for fn in (test_codex_commit_refuses, test_reflect_lock_refuses, test_global_denied, test_boot_hooks,
-                   test_boot_budget, test_migration_locks):
+                   test_boot_budget, test_migration_locks, test_manifest_only_store,
+                   test_fresh_record, test_forked_recovery, test_pasteable_command):
             fn(tmp)
     finally:
         if real_home is not None:
