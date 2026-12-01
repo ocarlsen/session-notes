@@ -1572,6 +1572,8 @@ def selftest():
                 d = os.path.join(lv.home, ".local", "state", "session-notes", "codex", "global-start")
                 os.makedirs(d, exist_ok=True)
                 open(os.path.join(d, "sess1"), "w").close()
+                if stamp == "old":  # a stamp left by an earlier session, from before this reader launched
+                    os.utime(os.path.join(d, "sess1"), (time.time() - 3600, time.time() - 3600))
             held = ""
             f = os.path.join(lv.global_store_for(cwd, cli), "RESUME.md")
             if answer == "marker" and os.path.exists(f):
@@ -1638,6 +1640,7 @@ def selftest():
     gl_run("a silent Codex reader in watch mode", "reader rc=124", watch_silent=True)
     gl_run("an index too big to load whole (the pack is cut)", "pack is cut", big=True)
     gl_run("a Codex session that left no heartbeat stamp", "heartbeat", stamp=False)
+    gl_run("only an old stamp from before the reader launched", "newer than its launch", stamp="old")
     lg = gl_rig()
     try:
         rec = []
@@ -3678,6 +3681,7 @@ class Live:
         why = self.shared_save("claude", gl["folder"], gl["store"], marker, "gl", kind="global")
         if why:
             return FAIL, why, "shared-gl-save-claude.txt"
+        t_read = time.time()  # the reader's own stamp must be newer than this
         rc, text = self.shared_read("codex", gl["folder"], marker, "gl", True)
         ev = "shared-gl-read-codex.txt"
         if rc != 0:
@@ -3691,8 +3695,10 @@ class Live:
         if not hit:
             return FAIL, "the marker is in no file of the shared global store %s" % gl["store"], ev
         beat = os.path.join(_notes_config().STATE_HOME.replace("~", self.home, 1), "codex", "global-start")
-        if not (os.path.isdir(beat) and any(not n.endswith(".warned") for n in os.listdir(beat))):
-            return FAIL, "the answer is right but codex_global_start left no heartbeat stamp under %s" % beat, ev
+        fresh = [n for n in (os.listdir(beat) if os.path.isdir(beat) else [])
+                 if not n.endswith(".warned") and os.path.getmtime(os.path.join(beat, n)) >= t_read - 2]
+        if not fresh:
+            return FAIL, "the answer is right but the reader's codex_global_start left no heartbeat stamp newer than its launch under %s" % beat, ev
         return PASS, ("Claude saved it to the shared global store (%s); a new Codex session in a folder with no scope answered "
                       "with it; the %d char index loaded whole (%d chars, cap %d); not in either old global store" % (
                           os.path.basename(hit[0]), gl["index_chars"], len(ctx), cap)), None

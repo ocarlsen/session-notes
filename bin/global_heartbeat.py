@@ -2,11 +2,13 @@
 """global_heartbeat.py -- did the shared global memory load in this Codex session?
 
 When [global] shared is on, hooks/codex_global_start.py (the second SessionStart handler) calls
-stamp() once the session started: a small empty file named for the session id under
+stamp() once it has built a non-empty context for the session, so a stamp means the global memory
+reached it (a handler that raised, or found nothing to load, leaves none): a small empty file named for the session id under
 <state home>/codex/global-start/. The per-prompt hook (hooks/time_sense.py, registered for Codex
 on UserPromptSubmit) calls missing_line() on every prompt. It returns ONE line, once per session,
 when the flag is on and the session has no stamp (the handler was not registered, not trusted in
-/hooks, or crashed); it returns "" otherwise, so the common case is silent.
+/hooks, crashed or loaded nothing, or the session was already open when the flag was turned on);
+it returns "" otherwise, so the common case is silent.
 
 Codex only (SESSION_NOTES_AGENT=codex): Claude loads the global store through CLAUDE.md imports.
 Never raises: a heartbeat must not break a prompt.
@@ -21,8 +23,8 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 import notes_config  # noqa: E402
 
-LINE = ("the global memory did not load in this session: run install.sh --codex and trust "
-        "codex_global_start in /hooks")
+LINE = ("the global memory did not load in this session: start a new Codex session, and if this line comes "
+        "back there, run `sh install.sh --codex` and trust codex_global_start in /hooks")
 MAX_AGE = 30 * 86400  # stamps of dead sessions are pruned after 30 days
 
 
@@ -99,6 +101,10 @@ def selftest():
         on, off = {"global": {"shared": True}}, {"global": {"shared": False}}
         p = {"session_id": "s-1"}
         check("flag on, no stamp: the first prompt gets the one line", missing_line(p, on) == LINE)
+        check("the line is one line, names the new-session step first, then the install and trust step",
+              "\n" not in LINE and chr(0x2014) not in LINE and "start a new Codex session" in LINE and "sh install.sh --codex" in LINE
+              and LINE.index("start a new Codex session") < LINE.index("sh install.sh --codex")
+              and "codex_global_start" in LINE and "/hooks" in LINE)
         check("the line names the fix", "install.sh --codex" in LINE and "codex_global_start" in LINE and "/hooks" in LINE)
         check("the second prompt of that session is silent", missing_line(p, on) == "")
         check("a stamp written by the handler keeps the session silent",
@@ -139,10 +145,23 @@ def selftest():
             return r.stdout
         check("e2e: a prompt with no SessionStart stamp prints the one line", LINE in hook("time_sense.py", "e1"))
         check("e2e: the second prompt of that session does not repeat it", LINE not in hook("time_sense.py", "e1"))
+        check("e2e: a handler with nothing to load (empty store) leaves no stamp",
+              not hook("codex_global_start.py", "e5") and not os.path.exists(os.path.join(
+                  home, ".local", "state", "session-notes", "codex", "global-start", "e5")))
+        os.environ["HOME"] = home  # this block's own home: the store path below must match the hook's
+        store = notes_config.shared_global_store(notes_config.load(env=dict(env)))
+        os.makedirs(store, exist_ok=True)
+        with open(os.path.join(store, "MEMORY.md"), "w") as fh:
+            fh.write("# Memory Index\n\n- [A](a.md) - a note\n")
         hook("codex_global_start.py", "e2")
         check("e2e: codex_global_start stamps the session", os.path.isfile(os.path.join(
             home, ".local", "state", "session-notes", "codex", "global-start", "e2")))
         check("e2e: after the stamp the first prompt is silent about it", LINE not in hook("time_sense.py", "e2"))
+        with open(cfgf, "w") as fh:
+            fh.write("[global\nshared = true\n")  # unparseable: build_context raises
+        check("e2e: a handler whose build_context raises leaves no stamp and prints nothing",
+              not hook("codex_global_start.py", "e6") and not os.path.exists(os.path.join(
+                  home, ".local", "state", "session-notes", "codex", "global-start", "e6")))
         with open(cfgf, "w") as fh:
             fh.write("")
         check("e2e: flag off, the first prompt never mentions it and the handler stamps nothing",

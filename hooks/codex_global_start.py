@@ -128,9 +128,9 @@ def main():
         except ValueError:
             payload = {}
         import global_heartbeat  # noqa: E402
-        global_heartbeat.stamp(payload)
         text = build_context()
         if text:
+            global_heartbeat.stamp(payload)  # only after a real load: a stamp means the memory reached the session
             print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart",
                                                      "additionalContext": text}}))
     except Exception:
