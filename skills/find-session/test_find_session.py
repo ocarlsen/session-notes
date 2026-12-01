@@ -14,7 +14,12 @@ sys.path.insert(0, BIN)
 import find_session as fs  # noqa: E402
 
 # The account's real home, from the passwd db, not $HOME (which may already be a sandbox).
-REAL_HOME = os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir)
+# Captured at import, before any test changes HOME; falls back to ~ for a uid with no entry.
+_INITIAL_HOME = os.path.expanduser("~")
+try:
+    REAL_HOME = os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir)
+except KeyError:
+    REAL_HOME = os.path.realpath(_INITIAL_HOME)
 
 
 def under(path, root):
@@ -24,9 +29,12 @@ def under(path, root):
 
 class T(unittest.TestCase):
     def setUp(self):
-        self.old_env = {k: os.environ.get(k) for k in ("HOME", "SESSION_NOTES_CONFIG")}
+        self.old_env = {k: os.environ.get(k)
+                        for k in ("HOME", "SESSION_NOTES_CONFIG", "SESSION_NOTES_AGENT")}
+        os.environ.pop("SESSION_NOTES_AGENT", None)
         self.old_path = list(sys.path)
-        self.old_mod = sys.modules.get("session_lineage")
+        self.old_attrs = (fs.session_lineage, fs._LINEAGE_ERROR,
+                          fs.session_lineage.registry_path if fs.session_lineage else None)
         self.home = tempfile.mkdtemp(prefix="fs-test-home-")
         self.addCleanup(shutil.rmtree, self.home, True)
         # A sandbox that landed under the real HOME is refused before any write.
@@ -43,10 +51,9 @@ class T(unittest.TestCase):
             else:
                 os.environ[k] = v
         sys.path[:] = self.old_path
-        if self.old_mod is None:
-            sys.modules.pop("session_lineage", None)
-        else:
-            sys.modules["session_lineage"] = self.old_mod
+        fs.session_lineage, fs._LINEAGE_ERROR, resolver = self.old_attrs
+        if fs.session_lineage is not None:
+            fs.session_lineage.registry_path = resolver
 
     def test_fixture_registry_maps_live_pane(self):
         reg = os.path.join(self.home, "session_panes.json")
@@ -63,25 +70,36 @@ class T(unittest.TestCase):
         self.assertEqual(unmapped, 1)
 
     def test_resolver_success_path(self):
-        import session_lineage
+        session_lineage = fs.session_lineage
         path = fs.paths()[1]
         self.assertTrue(under(path, self.home), path)
         self.assertFalse(under(path, REAL_HOME), path)
         self.assertTrue(path.endswith("session_panes.json"), path)
         self.assertEqual(path, session_lineage.registry_path())
 
-    def test_unresolvable_resolver_fails_loudly(self):
-        import session_lineage
+    def test_paths_follows_the_passed_cfg(self):
+        import notes_config
+        other = os.path.join(self.home, "other-state")
+        conf2 = os.path.join(self.home, "other.toml")
+        with open(conf2, "w") as fh:
+            fh.write('[paths]\nstate_dir = "%s"\n' % other)
+        cfg = notes_config.load(path=conf2)
+        env_path = fs.paths()[1]
+        passed = fs.paths(cfg)[1]
+        self.assertEqual(passed, os.path.join(other, "session_panes.json"))
+        self.assertNotEqual(passed, env_path)
 
+    def test_unresolvable_resolver_fails_loudly(self):
         def boom(cfg=None):
             raise RuntimeError("no resolver")
-        session_lineage.registry_path = boom
+        fs.session_lineage.registry_path = boom
         with self.assertRaises(SystemExit) as cm:
             fs.paths()
         self.assertEqual(cm.exception.code, 2)
 
-    def test_unimportable_resolver_fails_loudly(self):
-        sys.modules["session_lineage"] = None   # makes `import session_lineage` raise
+    def test_failed_import_fails_loudly(self):
+        fs.session_lineage = None
+        fs._LINEAGE_ERROR = ImportError("no session_lineage")
         with self.assertRaises(SystemExit) as cm:
             fs.paths()
         self.assertEqual(cm.exception.code, 2)

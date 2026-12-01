@@ -44,6 +44,12 @@ BIN = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
 sys.path.insert(0, BIN)
 import notes_config  # noqa: E402
 import session_peers   # noqa: E402
+try:
+    import session_lineage  # noqa: E402
+    _LINEAGE_ERROR = None
+except Exception as _e:  # reported by paths(), which exits 2
+    session_lineage = None
+    _LINEAGE_ERROR = _e
 
 
 def paths(cfg=None):
@@ -51,7 +57,8 @@ def paths(cfg=None):
     the writer's own resolver; if that cannot be resolved, exit 2 rather than guess."""
     cfg = cfg or notes_config.load()
     try:
-        import session_lineage
+        if _LINEAGE_ERROR is not None:
+            raise _LINEAGE_ERROR
         registry = session_lineage.registry_path(cfg)
     except Exception as e:
         sys.stderr.write("find_session: cannot resolve the pane registry: %s: %s\n"
@@ -311,11 +318,13 @@ def selftest():
         with open(conf, "w") as fh:
             fh.write('[paths]\nclaude_home = "%s/ch"\nstate_dir = "%s/st"\n' % (home, home))
         os.environ["SESSION_NOTES_CONFIG"] = conf
-        import session_lineage
         transcripts, registry = paths()
         check("paths from config", transcripts == os.path.join(home, "ch", "projects")
-              and registry == session_lineage.registry_path()
-              and registry.endswith("session_panes.json"))
+              and registry == os.path.join(home, "st", "session_panes.json")
+              and registry == session_lineage.registry_path())
+        if fails:      # never write the fixture to a registry path that is not under the temp home
+            print("%d failed" % len(fails))
+            return 1
 
         proj = os.path.join(transcripts, "-tmp-alpha")
         os.makedirs(proj)

@@ -67,6 +67,7 @@ say so and offer `--all`, rather than reporting a clean miss.
 ## Never persist what you read
 
 Transcript content is judgment-only, and a transcript is more sensitive than a
-pane snapshot. Never write results into memory files, ledgers, the live context file, or any shared store, and
-never quote another session's content into an outbound message. Reporting the
-session name and a confirming line to the user is the whole deliverable.
+pane snapshot. Never write results into memory files, ledgers, the live context
+file, or any shared store, and never quote another session's content into an
+outbound message. Reporting the session name and a confirming line to the user
+is the whole deliverable.
