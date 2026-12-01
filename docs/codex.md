@@ -86,8 +86,9 @@ It asks `[y/N]` before each step:
    install so an older install gets the newer sections too. It holds
    [`AGENTS.snippet.md`](../AGENTS.snippet.md) (only `$reflect` writes the store;
    without it a "remember this" turn makes Codex write memory files by hand before
-   any skill loads), the standing rules `rules/core.md` and
-   `rules/review-contract.md`, and an optional private addendum (config key
+   any skill loads), the standing rules `rules/core.md`
+   (plus `rules/workflow.md` and `rules/review-contract.md` when `[workflow] enabled` is
+   true), and an optional private addendum (config key
    `rules.local`). The same step sets a default model and effort in `config.toml`
    only where unset, and offers `build` and `review` profiles (`codex -p build`).
 6. Add two lines to `~/.codex/rules/default.rules` that approve exactly one

@@ -116,6 +116,15 @@ exempt_paths = []
 # Extra fnmatch globs for files test_edit_check.py treats as tests, fixtures or guards, in
 # addition to its built-in path rules (tests/, test_*.py, fixtures/, evals/, canary and leak files).
 test_globs = []
+# Model for the reviewer: `model` for a Claude Code reviewer sub-agent, `codex_model` for a
+# Codex reviewer. Empty = the strongest model available to you, at high effort.
+model = ""
+codex_model = ""
+
+[workflow]
+# The opt-in workflow pack: rules/workflow.md (check the premise, a worktree and a PR for every
+# change, review) and rules/review-contract.md. false = only rules/core.md loads as always-on rules.
+enabled = false
 
 [live]
 # bin/live.py: one machine-wide rolling file of what just happened across scopes, read

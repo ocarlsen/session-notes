@@ -5,8 +5,12 @@ Codex has no @import, so the rules are written into a MARKED block in ~/.codex/A
 and the block is rewritten on every install: a user who installed an older snippet gets the
 newer sections too. Claude Code gets @import lines in ~/.claude/CLAUDE.md instead.
 
-The block holds, in order: AGENTS.snippet.md, rules/core.md, and the user's private addendum
-(config key rules.local, default ~/.config/session-notes/rules.local.md) if that file exists.
+The block holds, in order: AGENTS.snippet.md, rules/core.md, the opt-in workflow pack
+(rules/workflow.md, rules/review-contract.md) only when the config key workflow.enabled is true,
+and the user's private addendum (config key rules.local, default
+~/.config/session-notes/rules.local.md) if that file exists. Claude's @import lines follow the same
+split. claude-apply is add-only: with the pack off it adds no pack lines and leaves any pack
+import lines already in the file alone (it says so on stderr).
 
     rules_block.py render [--agent codex|claude]      print the block (or the Claude lines)
     rules_block.py apply --file PATH [--dry-run]      rewrite the block in PATH
@@ -68,6 +72,7 @@ OLD_WORDING = (
     "another way to reach that session.",
 )
 CORE = os.path.join("rules", "core.md")
+WORKFLOW = os.path.join("rules", "workflow.md")
 REVIEW = os.path.join("rules", "review-contract.md")
 
 # Codex defaults and profiles, defined once. Profiles are layered with `codex -p NAME`.
@@ -114,6 +119,22 @@ def addendum_path(local=None):
         raise RulesError("config: %s" % exc)
 
 
+def workflow_enabled(workflow=None):
+    """The [workflow] enabled config value, unless a caller passes one."""
+    if workflow is not None:
+        return bool(workflow)
+    import notes_config
+    try:
+        return notes_config.load()["workflow"]["enabled"]
+    except notes_config.ConfigError as exc:
+        raise RulesError("config: %s" % exc)
+
+
+def rule_files(workflow=None):
+    """Relative paths of the rules to load: core always, the pack only when enabled."""
+    return (CORE, WORKFLOW, REVIEW) if workflow_enabled(workflow) else (CORE,)
+
+
 def ensure_nl(text):
     return text if text.endswith("\n") else text + "\n"
 
@@ -121,10 +142,10 @@ def ensure_nl(text):
 SEP = "\n---\n\n"
 
 
-def render(repo=REPO, local=None):
+def render(repo=REPO, local=None, workflow=None):
     snippet = read_text(os.path.join(repo, "AGENTS.snippet.md"))
     docs = []
-    for rel in (CORE, REVIEW):
+    for rel in rule_files(workflow):
         path = os.path.join(repo, rel)
         if not os.path.exists(path):
             raise RulesError("missing %s" % path)
@@ -359,9 +380,9 @@ def warn_bytes(cap):
     return cap * WARN_BYTES // MAX_BYTES
 
 
-def cmd_apply(path, dry, repo=REPO, local=None):
+def cmd_apply(path, dry, repo=REPO, local=None, workflow=None):
     old = load_existing(path)
-    block = render(repo, local)
+    block = render(repo, local, workflow)
     new = compute(old, block, snippet_headings(repo), known_lines(repo))
     cap, cfg = configured_cap(path)
     # Codex trims the file before measuring (codex-rs instructions: contents.trim()).
@@ -393,9 +414,10 @@ def cmd_apply(path, dry, repo=REPO, local=None):
     return finish(path, old, new, dry, "wrote")
 
 
-def claude_targets(repo=REPO, local=None):
+def claude_targets(repo=REPO, local=None, workflow=None):
     """[(line, target)]: the @import lines a CLAUDE.md needs and the real file each names."""
-    out = [("@%s" % tilde(os.path.join(repo, rel)), os.path.join(repo, rel)) for rel in (CORE, REVIEW)]
+    out = [("@%s" % tilde(os.path.join(repo, rel)), os.path.join(repo, rel))
+           for rel in rule_files(workflow)]
     add = addendum_path(local)
     if add and os.path.exists(add):
         read_text(add)  # an unreadable addendum is loud here too
@@ -403,12 +425,13 @@ def claude_targets(repo=REPO, local=None):
     return out
 
 
-def claude_lines(repo=REPO, local=None):
-    return [line for line, _ in claude_targets(repo, local)]
+def claude_lines(repo=REPO, local=None, workflow=None):
+    return [line for line, _ in claude_targets(repo, local, workflow)]
 
 
-def cmd_claude_apply(path, dry, repo=REPO, local=None):
-    """Add-only: appends the lines that are missing, never edits or removes an existing line."""
+def cmd_claude_apply(path, dry, repo=REPO, local=None, workflow=None):
+    """Add-only: appends the lines that are missing, never edits or removes an existing line.
+    With the workflow pack off it adds no pack lines and leaves existing ones in place."""
     old = load_existing(path)
     lines = (old or "").splitlines(keepends=True)
     here = os.path.dirname(os.path.abspath(path))
@@ -418,8 +441,15 @@ def cmd_claude_apply(path, dry, repo=REPO, local=None):
         if b.startswith("@") and len(b) > 1:
             p = os.path.expanduser(b[1:])
             imported.add(os.path.realpath(p if os.path.isabs(p) else os.path.join(here, p)))
-    missing = [line for line, target in claude_targets(repo, local)
+    missing = [line for line, target in claude_targets(repo, local, workflow)
                if os.path.realpath(target) not in imported]
+    if not workflow_enabled(workflow):
+        left = [rel for rel in (WORKFLOW, REVIEW)
+                if os.path.realpath(os.path.join(repo, rel)) in imported]
+        if left:
+            print("note: %s still imports %s although [workflow] enabled is false; left as is "
+                  "(claude-apply never removes a line)"
+                  % (tilde(path), ", ".join(left)), file=sys.stderr)
     if not missing:
         print("unchanged: %s" % tilde(path))
         return 0
@@ -618,6 +648,24 @@ def selftest():
             rc = fn()
         return rc, buf.getvalue()
 
+    # The cases below were written for core + review contract. They run with the pack ON by
+    # default (wf=True); the pack-off cases further down pass wf=False.
+    g = globals()
+    _render, _claude_lines, _cmd_apply, _cmd_claude_apply = (
+        g["render"], g["claude_lines"], g["cmd_apply"], g["cmd_claude_apply"])
+
+    def render(repo=REPO, local=None, wf=True):
+        return _render(repo, local, wf)
+
+    def claude_lines(repo=REPO, local=None, wf=True):
+        return _claude_lines(repo, local, wf)
+
+    def cmd_apply(path, dry, repo=REPO, local=None, wf=True):
+        return _cmd_apply(path, dry, repo, local, wf)
+
+    def cmd_claude_apply(path, dry, repo=REPO, local=None, wf=True):
+        return _cmd_claude_apply(path, dry, repo, local, wf)
+
     with tempfile.TemporaryDirectory() as tmp:
         repo = os.path.join(tmp, "repo")
         os.makedirs(os.path.join(repo, "rules"))
@@ -628,6 +676,8 @@ def selftest():
             fh.write("# Standing rules\n\n## Rule one\n- do it\n")
         with open(os.path.join(repo, "rules", "review-contract.md"), "w") as fh:
             fh.write("# Review contract\n\n## Verdict\n- say APPROVE\n")
+        with open(os.path.join(repo, "rules", "workflow.md"), "w") as fh:
+            fh.write("# Workflow pack\n\n## Rule two\n- do that\n")
         local = os.path.join(tmp, "none.md")
         agents = os.path.join(tmp, "AGENTS.md")
         import glob
@@ -785,10 +835,11 @@ def selftest():
 
         # claude lines + claude-apply
         lines = claude_lines(repo, local)
-        check("claude-lines: core and review contract without addendum", len(lines) == 2
+        check("claude-lines: core, workflow and review contract without addendum", len(lines) == 3
               and lines[0].endswith("rules/core.md") and lines[0].startswith("@")
-              and lines[1].endswith("rules/review-contract.md"))
-        check("claude-lines: addendum added when present", len(claude_lines(repo, add)) == 3)
+              and lines[1].endswith("rules/workflow.md")
+              and lines[2].endswith("rules/review-contract.md"))
+        check("claude-lines: addendum added when present", len(claude_lines(repo, add)) == 4)
         cm = os.path.join(tmp, "CLAUDE.md")
         orig = "# mine\nline\n@other/file.md\n"
         open(cm, "w").write(orig)
@@ -859,6 +910,48 @@ def selftest():
         rc, out = quiet(lambda: cmd_claude_apply(os.path.join(elsewhere, "CLAUDE.md"), False, repo, local))
         check("claude-apply: the same relative line in another folder does not count",
               open(os.path.join(elsewhere, "CLAUDE.md")).read().count("rules/core.md") == 2)
+
+        # workflow pack off: core only. These fail on the old code, which always loaded the
+        # review contract and had no pack.
+        off = render(repo, local, False)
+        check("pack off: codex block has core, not workflow or review contract",
+              "## Rule one" in off and "## Rule two" not in off and "# Review contract" not in off)
+        on = render(repo, local, True)
+        check("pack on: codex block has core, workflow, review contract, in that order",
+              on.index("## Rule one") < on.index("## Rule two") < on.index("# Review contract"))
+        check("pack off: claude-lines is core only",
+              len(claude_lines(repo, local, False)) == 1
+              and claude_lines(repo, local, False)[0].endswith("rules/core.md"))
+        check("pack on: claude-lines is core, workflow, review contract",
+              [l.rsplit("/", 1)[1] for l in claude_lines(repo, local, True)]
+              == ["core.md", "workflow.md", "review-contract.md"])
+        pk = os.path.join(tmp, "pack.md")
+        open(pk, "w").write("# mine\n")
+        quiet(lambda: cmd_claude_apply(pk, False, repo, local, False))
+        text = open(pk).read()
+        check("claude-apply pack off adds only core", text.count("rules/core.md") == 1
+              and "workflow.md" not in text and "review-contract" not in text)
+        rc, out = quiet(lambda: cmd_claude_apply(pk, False, repo, local, True))
+        text = open(pk).read()
+        check("claude-apply pack on later adds the pack lines once",
+              text.count("rules/core.md") == 1 and text.count("workflow.md") == 1
+              and text.count("review-contract.md") == 1)
+        before = open(pk).read()
+        ebuf = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(ebuf):
+            _cmd_claude_apply(pk, False, repo, local, False)
+        check("claude-apply pack off: existing pack lines are kept and reported, nothing removed",
+              open(pk).read() == before and "left as is" in ebuf.getvalue())
+        cfgd = os.path.join(tmp, "cfghome")
+        os.makedirs(cfgd)
+        cfgf = os.path.join(cfgd, "config.toml")
+        for val, want in (("true", True), ("false", False)):
+            open(cfgf, "w").write("[workflow]\nenabled = %s\n" % val)
+            import notes_config
+            check("workflow.enabled = %s read from the config when no flag is passed" % val,
+                  notes_config.load(cfgf)["workflow"]["enabled"] is want)
+        check("an explicit workflow flag wins over the config",
+              workflow_enabled(True) is True and workflow_enabled(False) is False)
 
         # codex-defaults
         cfg = os.path.join(tmp, "config.toml")

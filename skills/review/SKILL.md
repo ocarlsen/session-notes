@@ -45,8 +45,9 @@ round. `post CHANGES` prints the same stop line when it brings the CHANGES count
 
 ## Step 3: spawn the reviewer
 
-Use the Agent tool with the reviewer model from the rules model map (`rules/core.md`: Fable) and
-`effort` set explicitly to `high` on the call. The prompt is one instruction: read the whole
+Use the Agent tool with `model` set to `[review] model` from the session-notes config when it is
+non-empty; when it is empty, use the strongest model available to you. Set `effort` explicitly to
+`high` on the call. The prompt is one instruction: read the whole
 prompt file, giving its path (real prompts are too large to paste), and follow it. Add nothing
 else: no summary of the change, no "this looks done", no builder transcript.
 
