@@ -639,13 +639,30 @@ def test_review_154(tmp):
           rc == 0 and snap(b.home) == before, out + err)
 
 
+def test_project_migration_retry(tmp):
+    import notes_config
+    b = Box(tmp, "project-retry")
+    project = os.path.join(b.home, "pilot")
+    os.makedirs(project)
+    w(b.cfg, '[[scopes]]\nname = "pilot"\nroot = "%s"\nshared_store = true\n' % project)
+    slug = notes_config.encode_project_dir(project)
+    old = os.path.join(b.claude, "projects", slug, "memory")
+    w(os.path.join(old, "fact.md"), "copied fact\n")
+    os.makedirs(os.path.join(b.codex, "session-notes", "projects", slug))
+    dest = os.path.join(os.path.dirname(b.shared), slug)
+    os.makedirs(os.path.join(dest, ".backups"))
+    rc, out, err = b.run(SS, "migrate", "--scope", "pilot")
+    check("obstructed project migration points back to the project command",
+          rc != 0 and "migrate --scope pilot" in err and "enable-global" not in err, out + err)
+
+
 def main():
     tmp = os.path.realpath(tempfile.mkdtemp(prefix="sn-global-store-"))
     real_home = os.environ.get("HOME")
     try:
         for fn in (test_switch, test_global_import, test_codex_handlers, test_launch_warning,
                    test_boot_budget_and_lock, test_install_dry_run, test_review_round_144,
-                   test_honest_output_144, test_migration_followups, test_review_154):
+                   test_honest_output_144, test_migration_followups, test_review_154, test_project_migration_retry):
             fn(tmp)
     finally:
         if real_home is not None:

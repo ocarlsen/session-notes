@@ -223,6 +223,23 @@ offer_global_store() {
   case $GSTATE in
     shared) echo "Global store: already shared by Claude and Codex ([global] shared is on)."; return 0 ;;
     single-agent) echo "Global store: not shared (only one agent's home was found). Run this installer again, with or without --codex, once both are installed."; return 0 ;;
+    verified-legacy)
+      echo "Global store (record verification of the existing shared store):"
+      if ! python3 "$REPO/bin/shared_store.py" global-plan; then
+        echo "Global store: verification was not recorded (see above)."
+        return 0
+      fi
+      if [ "$DRY" = 1 ]; then return 0
+      elif [ "$ASK" = 0 ]; then
+        echo "To apply: python3 $(shq "$REPO/bin/shared_store.py") enable-global --confirm-legacy"
+      elif ask "Record verification of the existing shared global store?"; then
+        python3 "$REPO/bin/shared_store.py" enable-global --confirm-legacy ||
+          echo "Global store: verification was not recorded (see above)."
+      else
+        echo "Skipped recording verification of the existing shared global store."
+      fi
+      return 0
+      ;;
     new|upgrade|unmigrated) ;;
     *) echo "Global store: skipped (unexpected state: $GSTATE)"; return 0 ;;
   esac

@@ -24,7 +24,7 @@ tool moves an existing scope into it and prints the one line Claude needs:
 
 GLOBAL STORE (session-notes #118, global store). The same merge serves the one global store:
 
-  shared_store.py global-state            one word: shared | unmigrated | single-agent | new | upgrade
+  shared_store.py global-state            one word: shared | verified-legacy | unmigrated | single-agent | new | upgrade
   shared_store.py global-plan [--claude-store P] [--codex-store P]
       Dry run, writes nothing: what would merge into <shared_stores_dir>/<slug of ~>, what the
       switch changes (the global store becomes shared in EVERY folder, isolated scopes too;
@@ -68,6 +68,7 @@ import argparse
 import collections
 import os
 import re
+import shlex
 import shutil
 import sys
 import tempfile
@@ -459,7 +460,7 @@ def cmd_plan(args):
     return 1 if problems else 0
 
 
-def cmd_migrate(args):
+def cmd_migrate(args, retry):
     cfg, scope = _scope_args(name=args.scope)
     if not scope.get("shared_store"):
         print("shared_store: scope %s is not opted in; set `shared_store = true` in its [[scopes]] "
@@ -469,10 +470,10 @@ def cmd_migrate(args):
     if scope.get("is_global"):
         with _global_reflect_locks() as current:
             return _do_migrate(current, global_scope(current), labels, over)
-    return _do_migrate(cfg, scope, labels, over)
+    return _do_migrate(cfg, scope, labels, over, retry=retry)
 
 
-def _do_migrate(cfg, scope, labels, over, budget_cfg=None):
+def _do_migrate(cfg, scope, labels, over, budget_cfg=None, retry=None):
     """Merge the old stores into scope["store"] (staged, verified, then renamed into place).
     0 = migrated or already identical; 1 = RED (nothing in place); 2 = refused."""
     outputs, report, problems = build(cfg, scope, labels, over)
@@ -539,10 +540,15 @@ def _do_migrate(cfg, scope, labels, over, budget_cfg=None):
             try:
                 os.rmdir(dest)
             except OSError:
-                print("shared_store: %s is not empty (%s); refusing to move into place. By hand: move those "
-                      "entries out (for example `mv %s/.backups ~/shared-store-aside`) or remove the empty "
-                      "folder, then run enable-global again"
-                      % (dest, ", ".join(sorted(os.listdir(dest))), dest), file=sys.stderr)
+                entries = ", ".join(sorted(os.listdir(dest)))
+                if retry:
+                    print("shared_store: %s is not empty (%s); refusing to move into place. Move those "
+                          "entries out or move the directory to a backup location.\nRetry with:\n  %s"
+                          % (dest, entries, retry), file=sys.stderr)
+                else:
+                    print("shared_store: %s is not empty (%s); refusing to move into place. By hand: move those "
+                          "entries out (for example `mv %s/.backups ~/shared-store-aside`) or remove the empty "
+                          "folder, then run enable-global again" % (dest, entries, dest), file=sys.stderr)
                 return 2
         os.rename(tmp, dest)
     finally:
@@ -706,8 +712,9 @@ def _global_copy_state(cfg, scope, over):
 
 
 def global_state(cfg, over=None):
-    """shared | unmigrated | single-agent | new | upgrade.
+    """shared | verified-legacy | unmigrated | single-agent | new | upgrade.
     shared = [global] shared is on and the old stores were copied or have nothing to copy.
+    verified-legacy = the copied files verify but still need a versioned receipt.
     unmigrated = the flag is on, but a nonempty old store has no record of a completed copy.
     enable-global copies and the config stays. single-agent = only one agent's home exists (nothing
     to share yet). new = both exist and neither has a global store with content (the shared store
@@ -715,8 +722,7 @@ def global_state(cfg, over=None):
     one [y/N] first)."""
     p = cfg["paths"]
     if cfg["global"]["shared"]:
-        state = _global_copy_state(cfg, global_scope(cfg), over)
-        return "shared" if state == "verified-legacy" else state
+        return _global_copy_state(cfg, global_scope(cfg), over)
     if not (os.path.isdir(p["claude_home"]) and os.path.isdir(cfg["agent"]["codex_home"])):
         return "single-agent"
     for store in (p["claude_global_store"], p["codex_global_store"]):
@@ -866,16 +872,15 @@ def cmd_global_plan(args):
     cfg = _global_cfg()
     scope = global_scope(cfg)
     over = _over(args)
-    st = (_global_copy_state(cfg, scope, over)
-          if notes_config.global_shared(cfg) else global_state(cfg, over))
+    st = global_state(cfg, over)
     print("global store: %s" % scope["store"])
-    print("state: %s" % ("shared" if st == "verified-legacy" else st))
+    print("state: %s" % st)
     if st == "shared":
         print("already shared: [global] shared is on; nothing to do.")
         _print_codex_advice(cfg)
         return 0
     if st == "verified-legacy":
-        print("The old migration receipt matches the copied files. Run enable-global to record "
+        print("The old migration receipt matches the copied files. Run enable-global --confirm-legacy to record "
               "that verification before editing the shared files.")
         _print_codex_advice(cfg)
         return 0
@@ -930,13 +935,16 @@ def _config_text(path):
 
 def cmd_enable_global(args):
     with _global_reflect_locks() as cfg:
-        return _enable_global(cfg, _over(args))
+        return _enable_global(cfg, _over(args), args.confirm_legacy)
 
 
-def _enable_global(cfg, over):
+def _enable_global(cfg, over, confirm_legacy):
     scope = global_scope(cfg)
-    if cfg["global"]["shared"]:
-        state = _global_copy_state(cfg, scope, over)
+    shared = notes_config.global_shared(cfg)
+    state = _global_copy_state(cfg, scope, over) if shared else None
+    if confirm_legacy and state != "verified-legacy":
+        raise MigrationError("the legacy receipt is no longer awaiting confirmation; run global-plan again")
+    if shared:
         if state in ("unmigrated", "verified-legacy"):
             rc = _do_migrate(cfg, scope, {}, over, budget_cfg=cfg)
             if rc:
@@ -1009,6 +1017,9 @@ def main(argv=None):
         p = sub.add_parser(n)
         p.add_argument("--claude-store", metavar="PATH", help="the old Claude global store (default: from the config)")
         p.add_argument("--codex-store", metavar="PATH", help="the old Codex global store (default: from the config)")
+        if n == "enable-global":
+            p.add_argument("--confirm-legacy", action="store_true",
+                           help="only record a verified older migration")
     for n in ("plan", "migrate", "settings-line"):
         p = sub.add_parser(n)
         p.add_argument("--scope", required=True)
@@ -1016,12 +1027,14 @@ def main(argv=None):
             p.add_argument("--label", action="append", metavar="FILE=claude|codex")
             p.add_argument("--claude-store", metavar="PATH", help="the Claude store to read (default: derived from the root)")
             p.add_argument("--codex-store", metavar="PATH", help="the Codex store to read (default: derived from the root)")
+    argv = list(sys.argv[1:] if argv is None else argv)
     args = ap.parse_args(argv)
     try:
         if args.cmd == "plan":
             return cmd_plan(args)
         if args.cmd == "migrate":
-            return cmd_migrate(args)
+            retry = shlex.join(["python3", os.path.realpath(__file__), *argv])
+            return cmd_migrate(args, retry)
         if args.cmd == "settings-line":
             return cmd_settings_line(args)
         if args.cmd == "global-state":
