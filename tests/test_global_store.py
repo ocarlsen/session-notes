@@ -557,13 +557,95 @@ def test_migration_followups(tmp):
           and snap(b.old_claude, b.old_codex) == old_bytes, out + err)
 
 
+def test_review_154(tmp):
+    b = Box(tmp, "queued-before-switch")
+    seed_old(b)
+    runner = os.path.join(b.home, "run-save.py")
+    queue = os.path.join(b.home, "queue")
+    w(runner, "import sys\nsys.path.insert(0, %r)\nimport codex_save\n"
+              "codex_save.queue_root = lambda: %r\nsys.exit(codex_save.main())\n" % (BIN, queue))
+    b.env["CODEX_THREAD_ID"] = "writer"
+    rc, out, err = b.run(runner, "stage", "--store", "global", "--file", "queued.md", stdin="queued work\n")
+    check("stage a Codex global write before the switch", rc == 0, out + err)
+    old = snap(b.old_codex)
+    check("switch with a staged write", b.run(SS, "enable-global")[0] == 0)
+    rc, out, err = b.run(runner, "commit")
+    check("a pre-switch commit preserves pending work and the retired store",
+          rc != 0 and snap(b.old_codex) == old
+          and any("queued work" in r(path) for path in snap(queue)), out + err)
+
+    staged = [path for path in snap(queue) if "queued work" in r(path)]
+    check("the refusal names the saved queue item or its directory",
+          len(staged) == 1 and (staged[0] in out + err or os.path.dirname(staged[0]) in out + err), out + err)
+    rc, out, err = b.run(runner, "stage", "--store", "global", "--file", "after.md", stdin="after switch\n")
+    check("stage a fresh write against the shared store", rc == 0, out + err)
+    rc, out, err = b.run(runner, "commit")
+    check("fresh commits still work while the retired write awaits recovery",
+          rc == 0 and r(os.path.join(b.shared, "after.md")) == "after switch\n"
+          and len(staged) == 1 and os.path.isfile(staged[0]), out + err)
+
+    b = Box(tmp, "restored-source")
+    w(os.path.join(b.old_claude, "MEMORY.md"), "# Index\n")
+    check("switch while one old store is missing", b.run(SS, "enable-global")[0] == 0)
+    w(os.path.join(b.old_codex, "restored.md"), "restored later\n")
+    check("a restored source is outstanding until copied",
+          b.run(SS, "global-state")[1].strip() == "unmigrated")
+
+    # The original #144 receipt listed both paths even when a source was absent.
+    legacy = ("Merged by shared_store.py migrate from:\n  claude: %s\n  codex:  %s\n"
+              "Those stores were left untouched; delete them when you are satisfied.\n"
+              "A scope manifest (the `manifest` key) was NOT copied: it stays where the config "
+              "points, so do not delete it with the old store.\n")
+    marker = os.path.join(b.shared, "MIGRATED-FROM.txt")
+    w(marker, legacy % (b.old_claude, b.old_codex))
+    check("the old receipt cannot hide a restored source that never reached the destination",
+          b.run(SS, "global-state")[1].strip() == "unmigrated")
+
+    b = Box(tmp, "legacy-receipt")
+    seed_old(b)
+    check("create a complete fixture for the original receipt", b.run(SS, "enable-global")[0] == 0)
+    old_receipt = legacy % (b.old_claude, b.old_codex)
+    w(os.path.join(b.shared, "MIGRATED-FROM.txt"), old_receipt)
+    rc, out, err = b.run(SS, "enable-global")
+    check("a verified older migration can be upgraded without losing the original receipt",
+          rc == 0 and any(r(path) == old_receipt for path in snap(b.shared)), out + err)
+    w(os.path.join(b.shared, "MEMORY.md"), "edited after the receipt upgrade\n")
+    check("edits after confirming a legacy migration keep the completed state",
+          b.run(SS, "global-state")[1].strip() == "shared")
+
+    b = Box(tmp, "path-alias")
+    seed_old(b)
+    alias = os.path.join(b.home, "alias-parent")
+    os.symlink(os.path.dirname(b.old_claude), alias)
+    rc, out, err = b.run(SS, "enable-global", "--claude-store", os.path.join(alias, os.path.basename(b.old_claude)))
+    check("an equivalent path to the source keeps a verified copy shared",
+          rc == 0 and b.run(SS, "global-state")[1].strip() == "shared", out + err)
+    marker = os.path.join(b.shared, "MIGRATED-FROM.txt")
+    w(marker, "keep my recovery notes\n")
+    rc, out, err = b.run(SS, "enable-global")
+    check("repair preserves existing recovery notes",
+          any(r(path) == "keep my recovery notes\n" for path in snap(b.shared)), out + err)
+
+    b = Box(tmp, "edited-block")
+    seed_old(b)
+    rc, out, err = b.run(SS, "enable-global")
+    check("switch before editing the config", rc == 0, out + err)
+    edited = r(b.cfg).replace("shared = true", "shared = false").replace("\n", "\r\n")
+    with open(b.cfg, "wb") as fh:
+        fh.write(edited.encode())
+    before = snap(b.home)
+    rc, out, err = b.run(SS, "enable-global")
+    check("an unchanged edited block keeps its bytes and creates no backup",
+          rc == 0 and snap(b.home) == before, out + err)
+
+
 def main():
     tmp = os.path.realpath(tempfile.mkdtemp(prefix="sn-global-store-"))
     real_home = os.environ.get("HOME")
     try:
         for fn in (test_switch, test_global_import, test_codex_handlers, test_launch_warning,
                    test_boot_budget_and_lock, test_install_dry_run, test_review_round_144,
-                   test_honest_output_144, test_migration_followups):
+                   test_honest_output_144, test_migration_followups, test_review_154):
             fn(tmp)
     finally:
         if real_home is not None:

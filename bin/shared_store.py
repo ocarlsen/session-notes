@@ -70,6 +70,7 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 from contextlib import ExitStack, contextmanager
 
 BIN = os.path.dirname(os.path.realpath(__file__))
@@ -83,6 +84,8 @@ MARKER = "<!-- merged from the Codex store by shared_store.py -->"
 MARKED_FILES = ("RESUME.md", "RESUME-archive.md")
 MIGRATION_MANIFEST = "MIGRATED-FROM.txt"
 MIGRATION_HEADER = "Merged by shared_store.py migrate from:"
+GLOBAL_MIGRATION_VERSION = "Global migration receipt version: 2"
+GLOBAL_MIGRATION_CONFIRMATION = ".MIGRATED-FROM.v2.txt"
 _LINK_RE = re.compile(r"\]\(([^)\s]+)\)")
 # the same separators as memory_index_lint.INDEX_LINE_RE: a hyphen-minus or an em dash (escape)
 _INDEX_RE = re.compile(r"^(- \[[^\]]*\]\([^)]*\)\s*[\u2014-]\s*)(.*)$")
@@ -485,8 +488,9 @@ def _do_migrate(cfg, scope, labels, over, budget_cfg=None):
     if not notes_config._under(dest, root):
         raise MigrationError("destination %s is outside the shared stores root %s" % (dest, root))
     names = os.listdir(dest) if os.path.isdir(dest) else []
+    manifest_text = _migration_manifest(cfg, scope, over)
     if scope.get("is_global"):
-        problem = _global_destination_problem(scope, outputs)
+        problem = _global_destination_problem(scope, outputs, manifest_text)
         if problem:
             print("shared_store: " + problem, file=sys.stderr)
             return 2
@@ -504,12 +508,9 @@ def _do_migrate(cfg, scope, labels, over, budget_cfg=None):
                 for b in bad:
                     print("RED " + b, file=sys.stderr)
                 return 1
-            import rules_block
-            manifest = os.path.join(dest, MIGRATION_MANIFEST)
-            old = _read_migration_manifest(dest)
-            text = _migration_manifest(cfg, scope, over)
-            if old != text:
-                rules_block.write_with_backup(manifest, text, None)
+            manifest = _global_receipt_target(dest)
+            if not os.path.lexists(manifest):
+                _publish_global_receipt(manifest, manifest_text)
             _budget_warn(scope, outputs, budget_cfg)
         print("already migrated: %s matches the merge of the old stores." % dest)
         return 0
@@ -521,7 +522,7 @@ def _do_migrate(cfg, scope, labels, over, budget_cfg=None):
             with open(os.path.join(tmp, name), "w", encoding="utf-8") as fh:
                 fh.write(text)
         with open(os.path.join(tmp, MIGRATION_MANIFEST), "w", encoding="utf-8") as fh:
-            fh.write(_migration_manifest(cfg, scope, over))
+            fh.write(manifest_text)
         bad = verify_dir(cfg, scope, tmp, labels, over)
         if bad:
             for b in bad:
@@ -562,11 +563,20 @@ def _do_migrate(cfg, scope, labels, over, budget_cfg=None):
 
 
 def _migration_manifest(cfg, scope, over):
-    st = legacy_stores(cfg, scope, over)
-    return ("%s\n  claude: %s\n  codex:  %s\n"
+    stores = legacy_stores(cfg, scope, over)
+    if scope.get("is_global"):
+        sources = [
+            ("%s%s: %s" % (agent, "" if _legacy_has_content(store) else " (no files copied)",
+                            os.path.realpath(store)))
+            for agent, store in stores.items()
+        ]
+    else:
+        sources = ["claude: " + stores["claude"], "codex:  " + stores["codex"]]
+    version = GLOBAL_MIGRATION_VERSION + "\n" if scope.get("is_global") else ""
+    return ("%s\n  %s\n  %s\n%s"
             "Those stores were left untouched; delete them when you are satisfied.\n"
             "A scope manifest (the `manifest` key) was NOT copied: it stays where the config "
-            "points, so do not delete it with the old store.\n" % (MIGRATION_HEADER, st["claude"], st["codex"]))
+            "points, so do not delete it with the old store.\n" % (MIGRATION_HEADER, *sources, version))
 
 
 def verify_dir(cfg, scope, directory, labels, over=None):
@@ -604,8 +614,13 @@ def has_content(store):
     return os.path.isdir(store) and any(not n.startswith(".") for n in os.listdir(store))
 
 
-def _read_migration_manifest(store):
-    path = os.path.join(store, MIGRATION_MANIFEST)
+def _legacy_has_content(store):
+    return os.path.isdir(store) and any(not n.startswith(".") and not n.endswith(".md.lock")
+                                        for n in os.listdir(store))
+
+
+def _read_migration_manifest(store, name=MIGRATION_MANIFEST):
+    path = os.path.join(store, name)
     if not os.path.islink(path) and os.path.isfile(path):
         try:
             with open(path, encoding="utf-8") as fh:
@@ -613,6 +628,81 @@ def _read_migration_manifest(store):
         except (OSError, UnicodeDecodeError):
             pass
     return None
+
+
+def _is_global_receipt_v2(text):
+    lines = (text or "").splitlines()
+    return len(lines) >= 4 and lines[0] == MIGRATION_HEADER and lines[3] == GLOBAL_MIGRATION_VERSION
+
+
+def _global_receipt_target(dest):
+    """Confirm an older receipt in a separate file, preserving the original."""
+    previous = _read_migration_manifest(dest)
+    name = MIGRATION_MANIFEST
+    if previous and not _is_global_receipt_v2(previous):
+        name = GLOBAL_MIGRATION_CONFIRMATION
+    return os.path.join(dest, name)
+
+
+def _publish_global_receipt(path, text):
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".migration-receipt-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            raise MigrationError("%s appeared during verification; retry the global migration" % path) from None
+    finally:
+        os.unlink(tmp)
+
+
+def _copied_global_sources(text):
+    """Read source paths from versioned and older migration records."""
+    lines = (text or "").splitlines()
+    if len(lines) < 3 or lines[0] != MIGRATION_HEADER:
+        return {}
+    sources = {}
+    for agent, line in zip(HARNESSES, lines[1:3]):
+        prefix = "  %s: " % agent
+        if line.startswith(prefix):
+            path = line[len(prefix):].lstrip(" ")
+            if os.path.isabs(path):
+                sources[agent] = os.path.realpath(path)
+    return sources
+
+
+def _matching_global_markdown(dest, outputs):
+    if os.path.islink(dest):
+        return False
+    try:
+        have, problems = _entries(dest, skip={MIGRATION_MANIFEST}, refuse_links=True)
+    except (OSError, UnicodeDecodeError):
+        return False
+    return have == outputs and not problems
+
+
+def _global_copy_state(cfg, scope, over):
+    dest = scope["store"]
+    sources = {a: os.path.realpath(s) for a, s in legacy_stores(cfg, scope, over).items() if _legacy_has_content(s)}
+    if not sources:
+        return "shared"
+    primary = _read_migration_manifest(dest)
+    receipt = primary if _is_global_receipt_v2(primary) else _read_migration_manifest(dest, GLOBAL_MIGRATION_CONFIRMATION)
+    if _is_global_receipt_v2(receipt):
+        copied = _copied_global_sources(receipt)
+        return "shared" if all(copied.get(a) == p for a, p in sources.items()) else "unmigrated"
+    old_paths = _copied_global_sources(primary)
+    if all(old_paths.get(a) == p for a, p in sources.items()):
+        # Old receipts listed absent sources as well. Verify the files before
+        # accepting the old record so a restored store cannot be missed.
+        try:
+            outputs, _, problems = build(cfg, scope, {}, over)
+            if not problems and _matching_global_markdown(dest, outputs) and not verify(cfg, scope, dest, {}, over):
+                return "verified-legacy"
+        except (MigrationError, OSError, ValueError):
+            pass
+    return "unmigrated"
 
 
 def global_state(cfg, over=None):
@@ -625,18 +715,8 @@ def global_state(cfg, over=None):
     one [y/N] first)."""
     p = cfg["paths"]
     if cfg["global"]["shared"]:
-        scope = global_scope(cfg)
-        sources = {a: s for a, s in legacy_stores(cfg, scope, over).items() if has_content(s)}
-        if not sources:
-            return "shared"
-        text = _read_migration_manifest(scope["store"]) or ""
-        lines = text.splitlines()
-        if not lines or lines[0] != MIGRATION_HEADER:
-            return "unmigrated"
-        if any("  %s: %s%s" % (a, " " if a == "codex" else "", s) not in lines
-               for a, s in sources.items()):
-            return "unmigrated"
-        return "shared"
+        state = _global_copy_state(cfg, global_scope(cfg), over)
+        return "shared" if state == "verified-legacy" else state
     if not (os.path.isdir(p["claude_home"]) and os.path.isdir(cfg["agent"]["codex_home"])):
         return "single-agent"
     for store in (p["claude_global_store"], p["codex_global_store"]):
@@ -676,7 +756,7 @@ def _global_reflect_locks():
         yield cfg
 
 
-def _global_destination_problem(scope, outputs):
+def _global_destination_problem(scope, outputs, manifest_text):
     dest = scope["store"]
     if os.path.islink(dest) or (os.path.lexists(dest) and not os.path.isdir(dest)):
         return "%s is not a real directory; move it aside, then run enable-global again" % dest
@@ -688,15 +768,19 @@ def _global_destination_problem(scope, outputs):
                 "status, then retry" % dest)
     if has_content(dest):
         manifest = os.path.join(dest, MIGRATION_MANIFEST)
-        valid_manifest = not os.path.lexists(manifest) or _read_migration_manifest(dest) is not None
-        if valid_manifest:
-            try:
-                have, problems = _entries(dest, skip={MIGRATION_MANIFEST}, refuse_links=True)
-            except (OSError, UnicodeDecodeError):
-                pass
-            else:
-                if have == outputs and not problems:
-                    return None
+        previous = _read_migration_manifest(dest)
+        expected = _copied_global_sources(manifest_text)
+        recorded = _copied_global_sources(previous)
+        # A compatible legacy record can have a different path spelling or layout.
+        # Leave existing provenance and recovery notes byte-for-byte intact.
+        same_sources = expected and all(recorded.get(agent) == store for agent, store in expected.items())
+        valid_manifest = not os.path.lexists(manifest) or previous == manifest_text or same_sources
+        target = _global_receipt_target(dest)
+        if target != manifest and os.path.lexists(target):
+            confirmation = _read_migration_manifest(dest, GLOBAL_MIGRATION_CONFIRMATION)
+            valid_manifest = valid_manifest and confirmation == manifest_text
+        if valid_manifest and _matching_global_markdown(dest, outputs):
+            return None
         return ("%s already has different content; refusing to overwrite it. With reflects stopped, move the "
                 "shared directory to a backup location, run enable-global again, then reconcile the backed-up "
                 "files with the migrated store." % dest)
@@ -782,18 +866,24 @@ def cmd_global_plan(args):
     cfg = _global_cfg()
     scope = global_scope(cfg)
     over = _over(args)
-    st = global_state(cfg, over)
+    st = (_global_copy_state(cfg, scope, over)
+          if notes_config.global_shared(cfg) else global_state(cfg, over))
     print("global store: %s" % scope["store"])
-    print("state: %s" % st)
+    print("state: %s" % ("shared" if st == "verified-legacy" else st))
     if st == "shared":
         print("already shared: [global] shared is on; nothing to do.")
+        _print_codex_advice(cfg)
+        return 0
+    if st == "verified-legacy":
+        print("The old migration receipt matches the copied files. Run enable-global to record "
+              "that verification before editing the shared files.")
         _print_codex_advice(cfg)
         return 0
     outputs, report, problems = build(cfg, scope, {}, over)
     for ln in report:
         print("  " + ln)
     if not problems:
-        problem = _global_destination_problem(scope, outputs)
+        problem = _global_destination_problem(scope, outputs, _migration_manifest(cfg, scope, over))
         if problem:
             problems.append(problem)
     budget_cfg = cfg
@@ -833,7 +923,7 @@ def cmd_global_plan(args):
 
 def _config_text(path):
     if os.path.exists(path):
-        with open(path, encoding="utf-8") as fh:
+        with open(path, encoding="utf-8", newline="") as fh:
             return fh.read()
     return None
 
@@ -846,11 +936,15 @@ def cmd_enable_global(args):
 def _enable_global(cfg, over):
     scope = global_scope(cfg)
     if cfg["global"]["shared"]:
-        if global_state(cfg, over) == "unmigrated":
+        state = _global_copy_state(cfg, scope, over)
+        if state in ("unmigrated", "verified-legacy"):
             rc = _do_migrate(cfg, scope, {}, over, budget_cfg=cfg)
             if rc:
                 return rc
-            print("[global] shared was already on; the old stores are now copied into %s." % scope["store"])
+            if state == "verified-legacy":
+                print("Recorded a verified migration in %s." % scope["store"])
+            else:
+                print("[global] shared was already on; the old stores are now copied into %s." % scope["store"])
         elif has_content(scope["store"]):
             print("already shared: [global] shared is on.")
         else:
@@ -880,7 +974,7 @@ def _enable_global(cfg, over):
     import rules_block
     if _config_text(path) != old:
         raise MigrationError("the config changed during the copy; it was left alone, rerun enable-global")
-    bak = rules_block.write_with_backup(path, new, old)
+    bak = rules_block.write_with_backup(path, new, old) if new != old else None
     cfg = _global_cfg()  # what the config says now, not what this command meant to write
     if new != old:
         print("added the [global] shared = true block to %s%s" % (path, " (copy kept as %s)" % bak if bak else ""))
