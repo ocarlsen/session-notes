@@ -147,6 +147,16 @@ def run(payload, now, cfg):
                 % (now_l.strftime("%A %Y-%m-%d"), zone_label)
             )
 
+    # Codex only, shared global store on, and codex_global_start never stamped this session: ONE line.
+    try:
+        sys.path.insert(0, BIN)
+        import global_heartbeat
+        warn = global_heartbeat.missing_line(payload, cfg)
+        if warn:
+            lines.append(warn)
+    except Exception:
+        pass
+
     if not lines:
         return None  # below every threshold: contribute nothing to the prompt
     return {
