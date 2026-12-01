@@ -387,6 +387,28 @@ home, and outside the state dir, which holds no memory.
   store is not copied (it is structural), and `MIGRATED-FROM.txt` says to keep it. Both commands
   warn when the merged RESUME.md is over its budget. A Codex RESUME keeps its `##` sections in
   the merge (heading, then the lines Claude lacks, one blank line between sections).
+- **Unmigrated stores refuse writes.** `scope_state` / `global_state` call a shared store
+  `unmigrated` when it has no completed-migration record (`MIGRATED-FROM.txt`) while an old
+  per-agent store for it still holds content. In that state `codex_save.py commit` (queue kept,
+  exit 2) and `reflect_lock.py acquire` / `wait` (exit 4) refuse, naming the exact
+  `shared_store.py migrate --scope NAME` command, so a write can never create the shared store
+  ahead of its migration (which `migrate` would then refuse forever). The Claude boot hook
+  (`launch_warning.py`) and both Codex start hooks add one line naming that command (after whatever the store holds), and
+  `boot_budget.py check` reports an `unmigrated` finding in both agent modes (exit 1). Every other
+  state is silent, and a new user with no old content writes as before.
+- **Recovery and fresh stores.** "Old content" means files `migrate` would merge (a scope
+  `manifest` file, dot entries and lock files do not count). The first writer to a shared scope
+  with nothing to copy writes its `MIGRATED-FROM.txt` ("nothing to copy"), so a later stray write
+  to an old path never locks it out; `migrate` also records a store that already matches the
+  merge. A store written before its migration (it has files, no record) is recovered with
+  `migrate --scope NAME --include-existing`: the shared store's files are kept byte for byte, a
+  same-name file that differs is NOT overwritten (the command lists those names and what to do),
+  and the previous folder is kept as `.before-migrate-*` beside it. The command printed by the
+  refusal is pasteable: it adds `--<agent>-store "$(mktemp -d)"` for an agent that never had a
+  store folder, and `--include-existing` when the shared store already has files.
+- **Migration takes locks.** `migrate` (a scope or global) holds both agents' state locks until its
+  last verification, so a reflect cannot write mid-copy and a second `migrate` of the same store
+  is refused with the held lock named instead of racing it in the shared staging directory.
 - **Two reflect locks.** An opted-in scope takes the state-dir lock first (so it still excludes a
   reflect in another scope that writes the global store), then `<shared store>/.reflect.lock`, so
   a Claude and a Codex reflect on the same store take turns on one file. Always that order, in

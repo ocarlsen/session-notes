@@ -72,6 +72,7 @@ import shlex
 import shutil
 import sys
 import tempfile
+import time
 from contextlib import ExitStack, contextmanager
 
 BIN = os.path.dirname(os.path.realpath(__file__))
@@ -176,6 +177,13 @@ def _skip_names(scope, store):
     if m and os.path.realpath(os.path.dirname(m)) == os.path.realpath(store):
         return {os.path.basename(m)}
     return set()
+
+
+def has_memory_files(scope, store):
+    """THE definition of "this old per-agent store holds content for `scope`": at least one file
+    build() would merge (the scope manifest, dot entries and writer locks are not memory).
+    build(), verify() and scope_state() all count through here."""
+    return bool(_entries(store, _skip_names(scope, store))[0])
 
 
 def _entries(store, skip=(), refuse_links=False):
@@ -315,7 +323,7 @@ def build(cfg, scope, labels=None, over=None):
             problems.append("%s store %s does not exist (point --%s-store at the real folder, or at an "
                             "empty one if that agent never had a store)" % (a, stores[a], a))
         head.append("source %s: %s (%d files)" % (a, stores[a], len(files[a])))
-    if not files["claude"] and not files["codex"] and not scope.get("is_global"):
+    if not any(has_memory_files(scope, stores[a]) for a in HARNESSES) and not scope.get("is_global"):
         problems.append("both stores hold 0 files: nothing to migrate (wrong path? see --claude-store)")
     relabel = _relabel_map(files, labels)
     for name in labels:
@@ -372,7 +380,7 @@ def _expected_entries(name, c, x, relabel):
     return want
 
 
-def verify(cfg, scope, dest, labels=None, over=None):
+def verify(cfg, scope, dest, labels=None, over=None, existing=None):
     """Re-read `dest` and the two legacy stores. Returns [finding] (empty = every original entry
     landed exactly once). Does not use build()'s output text: it checks the files on disk."""
     labels = labels or {}
@@ -412,7 +420,14 @@ def verify(cfg, scope, dest, labels=None, over=None):
             elif got[new] != with_harness(text, h):
                 bad.append("%s: text differs from its source" % new)
     for name in sorted(set(got) - expected_names):
+        if existing and name in existing:  # --include-existing: kept as it was, byte for byte
+            if got[name] != existing[name]:
+                bad.append("%s: the shared store's own file was changed" % name)
+            continue
         bad.append("%s: in the shared store but in neither source (appears from nowhere)" % name)
+    for name, text in (existing or {}).items():
+        if name not in got:
+            bad.append("%s: the shared store's own file went missing" % name)
     return bad
 
 
@@ -467,13 +482,32 @@ def cmd_migrate(args, retry):
               "entry first" % scope["name"], file=sys.stderr)
         return 2
     labels, over = _parse_labels(args.label), _over(args)
-    if scope.get("is_global"):
-        with _global_reflect_locks() as current:
-            return _do_migrate(current, global_scope(current), labels, over)
-    return _do_migrate(cfg, scope, labels, over, retry=retry)
+    include_existing = bool(getattr(args, "include_existing", False))
+    is_global = bool(scope.get("is_global"))
+    if include_existing and is_global:
+        print("shared_store: --include-existing is for a scope; the global store has its own recovery "
+              "(enable-global)", file=sys.stderr)
+        return 2
+    # Both agents' state locks, held until the last verification: a reflect cannot write the
+    # old stores or the destination mid-copy, and a second migration of the same destination
+    # (one shared staging directory) is refused instead of racing the first.
+    with _global_reflect_locks("migration of %s" % scope["name"]) as current:
+        scope = find_scope(current, args.scope)  # the config may have changed while we waited
+        if not scope.get("shared_store"):
+            print("shared_store: scope %s is not opted in any more; nothing migrated" % scope["name"],
+                  file=sys.stderr)
+            return 2
+        return _do_migrate(current, scope, labels, over, retry=None if is_global else retry,
+                           include_existing=include_existing)
 
 
-def _do_migrate(cfg, scope, labels, over, budget_cfg=None, retry=None):
+def _existing_files(scope, dest):
+    """{name: text} of the shared store's own current files (the MIGRATED-FROM.txt record and
+    dot entries are not files), plus the problems reading them."""
+    return _entries(dest, skip={MIGRATION_MANIFEST})
+
+
+def _do_migrate(cfg, scope, labels, over, budget_cfg=None, retry=None, include_existing=False):
     """Merge the old stores into scope["store"] (staged, verified, then renamed into place).
     0 = migrated or already identical; 1 = RED (nothing in place); 2 = refused."""
     outputs, report, problems = build(cfg, scope, labels, over)
@@ -499,9 +533,26 @@ def _do_migrate(cfg, scope, labels, over, budget_cfg=None, retry=None):
         print("shared_store: %s holds a reflect lock (.reflect.lock): a reflect is running on, or crashed "
               "in, this store; wait for it or run reflect_lock.py status, then retry" % dest, file=sys.stderr)
         return 2
-    if has_content(dest):
+    existing = {}
+    if include_existing and has_content(dest):
+        existing, eprob = _existing_files(scope, dest)
+        clash = sorted(n for n, t in existing.items() if n in outputs and outputs[n] != t)
+        if eprob or clash:
+            for pr in eprob:
+                print("PROBLEM " + pr, file=sys.stderr)
+            if clash:
+                print("shared_store: --include-existing will not overwrite: %s differ between the shared "
+                      "store (%s) and the merge of the old stores. Resolve each: copy the lines you want to "
+                      "keep into the old store's file of that name (or keep only one version), move the "
+                      "shared store's copy out of %s, then run the same command again."
+                      % (", ".join(clash), dest, dest), file=sys.stderr)
+            return 2
+    elif has_content(dest):
         if not scope.get("is_global") and _entries(dest)[0] != outputs:
-            print("shared_store: %s already has different content; refusing to overwrite it" % dest, file=sys.stderr)
+            print("shared_store: %s already has different content; refusing to overwrite it. If it was "
+                  "written before the migration, fold it in with: %s (it never overwrites a file that "
+                  "differs; it lists those)"
+                  % (dest, migrate_command(scope["name"], cfg, scope, include_existing=True)), file=sys.stderr)
             return 2
         if scope.get("is_global"):
             bad = verify(cfg, scope, dest, labels, over)
@@ -513,24 +564,33 @@ def _do_migrate(cfg, scope, labels, over, budget_cfg=None, retry=None):
             if not os.path.lexists(manifest):
                 _publish_global_receipt(manifest, manifest_text)
             _budget_warn(scope, outputs, budget_cfg)
+        elif _read_migration_manifest(dest) is None:
+            # identical to the merge but never recorded: record it, or the writers stay refused
+            _write_record_once(dest, manifest_text)
+            print("recorded the migration of %s (its files already matched the merge)." % dest)
         print("already migrated: %s matches the merge of the old stores." % dest)
         return 0
     tmp = os.path.join(root, ".migrating-%s" % os.path.basename(dest))
     shutil.rmtree(tmp, ignore_errors=True)
     os.makedirs(tmp)
     try:
-        for name, text in outputs.items():
+        for name, text in {**existing, **outputs}.items():
             with open(os.path.join(tmp, name), "w", encoding="utf-8") as fh:
                 fh.write(text)
         with open(os.path.join(tmp, MIGRATION_MANIFEST), "w", encoding="utf-8") as fh:
             fh.write(manifest_text)
-        bad = verify_dir(cfg, scope, tmp, labels, over)
+        bad = verify_dir(cfg, scope, tmp, labels, over, existing)
         if bad:
             for b in bad:
                 print("RED " + b, file=sys.stderr)
             print("RED: an original entry did not land exactly once; nothing was moved into place.", file=sys.stderr)
             return 1
         os.makedirs(os.path.dirname(dest), exist_ok=True)
+        if existing and os.path.isdir(dest):
+            # the shared store's files are in the staged copy: keep the old folder, never delete it
+            aside = os.path.join(root, ".before-migrate-%s-%d" % (os.path.basename(dest), int(time.time())))
+            os.rename(dest, aside)
+            print("kept the shared store's previous folder as %s (nothing deleted)" % aside)
         if os.path.isdir(dest):
             # no entries (checked above); a leftover mutex file of a broken stale lock is not content
             try:
@@ -553,7 +613,7 @@ def _do_migrate(cfg, scope, labels, over, budget_cfg=None, retry=None):
         os.rename(tmp, dest)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    bad = verify(cfg, scope, dest, labels, over)
+    bad = verify(cfg, scope, dest, labels, over, existing)
     for ln in report:
         print("  " + ln)
     _budget_warn(scope, outputs, budget_cfg)
@@ -585,9 +645,9 @@ def _migration_manifest(cfg, scope, over):
             "points, so do not delete it with the old store.\n" % (MIGRATION_HEADER, *sources, version))
 
 
-def verify_dir(cfg, scope, directory, labels, over=None):
+def verify_dir(cfg, scope, directory, labels, over=None, existing=None):
     """verify() against a staging directory (the MIGRATED-FROM.txt file is not an entry)."""
-    return [b for b in verify(cfg, scope, directory, labels, over)]
+    return [b for b in verify(cfg, scope, directory, labels, over, existing)]
 
 
 def cmd_settings_line(args):
@@ -731,6 +791,129 @@ def global_state(cfg, over=None):
     return "new"
 
 
+def migrate_command(name, cfg=None, scope=None, include_existing=False):
+    """The exact command that migrates scope `name` ("global" for the global store), pasteable as
+    printed: an agent that never had a store folder gets `--<agent>-store "$(mktemp -d)"` (migrate
+    wants an empty folder named for it), and a shared store that already has files gets
+    `--include-existing`."""
+    cmd = "python3 %s migrate --scope %s" % (shlex.quote(os.path.realpath(__file__)), shlex.quote(name))
+    if cfg is not None and scope is not None and not scope.get("is_global"):
+        for a, st in legacy_stores(cfg, scope).items():
+            if not os.path.isdir(st):
+                cmd += ' --%s-store "$(mktemp -d)"' % a
+    if include_existing:
+        cmd += " --include-existing"
+    return cmd
+
+
+def scope_state(cfg, scope, over=None):
+    """"shared" | "unmigrated" for a scope that opted in. unmigrated = the shared store has no
+    completed-migration record (MIGRATED-FROM.txt) while an old per-agent store for the scope
+    still holds content: a write then would fork the store (migrate refuses a destination whose
+    content differs). A scope with no old content (a new user) is shared."""
+    if _read_migration_manifest(scope["store"]) is not None:
+        return "shared"
+    if any(has_memory_files(scope, s) for s in legacy_stores(cfg, scope, over).values()):
+        return "unmigrated"
+    return "shared"
+
+
+def unmigrated_line(name, cfg=None, scope=None):
+    forked = bool(scope) and has_content(scope["store"])
+    extra = (" The shared store already holds files; this command keeps them (it refuses, naming "
+             "them, if any differs from an old store's copy).") if forked else ""
+    return ("session-notes: shared memory for %s is not migrated yet (the old per-agent stores still hold "
+            "content), so writes to it are refused. Run: %s%s"
+            % ("the global store" if name == "global" else "scope " + name,
+               migrate_command(name, cfg, scope, include_existing=forked), extra))
+
+
+def scope_boot_line(cfg, scope):
+    """The one boot line for an unmigrated shared scope, else None."""
+    if scope and scope.get("shared_store") and scope_state(cfg, scope) == "unmigrated":
+        return unmigrated_line(scope["name"], cfg, scope)
+    return None
+
+
+def global_boot_line(cfg):
+    """The one boot line for an unmigrated shared global store, else None."""
+    if notes_config.global_shared(cfg) and global_state(cfg) == "unmigrated":
+        return unmigrated_line("global")
+    return None
+
+
+def boot_lines(cfg, cwd, which=("scope", "global")):
+    """The unmigrated boot lines for a session started in `cwd`: the scope holding cwd (if it
+    opted in and is unmigrated) and/or the global store. [] in every other state."""
+    out = []
+    if "scope" in which:
+        name = notes_config.stores_for(cwd, cfg).get("scope")
+        scope = next((s for s in cfg["scopes"] if s["name"] == name), None) if name else None
+        line = scope_boot_line(cfg, scope)
+        if line:
+            out.append(line)
+    if "global" in which:
+        line = global_boot_line(cfg)
+        if line:
+            out.append(line)
+    return out
+
+
+def _write_record_once(dest, text):
+    """Write dest/MIGRATED-FROM.txt unless one is there (atomic, exclusive: two writers racing
+    to record the same fresh store both leave one intact file)."""
+    os.makedirs(dest, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=dest, prefix=".migration-record-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        try:
+            os.link(tmp, os.path.join(dest, MIGRATION_MANIFEST))
+        except FileExistsError:
+            pass
+    finally:
+        os.unlink(tmp)
+
+
+def record_fresh_store(cfg, scope):
+    """A shared scope with nothing to copy gets its completed-migration record when a writer first
+    touches it, so "shared" is recorded, not inferred from absence: a later stray write to an old
+    per-agent path can never turn a working store into a refused one."""
+    if _read_migration_manifest(scope["store"]) is not None:
+        return
+    if any(has_memory_files(scope, s) for s in legacy_stores(cfg, scope).values()):
+        return
+    _write_record_once(scope["store"],
+                       "%s\n  (nothing to copy: the shared store was created with no old per-agent content)\n"
+                       "Created by %s; the old stores were not touched.\n" % (MIGRATION_HEADER, "a first write"))
+
+
+def check_or_record(cfg, store):
+    """For the writers (codex_save commit, reflect_lock acquire): the refusal text, or None after
+    recording a fresh shared scope store. Default-deny: refuse only while an old store has content."""
+    text = store_refusal(cfg, store)
+    if text:
+        return text
+    real = os.path.realpath(store)
+    for s in cfg["scopes"]:
+        if s.get("shared_store") and os.path.realpath(s["store"]) == real:
+            record_fresh_store(cfg, s)
+    return None
+
+
+def store_refusal(cfg, store):
+    """None, or the refusal text, when `store` is a shared store (a shared_store scope's, or the
+    shared global store) that is unmigrated. The writers (codex_save commit, reflect_lock acquire)
+    call this: default-deny, so a write can never create a shared store ahead of its migration."""
+    real = os.path.realpath(store)
+    if notes_config.global_shared(cfg) and real == os.path.realpath(cfg["paths"]["global_store"]):
+        return unmigrated_line("global") if global_state(cfg) == "unmigrated" else None
+    for s in cfg["scopes"]:
+        if s.get("shared_store") and os.path.realpath(s["store"]) == real:
+            return scope_boot_line(cfg, s)
+    return None
+
+
 def _global_cfg(agent="claude", text=None):
     """Resolve the config for an explicit agent, independent of the command's caller."""
     return notes_config.load(env=dict(os.environ, SESSION_NOTES_AGENT=agent), text=text)
@@ -743,13 +926,14 @@ def _global_reflect_paths(cfg):
 
 
 @contextmanager
-def _global_reflect_locks():
-    """Hold both agents' state locks. Every cooperating writer takes its state lock
-    before its store locks, so the destination can be installed by directory rename."""
+def _global_reflect_locks(what="global migration"):
+    """Hold both agents' state locks (the global switch and a project migration both use it).
+    Every cooperating writer takes its state lock before its store locks, so the destination
+    can be installed by directory rename."""
     cfg = _global_cfg()
     paths = _global_reflect_paths(cfg)
     # A migration must conflict even with a reflect in the same session.
-    label = "global migration (pid %d)" % os.getpid()
+    label = "%s (pid %d)" % (what, os.getpid())
     with ExitStack() as held:
         for path in paths:
             result = reflect_lock.acquire_all(label, label, os.getpid(), "shell", paths=[path])
@@ -758,7 +942,7 @@ def _global_reflect_locks():
             held.callback(reflect_lock.release_all, label, label, paths=[path])
         cfg = _global_cfg()
         if _global_reflect_paths(cfg) != paths:
-            raise MigrationError("the reflect lock locations changed; retry the global migration")
+            raise MigrationError("the reflect lock locations changed; retry the migration")
         yield cfg
 
 
@@ -1027,6 +1211,10 @@ def main(argv=None):
             p.add_argument("--label", action="append", metavar="FILE=claude|codex")
             p.add_argument("--claude-store", metavar="PATH", help="the Claude store to read (default: derived from the root)")
             p.add_argument("--codex-store", metavar="PATH", help="the Codex store to read (default: derived from the root)")
+        if n == "migrate":
+            p.add_argument("--include-existing", action="store_true",
+                           help="also keep the files the shared store already holds (recovery for a store "
+                                "written before its migration); never overwrites a file that differs")
     argv = list(sys.argv[1:] if argv is None else argv)
     args = ap.parse_args(argv)
     try:
