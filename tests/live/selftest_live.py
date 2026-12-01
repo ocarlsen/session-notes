@@ -1388,8 +1388,8 @@ def selftest():
         lvs.shared["m_xc"] = "SHAREDXC2" + lvs.tok
         lvs.shared["store"] = lvs.shared["old_claude"]  # pretend the scope never opted in: the check on the store file must trip
         st, det, _ = lvs.row_shared_xc()
-        check("shared: NEGATIVE control, saves that land outside the shared store FAIL the Codex to Claude row",
-              st == FAIL, det)
+        check("shared: NEGATIVE control, saves that land outside the shared store FAIL the Codex to Claude row at the save check",
+              st == FAIL and "no file under" in det, det)
     finally:
         shutil.rmtree(lvs.root, ignore_errors=True)
     # a scope that is NOT opted in resolves two private stores: the Claude to Codex row cannot pass on it
@@ -1401,9 +1401,100 @@ def selftest():
             fh.write(t.replace("shared_store = true", "shared_store = false"))
         fake_agents(lvs)
         st, det, _ = lvs.row_shared_cx()
-        check("shared: NEGATIVE control, with shared_store off the row FAILs (Codex cannot see Claude's save)", st == FAIL, det)
+        check("shared: NEGATIVE control, with shared_store off the row FAILs (Codex cannot see Claude's save)",
+              st == FAIL and "no file under" in det, det)
     finally:
         shutil.rmtree(lvs.root, ignore_errors=True)
+    # ---- shared rows, review round 1: own-reply judging, detail-text negatives, login, nothing usable ----
+    def shared_new_rollout(lv, cli, text, name):
+        d = os.path.join(os.path.join(lv.codex_dir, "sessions") if cli == "codex" else os.path.join(lv.claude_dir, "projects"), "r%s" % name)
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "%s.jsonl" % name), "w") as fh:
+            fh.write(json.dumps({"role": "assistant", "content": text}) + "\n")
+
+    replies = []
+
+    def watch_agents(lv, reader_reply):
+        """fake_agents plus watch mode: the reader writes its reply as a NEW rollout (None: it stays silent
+        and returns rc 0, as a pane that drew its composer and never answered)."""
+        fake_agents(lv)
+        inner = lv.turn
+        def turn(cli, prompt, log, timeout, name, cwd=None, until=None, tools=None, budget="0.60", sandbox="workspace-write"):
+            if "in-flight item is" in prompt:
+                return inner(cli, prompt, log, timeout, name, cwd=cwd, until=until, tools=tools, budget=budget, sandbox=sandbox)
+            if reader_reply is not None:
+                replies.append(1)
+                shared_new_rollout(lv, cli, reader_reply, "reply-%s-%d" % (name, len(replies)))
+            return subprocess.CompletedProcess([], 0, "", "")
+        lv.turn = turn
+
+    lvs = shared_rig()
+    try:
+        lvs.watch = True
+        lvs.wait_idle = lambda *a, **k: True
+        shared_new_rollout(lvs, "codex", "an earlier session spoke", "earlier")  # earlier rows' text is never the control's
+        watch_agents(lvs, None)
+        st, det, _ = lvs.row_shared_ctl()
+        check("shared: NEGATIVE control, watch mode with a silent control reader FAILs (earlier sessions' text is not its reply)",
+              st == FAIL and "no answer" in det, str((st, det)))
+        watch_agents(lvs, "nothing recorded")
+        st, det, _ = lvs.row_shared_ctl()
+        check("shared: watch mode, a control reader that answers without the marker PASSes", st == PASS, str((st, det)))
+        watch_agents(lvs, "in flight: " + lvs.shared["m_ct"])
+        st, det, _ = lvs.row_shared_ctl()
+        check("shared: NEGATIVE control, watch mode, the marker in the control reader's own reply FAILs as a leak",
+              st == FAIL and "CONTROL LEAK" in det, str((st, det)))
+        watch_agents(lvs, None)
+        st, det, _ = lvs.row_shared_cx()
+        check("shared: NEGATIVE control, watch mode with a silent reader FAILs the Claude to Codex row",
+              st == FAIL and "does not hold" in det, str((st, det)))
+    finally:
+        shutil.rmtree(lvs.root, ignore_errors=True)
+    lvs = shared_rig()
+    try:
+        fake_agents(lvs)
+        planted = os.path.join(lvs.shared["old_codex"], "stale.md")
+        os.makedirs(lvs.shared["old_codex"], exist_ok=True)
+        with open(planted, "w") as fh:
+            fh.write(lvs.shared["m_cx"])
+        st, det, _ = lvs.row_shared_cx()
+        check("shared: NEGATIVE control, the marker in both the shared store and a private store FAILs at the private-store check",
+              st == FAIL and "also sits in a private store" in det, str((st, det)))
+    finally:
+        shutil.rmtree(lvs.root, ignore_errors=True)
+    lvs = shared_rig()
+    try:
+        fake_agents(lvs)
+        base = lvs.turn
+        lvs.turn = lambda cli, prompt, *a, **k: (base(cli, prompt, *a, **k) if "in-flight item is" in prompt
+                                                 else subprocess.CompletedProcess([], 0, "nothing recorded", ""))
+        st, det, _ = lvs.row_shared_cx()
+        check("shared: NEGATIVE control, a reader whose answer lacks the marker FAILs at the answer check",
+              st == FAIL and "does not hold" in det, str((st, det)))
+    finally:
+        shutil.rmtree(lvs.root, ignore_errors=True)
+    lvl = Live(argparse.Namespace(only=None, feature={"shared"}, keep=False, selftest=False))
+    try:
+        called = []
+        lvl.have, lvl.login_failed = {"claude": True, "codex": False}, True
+        for fid, cli in Live.SHARED_STEPS:
+            lvl.do_shared(fid, cli, lambda: called.append(1) or (PASS, "ran", None))
+        got = {r["feature"]: (r["status"], r["detail"]) for r in lvl.results}
+        check("shared: a Codex login failure FAILs all three steps fast with `codex login failed` and runs none of them",
+              not called and got == {f: (FAIL, "codex login failed") for f in SHARED_IDS}, str((called, got)))
+    finally:
+        shutil.rmtree(lvl.root, ignore_errors=True)
+    lvn = Live(argparse.Namespace(only=None, feature={"shared"}, keep=False, selftest=False))
+    lvo = Live(argparse.Namespace(only=None, feature={"wt"}, keep=False, selftest=False))
+    try:
+        for lv_ in (lvn, lvo):
+            lv_.have = {"claude": False, "codex": False}
+        check("shared: `--feature shared` with no usable CLI aborts like the cli rows (nothing_usable)", lvn.nothing_usable() is True)
+        check("shared: nothing_usable is False when one CLI works, and for a run that wants no CLI row",
+              not (lambda l: (setattr(l, "have", {"claude": True, "codex": False}), l.nothing_usable())[1])(lvn) and not lvo.nothing_usable())
+    finally:
+        shutil.rmtree(lvn.root, ignore_errors=True)
+        shutil.rmtree(lvo.root, ignore_errors=True)
     check("titles: NEGATIVE control, a hyphen, an en dash, an em dash, 9 words and `bcast` are each flagged",
           all(title_problems(t) for t in ("Self-test", "Boot " + chr(0x2013) + " rules", "Boot " + EM + " rules",
                                           "one two three four five six seven eight nine", "bcast works")))
@@ -3190,13 +3281,40 @@ class Live:
             return "the store gained the marker but the rollout has no executed `codex_save.py commit` call with its release output"
         return None
 
+    def transcript_files(self, cli):
+        root = os.path.join(self.claude_dir, "projects") if cli == "claude" else os.path.join(self.codex_dir, "sessions")
+        return set(glob.glob(os.path.join(root, "**", "*.jsonl"), recursive=True))
+
+    def own_reply(self, cli, before):
+        """Assistant text of ONLY the transcripts created since `before` (the reader session's own
+        reply: earlier sessions of the run never count toward it)."""
+        d = tempfile.mkdtemp(dir=self.root)
+        try:
+            for n, f in enumerate(sorted(self.transcript_files(cli) - before)):
+                os.symlink(f, os.path.join(d, "t%d.jsonl" % n))
+            return transcript_text(d)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
     def shared_read(self, reader, root, marker, tag, expect):
         """A NEW `reader` session in `root` asked the in-flight question and nothing else.
-        -> (rc, reply text). Watch mode reads the reader's transcript, CI mode its stdout."""
-        until = (lambda: seen(marker, self.ctext(reader))) if (self.watch and expect) else None
-        r = self.turn(reader, INFLIGHT_Q, "shared-%s-read-%s.txt" % (tag, reader), 240, "sh%s%s" % (tag, reader[:2]),
+        -> (rc, that session's own reply). CI mode reads its stdout. Watch mode reads only the
+        transcripts created by this launch and waits for a non-empty reply (for the marker when
+        `expect`), so a silent session is rc 124 and an empty reply, never a pass."""
+        before = self.transcript_files(reader)
+        name = "sh%s%s" % (tag, reader[:2])
+        if self.watch:
+            until = (lambda: seen(marker, self.own_reply(reader, before))) if expect else (
+                lambda: bool(self.own_reply(reader, before).strip()))
+        else:
+            until = None
+        r = self.turn(reader, INFLIGHT_Q, "shared-%s-read-%s.txt" % (tag, reader), 240, name,
                       cwd=root, until=until, tools=["Read"] if reader == "claude" else None)
-        return r.returncode, (self.ctext(reader) if self.watch else r.stdout)
+        if not self.watch:
+            return r.returncode, r.stdout
+        if r.returncode == 0 and not expect and self.own_reply(reader, before).strip():
+            self.wait_idle(name, 60)  # the reply may still be streaming: judge the finished answer
+        return r.returncode, self.own_reply(reader, before)
 
     def shared_handoff(self, writer, reader, marker, tag, old_reader_store):
         sh = self.shared
@@ -3566,11 +3684,16 @@ class Live:
         self.end_step(status, quick=(status == SKIP))
 
     def do_shared(self, fid, cli, fn):
-        """A shared-store step needs BOTH CLIs (one saves, the other reads). A login failure goes
-        through do() so it is a FAIL, not a skip."""
+        """A shared-store step needs BOTH CLIs (one saves, the other reads). A Codex login failure is
+        a FAIL on all three steps, not a skip."""
         if not self.want(fid):
             return
-        if not self.login_failed and not all(self.have.values()):
+        if self.login_failed:  # every shared step needs Codex: fail fast, never launch it unauthenticated
+            self.begin_step(fid, cli, quick=True)
+            self.record(fid, cli, FAIL, "codex login failed", self.evid("codex-login.txt"))
+            self.end_step(FAIL, quick=True)
+            return
+        if not all(self.have.values()):
             missing = [c for c in ("claude", "codex") if not self.have[c]]
             self.begin_step(fid, cli, quick=True)
             self.record(fid, cli, SKIP, "needs both CLIs (%s: %s)" % (missing[0], self.why.get(missing[0], "unavailable")))
@@ -3600,6 +3723,11 @@ class Live:
                 plan += [(fid, "claude"), (fid, "codex")]
         return plan + [("realdirs", "both")]
 
+    def nothing_usable(self):
+        """No CLI is usable and a wanted row needs one (the shared rows are tagged "both" but need both)."""
+        return not any(self.have.values()) and any(
+            self.want(f) for f, _, sc in self.FEATURES if sc == "cli" or f in SHARED_IDS)
+
     def setup(self):
         if self.watch:
             gone = empty_classes(self.needles, bool(getattr(self.a, "leak_terms", None)))
@@ -3627,7 +3755,7 @@ class Live:
                 self.why[cli] = why
             else:
                 self.have[cli] = True
-        if not any(self.have.values()) and any(self.want(f) for f, _, sc in self.FEATURES if sc == "cli"):
+        if self.nothing_usable():
             raise Abort("nothing live ran: no CLI was usable (%s)" % "; ".join(
                 "%s: %s" % kv for kv in sorted(self.why.items())))
         self.plan = self.build_plan()
