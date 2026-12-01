@@ -319,8 +319,15 @@ def _spellings(shared, tmp):
         out.append(("case", os.path.join(head, tail.swapcase())))
     else:
         print("skipped: the case-variant spelling (case-sensitive sandbox filesystem)")
-    fl = "/System/Volumes/Data" + shared
-    if os.path.isdir(fl) and os.path.samefile(fl, shared):
+    # the shared folder (and some parents) may not exist yet, before migrate: resolve the nearest
+    # existing ancestor and keep the rest of the path as is
+    anc, rest = os.path.abspath(shared), []
+    while not os.path.exists(anc) and os.path.dirname(anc) != anc:
+        anc, rest = os.path.dirname(anc), [os.path.basename(anc)] + rest
+    real_anc = os.path.realpath(anc)
+    fl = os.path.join("/System/Volumes/Data" + real_anc, *rest)
+    if os.path.isdir("/System/Volumes/Data" + real_anc) and os.path.samefile("/System/Volumes/Data" + real_anc, real_anc) \
+            and (not os.path.exists(shared) or os.path.samefile(fl, shared)):
         out.append(("firmlink", fl))
     else:
         print("skipped: the /System/Volumes/Data spelling (path absent)")
