@@ -340,7 +340,7 @@ def test_boot_budget_and_lock(tmp):
     cs = os.path.join(BIN, "codex_save.py")
     env_extra = {"CODEX_THREAD_ID": "thr-global"}
     b.env.update(env_extra)
-    rc, out, err = b.run(cs, "stage", "--store", "global", "--file", "shared_fact.md", agent="codex", stdin=body)
+    rc, out, err = b.run(cs, "stage", "--store", "global", "--file", "shared_fact.md", "--base", "absent", agent="codex", stdin=body)
     rc2, out2, err2 = b.run(cs, "commit", agent="codex")
     check("codex_save: stage + commit write the one shared global store",
           rc == 0 and rc2 == 0
@@ -565,7 +565,7 @@ def test_review_154(tmp):
     w(runner, "import sys\nsys.path.insert(0, %r)\nimport codex_save\n"
               "codex_save.queue_root = lambda: %r\nsys.exit(codex_save.main())\n" % (BIN, queue))
     b.env["CODEX_THREAD_ID"] = "writer"
-    rc, out, err = b.run(runner, "stage", "--store", "global", "--file", "queued.md", stdin="queued work\n")
+    rc, out, err = b.run(runner, "stage", "--store", "global", "--file", "queued.md", "--base", "absent", stdin="queued work\n")
     check("stage a Codex global write before the switch", rc == 0, out + err)
     old = snap(b.old_codex)
     check("switch with a staged write", b.run(SS, "enable-global")[0] == 0)
@@ -577,7 +577,7 @@ def test_review_154(tmp):
     staged = [path for path in snap(queue) if "queued work" in r(path)]
     check("the refusal names the saved queue item or its directory",
           len(staged) == 1 and (staged[0] in out + err or os.path.dirname(staged[0]) in out + err), out + err)
-    rc, out, err = b.run(runner, "stage", "--store", "global", "--file", "after.md", stdin="after switch\n")
+    rc, out, err = b.run(runner, "stage", "--store", "global", "--file", "after.md", "--base", "absent", stdin="after switch\n")
     check("stage a fresh write against the shared store", rc == 0, out + err)
     rc, out, err = b.run(runner, "commit")
     check("fresh commits still work while the retired write awaits recovery",

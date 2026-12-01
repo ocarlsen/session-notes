@@ -787,7 +787,7 @@ def test_codex_save(tmp):
     queue = os.path.join("/tmp", "session-notes-%d" % os.getuid(), thread)
     try:
         r = subprocess.run([sys.executable, os.path.join(ROOT, "bin", "codex_save.py"), "stage", "--store", "global",
-                            "--file", "user_x.md"], cwd=work, env=dict(b.env, **env), capture_output=True, text=True,
+                            "--file", "user_x.md", "--base", "absent"], cwd=work, env=dict(b.env, **env), capture_output=True, text=True,
                            input="---\nname: x\ndescription: d\nmetadata:\n  type: user\n---\nbody\n", timeout=120)
         check("codex_save: stage works", r.returncode == 0, r.stdout + r.stderr)
         # the exact command the approval rule install.sh writes names
