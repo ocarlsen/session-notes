@@ -429,6 +429,16 @@ def claude_lines(repo=REPO, local=None, workflow=None):
     return [line for line, _ in claude_targets(repo, local, workflow)]
 
 
+def import_real(line, here):
+    """Real file an `@path` line points at, resolved from the CLAUDE.md's own folder `here`
+    (never the process cwd), or None when the line is not an import."""
+    b = line.strip()
+    if not (b.startswith("@") and len(b) > 1):
+        return None
+    p = os.path.expanduser(b[1:])
+    return os.path.realpath(p if os.path.isabs(p) else os.path.join(here, p))
+
+
 def cmd_claude_apply(path, dry, repo=REPO, local=None, workflow=None):
     """Add-only: appends the lines that are missing, never edits or removes an existing line.
     With the workflow pack off it adds no pack lines and leaves existing ones in place."""
@@ -437,10 +447,9 @@ def cmd_claude_apply(path, dry, repo=REPO, local=None, workflow=None):
     here = os.path.dirname(os.path.abspath(path))
     imported = set()   # real files the existing @ lines point at, resolved the way Claude does
     for ln in lines:
-        b = ln.strip()
-        if b.startswith("@") and len(b) > 1:
-            p = os.path.expanduser(b[1:])
-            imported.add(os.path.realpath(p if os.path.isabs(p) else os.path.join(here, p)))
+        r = import_real(ln, here)
+        if r:
+            imported.add(r)
     targets = claude_targets(repo, local, workflow)
     missing = [line for line, target in targets if os.path.realpath(target) not in imported]
     add = addendum_path(local)
@@ -469,9 +478,8 @@ def cmd_claude_apply(path, dry, repo=REPO, local=None, workflow=None):
             head[-1] += "\n"
         # New pack lines go before an existing addendum import: the addendum loads last.
         start = bare.index(CLAUDE_HEADING) + 1
-        j = next((k for k in range(i - 1, start - 1, -1) if lines[k].strip().startswith("@")
-                  and add_real and os.path.realpath(
-                      os.path.expanduser(lines[k].strip()[1:])) == add_real), None)
+        j = next((k for k in range(i - 1, start - 1, -1)
+                  if add_real and import_real(lines[k], here) == add_real), None)
         if j is not None and pack_missing:
             # the addendum import is present, so every missing line is a pack line
             new = ("".join(head[:j]) + "".join(m + "\n" for m in pack_missing)
@@ -906,6 +914,7 @@ def selftest():
             else:
                 os.environ["HOME"] = real_home
         # a relative @ line resolves against the CLAUDE.md's own folder, never the cwd
+        c_rel_line = "@" + tilde(os.path.join(repo, "rules", "core.md"))
         rel_cm = os.path.join(repo, "CLAUDE.md")
         open(rel_cm, "w").write("@rules/core.md\n")
         cwd = os.getcwd()
@@ -924,6 +933,36 @@ def selftest():
         rc, out = quiet(lambda: cmd_claude_apply(os.path.join(elsewhere, "CLAUDE.md"), False, repo, local))
         check("claude-apply: the same relative line in another folder does not count",
               open(os.path.join(elsewhere, "CLAUDE.md")).read().count("rules/core.md") == 2)
+
+        # a relative addendum import resolves from the file's folder, not the cwd
+        pre = "# mine\n\n" + CLAUDE_HEADING + "\n" + c_rel_line + "\n"
+        da = os.path.join(tmp, "dir_a")
+        os.makedirs(da)
+        ra = os.path.join(da, "CLAUDE.md")
+        open(ra, "w").write(pre + "@" + os.path.basename(add) + "\n")   # real addendum only from cwd
+        cwd = os.getcwd()
+        os.chdir(os.path.dirname(add))
+        try:
+            quiet(lambda: cmd_claude_apply(ra, False, repo, add, True))
+        finally:
+            os.chdir(cwd)
+        check("claude-apply: a relative line that is the addendum only from the cwd does not hide it",
+              open(ra).read().count(tilde(add)) == 1)
+        db = os.path.join(tmp, "dir_b")
+        os.makedirs(db)
+        shutil.copy(add, os.path.join(db, "add_here.md"))
+        rb = os.path.join(db, "CLAUDE.md")
+        open(rb, "w").write(pre.replace(c_rel_line, "@" + tilde(os.path.join(repo, "rules", "core.md")))
+                            + "@add_here.md\n")
+        os.chdir(tmp)
+        try:
+            quiet(lambda: cmd_claude_apply(rb, False, repo, os.path.join(db, "add_here.md"), True))
+        finally:
+            os.chdir(cwd)
+        tb = open(rb).read()
+        check("claude-apply: a relative addendum import (from the file's folder) stays last",
+              tb.index("rules/workflow.md") < tb.index("@add_here.md")
+              and tb.index("rules/review-contract.md") < tb.index("@add_here.md"))
 
         # workflow pack off: core only. These fail on the old code, which always loaded the
         # review contract and had no pack.

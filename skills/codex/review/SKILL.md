@@ -31,7 +31,7 @@ be an older version without the Codex code. If neither works, stop and say so.
      `fork_turns: "none"` (the child starts with fresh context, never a fork of this one),
      a short `task_name`, and the one instruction as `message`. If the tool's schema differs,
      follow the schema and keep those three settings. Alternative:
-     `codex --no-daemon exec -m <the model above> ...` with the prompt file on stdin (`--no-daemon`
+     `codex --no-daemon exec -m <the model above> -c 'model_reasoning_effort="high"' ...` with the prompt file on stdin (`--no-daemon`
      goes before `exec`), and its final message is the reply.
    - Every `review.py` call keeps `SESSION_NOTES_AGENT=codex` in front, like the other helpers.
    - If `review.py` fails, stop and report the error. Never patch it, wrap it in a copy, or
