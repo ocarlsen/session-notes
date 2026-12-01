@@ -153,21 +153,45 @@ def main():
         e3 = dict(env, HOME=home3, SESSION_NOTES_CONFIG=cfg3)
         r3 = subprocess.run(["sh", "install.sh", "--codex", "--yes", "--bin-dir", os.path.join(tmp, "bin3")],
                             cwd=repo, env=e3, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
-        # INVERTED (global store PR): a new install with both agents now writes the marked
-        # `[global] shared = true` block, and nothing else, so the config is empty or exactly that block.
+        # The default flipped to opt-in: `--yes` never enables the shared global store, so the config
+        # stays empty (the earlier version of this check accepted the marked block too).
         sys.path.insert(0, os.path.join(ROOT, "bin"))
         import shared_store
         check("a Claude home present: state_dir is not pinned",
               r3.returncode == 0 and open(cfg3).read() in ("", shared_store.config_block()),
               (r3.stdout + r3.stderr)[-300:])
-        # stricter twin of the check above (the "" alternative there is slack): both agent homes, a new
-        # install, --yes: the switch to the shared store is deterministic, so the config is exactly the block
-        check("a Claude home present, new install: the config is exactly the marked [global] block",
-              open(cfg3).read() == shared_store.config_block(), repr(open(cfg3).read())[:300])
+        # stricter twin of the check above: both agent homes, a new install, --yes: the shared store
+        # is opt-in now (it was the default), so the config has no [global] block at all and the state is `new`
+        st3 = subprocess.run([sys.executable, "bin/shared_store.py", "global-state"], cwd=repo, env=e3,
+                             capture_output=True, text=True)
+        check("a Claude home present, new install: the config has NO [global] block and the state is `new`",
+              open(cfg3).read() == "" and shared_store.CONFIG_BEGIN not in open(cfg3).read()
+              and st3.stdout.strip() == "new", repr(open(cfg3).read())[:300] + st3.stdout + st3.stderr[-200:])
+        check("--yes install: prints the enable command instead of enabling the shared global store",
+              "enable-global" in r3.stdout and "opt-in" in r3.stdout, r3.stdout[-400:])
+
+        # a new install answered with empty input (no tty, stdin closed or empty): not enabled either.
+        # install.sh only asks on a terminal; with no terminal it prints the command and enables nothing.
+        home5 = os.path.join(tmp, "home5")
+        os.makedirs(os.path.join(home5, ".claude"))
+        cfg5 = os.path.join(tmp, "config5.toml")
+        open(cfg5, "w").close()
+        e5 = dict(env, HOME=home5, SESSION_NOTES_CONFIG=cfg5)
+        r5 = subprocess.run(["sh", "install.sh", "--codex", "--bin-dir", os.path.join(tmp, "bin5")],
+                            cwd=repo, env=e5, capture_output=True, text=True, timeout=120, input="\n")
+        check("new install, empty answer, no --yes: the config has no [global] block",
+              r5.returncode == 0 and open(cfg5).read() == "", (r5.stdout + r5.stderr)[-400:])
+        check("new install, empty answer: no 'recommended' or [Y/n] wording, opt-in stated",
+              "(recommended)" not in r5.stdout and "[Y/n]" not in r5.stdout and "opt-in" in r5.stdout,
+              r5.stdout[-400:])
 
         # Reinstall over a #144 copy, then simulate a normal reflect editing the shared copy.
         import notes_config
         slug = notes_config.encode_project_dir(home3)
+        # the shared store is opt-in now: enable it explicitly first, as a user who opted in would
+        en = subprocess.run([sys.executable, "bin/shared_store.py", "enable-global"], cwd=repo, env=e3,
+                            capture_output=True, text=True)
+        check("explicit enable-global on the new install succeeds", en.returncode == 0, (en.stdout + en.stderr)[-300:])
         legacy = os.path.join(home3, ".codex", "session-notes", "global")
         dest = os.path.join(home3, ".local", "share", "session-notes", "stores", slug)
         os.makedirs(legacy, exist_ok=True)

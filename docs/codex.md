@@ -35,8 +35,8 @@ Claude side needs `autoMemoryDirectory` in the scope's `.claude/settings.local.j
 **Shared global store (`[global] shared = true`).** The global store (index, REFERENCE.md,
 RESUME.md, memory files) can be ONE store for both agents too, at
 `~/.local/share/session-notes/stores/<encoded home>`, in every folder (isolated scopes included;
-an isolated scope still never shares its SCOPE store). `harness:` labels stay optional. A new
-install with both agents gets it by default; an upgrade is one `[y/N]` after a preview
+an isolated scope still never shares its SCOPE store). `harness:` labels stay optional. It is
+opt-in and experimental: `install.sh` asks one `[y/N]` (default no) after a preview
 (`shared_store.py global-plan`, then `enable-global`, which copies, verifies and leaves the old
 stores untouched). Codex loads it through a SECOND SessionStart handler, `codex_global_start`,
 registered with `additionalContextLimit = 30000` tokens (`codex_hooks.GLOBAL_CONTEXT_TOKENS`), so

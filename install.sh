@@ -12,9 +12,9 @@
 #     (it shows what it would add and keeps a .bak-session-notes copy first);
 #     not in a terminal, or with --dry-run, it prints both for you to paste
 #   - with --all: every skill in skills/, every tool, and the optional hooks
-#   - offers ONE global memory store for Claude and Codex (bin/shared_store.py global-plan, then
-#     enable-global): default for a new install with both agents, one [y/N] with a preview for an
-#     upgrade; it copies, never moves, the old stores; and, for Claude, a marked block of @import
+#   - offers ONE global memory store shared by your installed agents (experimental, opt-in;
+#     bin/shared_store.py global-plan, then enable-global): one [y/N] (default no) with a preview;
+#     --yes never enables it, it prints the enable command; it copies, never moves, the old stores; and, for Claude, a marked block of @import
 #     lines for the global store in ~/.claude/CLAUDE.md (bin/rules_block.py global-import)
 #   - offers the standing rules (rules/core.md, plus an optional private addendum): in
 #     CLAUDE.md as @import lines; for Codex as a marked block in ~/.codex/AGENTS.md that
@@ -211,9 +211,9 @@ offer_state_home() {
   fi
 }
 
-# The global memory store: ONE store for Claude and Codex (bin/shared_store.py global-*), shared
-# in EVERY folder, isolated scopes included. A new install with both agents gets it by default
-# ([Y/n]); an upgrade shows the plan and asks one [y/N]. The old stores are copied, never moved or
+# The global memory store: ONE store shared by your installed agents (bin/shared_store.py global-*), shared
+# in EVERY folder, isolated scopes included. It is opt-in and experimental: a
+# new install or an upgrade shows the plan and asks one [y/N] (default no); --yes never enables it. The old stores are copied, never moved or
 # deleted. With one agent installed there is nothing to share yet.
 offer_global_store() {
   echo
@@ -221,7 +221,7 @@ offer_global_store() {
     echo "Global store: skipped"; echo "$GSTATE"; return 0
   fi
   case $GSTATE in
-    shared) echo "Global store: already shared by Claude and Codex ([global] shared is on)."; return 0 ;;
+    shared) echo "Global store: already shared by your installed agents ([global] shared is on)."; return 0 ;;
     single-agent) echo "Global store: not shared (only one agent's home was found). Run this installer again, with or without --codex, once both are installed."; return 0 ;;
     verified-legacy)
       echo "Global store (record verification of the existing shared store):"
@@ -243,22 +243,17 @@ offer_global_store() {
     new|upgrade|unmigrated) ;;
     *) echo "Global store: skipped (unexpected state: $GSTATE)"; return 0 ;;
   esac
-  echo "Global store (one store for Claude and Codex):"
+  echo "Global store (one store for Claude and Codex):"; echo "(opt-in and experimental: one global store shared by your installed agents)"
   if ! python3 "$REPO/bin/shared_store.py" global-plan; then echo "Global store: not switched (see above)."; return 0; fi
   go=0
   if [ "$DRY" = 1 ]; then return 0
-  elif [ "$ASK" = 1 ]; then
-    if [ "$GSTATE" = new ] && [ "$YES" = 0 ]; then
-      printf 'Use ONE shared global store for both agents (recommended)? [Y/n] '
-      read -r answer || answer=n
-      case "$answer" in ""|y|Y|yes|YES|Yes) go=1 ;; esac
-    elif ask "Switch to the shared global store (the old stores are kept untouched)?"; then go=1
-    fi
+  elif [ "$ASK" = 1 ] && [ "$YES" = 0 ]; then
+    if ask "Use ONE global store shared by your installed agents (experimental; the old stores are kept untouched)?"; then go=1; fi
     if [ "$go" = 1 ]; then
       python3 "$REPO/bin/shared_store.py" enable-global || echo "Not switched (see above); the old stores are untouched."
     else echo "Skipped; the global store stays per agent."; fi
   else
-    echo "To apply: python3 $(shq "$REPO/bin/shared_store.py") enable-global"
+    echo "Not enabled (the shared global store is opt-in). To turn it on: python3 $(shq "$REPO/bin/shared_store.py") enable-global"
   fi
 }
 
