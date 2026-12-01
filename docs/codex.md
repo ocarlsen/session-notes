@@ -35,8 +35,8 @@ Claude side needs `autoMemoryDirectory` in the scope's `.claude/settings.local.j
 **Shared global store (`[global] shared = true`).** The global store (index, REFERENCE.md,
 RESUME.md, memory files) can be ONE store for both agents too, at
 `~/.local/share/session-notes/stores/<encoded home>`, in every folder (isolated scopes included;
-an isolated scope still never shares its SCOPE store). `harness:` labels stay optional. A new
-install with both agents gets it by default; an upgrade is one `[y/N]` after a preview
+an isolated scope still never shares its SCOPE store). `harness:` labels stay optional. It is
+opt-in and experimental: `install.sh` asks one `[y/N]` (default no) after a preview
 (`shared_store.py global-plan`, then `enable-global`, which copies, verifies and leaves the old
 stores untouched). Codex loads it through a SECOND SessionStart handler, `codex_global_start`,
 registered with `additionalContextLimit = 30000` tokens (`codex_hooks.GLOBAL_CONTEXT_TOKENS`), so
@@ -44,6 +44,15 @@ the full MEMORY.md and the global RESUME.md load with no spill; REFERENCE.md sta
 The project handler then loads only the project store and the live block, with its caps unchanged.
 Both agents take `<global store>/.reflect.lock` on every reflect, and the `codex_save.py commit`
 command line is unchanged, so the one saved approval rule still covers it.
+
+**Turning it off.** (1) Delete the marked `[global]` block from the config; with `shared` off, Codex
+reads its own store again with no rerun. (2) For Claude, run
+`python3 bin/rules_block.py global-import --file ~/.claude/CLAUDE.md`: it rewrites the marked
+`@import` block in CLAUDE.md to point at the per-agent (old) global store, or removes the block if
+CLAUDE.md already imports those files itself. (3) If you set `autoMemoryDirectory` for your home folder
+(`shared_store.py settings-line --scope global`), remove that line from
+`<home>/.claude/settings.local.json`. The old stores were copied, never moved, so they are still there;
+anything written to the shared store since is not copied back.
 
 In codex mode a resolved store under `paths.claude_home` is a config error, not
 a warning. `python3 bin/notes_config.py --stores` prints the stores for the

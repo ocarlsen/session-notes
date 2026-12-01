@@ -423,7 +423,21 @@ home, and outside the state dir, which holds no memory.
 
 ### The shared global store
 
-`[global] shared = true` in the config makes the GLOBAL store one store for both agents, at
+**Opt-in and experimental.** Nothing turns this on by default: a new install or an upgrade asks one
+`[y/N]` (default no), and `install.sh --yes` never enables it, it prints the command (it only finishes a
+copy for a user who already turned the flag on). Turn it on with
+`python3 bin/shared_store.py enable-global`.
+
+**Turning it off.** (1) Delete the marked `[global]` block from the config; with `shared` off, Codex
+reads its own store again with no rerun. (2) For Claude, run
+`python3 bin/rules_block.py global-import --file ~/.claude/CLAUDE.md`: it rewrites the marked
+`@import` block in CLAUDE.md to point at the per-agent (old) global store, or removes the block if
+CLAUDE.md already imports those files itself. (3) If you set `autoMemoryDirectory` for your home folder
+(`shared_store.py settings-line --scope global`), remove that line from
+`<home>/.claude/settings.local.json`. The old stores were copied, never moved, so they are still there;
+anything written to the shared store since is not copied back.
+
+`[global] shared = true` in the config makes the GLOBAL store one store shared by your installed agents, at
 `<paths.shared_stores_dir>/<slug of ~>`. It holds everything (MEMORY.md, REFERENCE.md, RESUME.md,
 the memory files), both agents read all of it, and `harness:` frontmatter stays optional. It is
 shared in EVERY folder, isolated scopes (`live` other than `shared`) included; an isolated scope
@@ -432,7 +446,7 @@ still never shares its SCOPE store. `notes_config` resolves the one path for bot
 `[[budget_file]]` entry on an old global store follows the file).
 
 - **The switch.** `shared_store.py global-state` prints `shared`, `single-agent`, `new` or
-  `upgrade`. A new install with both agents is shared by default; an upgrade is one `[y/N]` in
+  `upgrade`. A new install or an upgrade is one `[y/N]` (default no) in
   `install.sh`, after `global-plan` (a dry run that says the global store becomes shared in every
   folder, lists what merges, and names every CLAUDE.md `@import` line of the old store to remove).
   `enable-global` copies (never moves) the old Claude and Codex global stores into the shared one

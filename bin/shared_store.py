@@ -777,8 +777,8 @@ def global_state(cfg, over=None):
     verified-legacy = the copied files verify but still need a versioned receipt.
     unmigrated = the flag is on, but a nonempty old store has no record of a completed copy.
     enable-global copies and the config stays. single-agent = only one agent's home exists (nothing
-    to share yet). new = both exist and neither has a global store with content (the shared store
-    is the default). upgrade = both exist and some old global store has content (a preview and
+    to share yet). new = both exist and neither has a global store with content (still opt-in:
+    install.sh asks one [y/N], default no). upgrade = both exist and some old global store has content (a preview and
     one [y/N] first)."""
     p = cfg["paths"]
     if cfg["global"]["shared"]:

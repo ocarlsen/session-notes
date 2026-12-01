@@ -89,12 +89,12 @@ sweep_roots = ["~/Projects"]
 # bytes = 8000
 
 # [global]
-# # true = the GLOBAL store (MEMORY.md, REFERENCE.md, RESUME.md, memory files) is ONE store for
-# # Claude and Codex, at <shared_stores_dir>/<encoded home>, in every folder (isolated scopes
-# # included; an isolated scope still never shares its SCOPE store). Do NOT uncomment this by
+# # true = the GLOBAL store (MEMORY.md, REFERENCE.md, RESUME.md, memory files) is ONE store shared by
+# # your installed agents, at <shared_stores_dir>/<encoded home>, in every folder (isolated scopes
+# # included; an isolated scope still never shares its SCOPE store). Opt-in and experimental:
+# # nothing turns it on for you. Do NOT uncomment this by
 # # hand: `python3 bin/shared_store.py global-plan` previews the switch and `enable-global`
-# # copies the old stores, verifies, keeps them, and writes this block for you (a new install with
-# # both agents gets it by default). An existing [global] table makes enable-global ask you to
+# # copies the old stores, verifies, keeps them, and writes this block for you. An existing [global] table makes enable-global ask you to
 # # set the flag yourself and rerun it.
 # shared = true
 
