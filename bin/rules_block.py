@@ -80,7 +80,7 @@ DEFAULT_MODEL = "gpt-6.2-astra"
 DEFAULT_EFFORT = "medium"
 PROFILES = {
     "build": ("gpt-6.2-sol", "medium", "writes the code (codex -p build)"),
-    "review": ("gpt-6.2-astra", "high", "refutes a change with fresh context (codex -p review)"),
+    "review": ("gpt-6.2-astra", "medium", "refutes a change with fresh context (codex -p review)"),
 }
 
 
