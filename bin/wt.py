@@ -186,10 +186,11 @@ def ask_text(number, orp):
     return "`merge #%s in %s?`" % (number, orp)
 
 
-def _why_refused(number):
+def _why_refused(number, orp=None):
     """One sentence saying why the newest yes for this PR earned no grant (the hook records it), or ''."""
     try:
-        r = merge_consent.newest_reason(number)
+        g = merge_consent.newest_grant(number)  # the yes this refusal is about, when one was recorded
+        r = merge_consent.newest_reason(number, repo=orp, session=(g or {}).get("session"))
     except Exception:
         return ""
     if not r:
@@ -205,7 +206,7 @@ def consent_refusal(number, orp):
             "already did and this still fires, the reply before it may have named another repo or "
             "PR URL, which grants nothing: ask again naming the repo.%s Do not "
             "run `wt merge` again until they answer."
-            % (number, ask_text(number, orp), number, orp, _why_refused(number)))
+            % (number, ask_text(number, orp), number, orp, _why_refused(number, orp)))
 
 
 def stale_approve_refusal(number, orp):
@@ -228,7 +229,7 @@ def null_repo_refusal(number, orp):
     return ("the user's yes for #%s names no repository (the session was not inside a "
             "git checkout and the question did not name one), so it is not accepted for %s. "
             "Ask the user again naming the repo: %s, or they can type `merge #%s in %s`.%s"
-            % (number, orp, ask_text(number, orp), number, orp, _why_refused(number)))
+            % (number, orp, ask_text(number, orp), number, orp, _why_refused(number, orp)))
 
 
 def newest_own_approve_time(comments, login):

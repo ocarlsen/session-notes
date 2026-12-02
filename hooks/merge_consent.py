@@ -78,11 +78,18 @@ _EXPLICIT = re.compile(r"^merge\s+#(\d+)(?:\s+in\s+([\w.-]+/[\w.-]+))?$", re.I)
 # What may NOT follow an affirmative first line ("yes.\n<more>"): any of these, anywhere in the rest.
 _CONDITIONAL = re.compile(r"\b(but|if|unless|until|after|before|first|once|when|instead|actually|wait|"
                           r"hold|later)\b", re.I)
+# Widened deny words for the rest of a first-line yes. Stems match as prefixes (cancel -> cancelled);
+# `PR` only as a whole word; `it` is NOT here (too common).
+_DENY = re.compile(r"\b(?:nope|nah|never\s?mind|cancel|stop|abort|scratch|undo|revert|hang\s+on|assuming|"
+                   r"provided|as\s+long\s+as|pending|except|though|however|rather|second\s+thought|merge|hmm|"
+                   r"unless)|\bPRs?\b", re.I)
+MIN_REST_WORDS = 6
 # Prompts the harness injects (a background task's notification, a message from another session or
 # agent): never a human answer. Refusing a human who types one of these is the fail-safe side.
-_INJECTED_PREFIXES = ("<task-notification>", "[SYSTEM NOTIFICATION", "Another Claude session sent a message")
-_INJECTED_CONTAINS = ("<agent-message ",)
-_HUMAN_ORIGINS = ("", "human", "user")
+# Compared case-insensitively. The peer stem is deliberately short: the harness wording is not captured here
+# (the #107 fixture reads "sent this message", the spec "sent a message"), so both must match.
+_INJECTED_PREFIXES = ("<task-notification>", "[system notification", "another claude session sent")
+_INJECTED_CONTAINS = ("<agent-message",)
 _TAIL_PUNCT = re.compile(r"[\s.!,]+$")
 _CLOSERS = "`*_\"')]>"
 TRANSCRIPT_TAIL = 8 * 1024 * 1024
@@ -202,11 +209,25 @@ def add_reason(pr, code, now, session):
         _write(path, keep[-REASONS_CAP:], "reasons")
 
 
-def newest_reason(pr, now=None):
+def newest_grant(pr, repo=None):
+    """The newest grant for `pr` (any state, used or not), restricted to `repo` when given, or None."""
+    hits = [g for g in _read(grants_path()) if g.get("pr") == pr
+            and (repo is None or (g.get("repo") or "").lower() == repo.lower())]
+    return max(hits, key=lambda g: g.get("ts") or 0) if hits else None
+
+
+def newest_reason(pr, now=None, repo=None, session=None):
     """The newest unexpired (TTL) refusal reason for `pr`, else the newest one recorded with no PR
-    (the refusal happened before a PR was known), else None."""
+    (the refusal happened before a PR was known), else None. A reason older than the newest grant
+    for that PR (and `repo`, when given) described an earlier yes and is dropped; with a `session`,
+    reasons of other sessions are dropped."""
     now = time.time() if now is None else now
     live = [r for r in _read(reasons_path(), "reasons") if now - float(r.get("ts") or 0) <= TTL]
+    if session:
+        live = [r for r in live if r.get("session") == session]
+    g = newest_grant(pr, repo)
+    if g:
+        live = [r for r in live if float(r.get("ts") or 0) >= float(g.get("ts") or 0)]
     hit = [r for r in live if r.get("pr") == pr] or [r for r in live if r.get("pr") is None]
     return max(hit, key=lambda r: r.get("ts") or 0) if hit else None
 
@@ -553,20 +574,18 @@ def resolve_repo(cwd, reply, cfg, n=None, ask_cwd=None, typed_repo=None):
 
 def injected_text(text):
     """True when the text is the wrapper of an injected prompt (see _INJECTED_PREFIXES)."""
-    t = (text or "").lstrip()
-    return t.startswith(_INJECTED_PREFIXES) or any(c in (text or "") for c in _INJECTED_CONTAINS)
+    t = (text or "").lstrip().lower()
+    return t.startswith(_INJECTED_PREFIXES) or any(c in t for c in _INJECTED_CONTAINS)
 
 
 def injected_payload(payload):
-    """True when the hook input carries a structured origin/kind field that is not a human one.
-    Default-deny: any value other than missing, empty, `human` or `user` counts as injected."""
+    """True when the hook input carries a structured origin field that is not exactly `human`: the
+    origin itself (a string), origin.kind, origin.type, or a top-level kind or source. Default-deny:
+    any value present other than the string `human` (an empty string, a list, a number) counts as injected."""
     o = payload.get("origin")
-    for v in (o.get("kind") if isinstance(o, dict) else o, payload.get("kind")):
-        if v is None:
-            continue
-        if not isinstance(v, str) or v.strip().lower() not in _HUMAN_ORIGINS:
-            return True
-    return False
+    vals = [payload.get("kind"), payload.get("source")]
+    vals += [o.get("kind"), o.get("type")] if isinstance(o, dict) else [o]
+    return any(v is not None and not (isinstance(v, str) and v.strip().lower() == "human") for v in vals)
 
 
 def first_line(prompt):
@@ -576,14 +595,16 @@ def first_line(prompt):
 
 
 def _affirm_first_line(prompt):
-    """True when the FIRST line is exactly an affirmative and the lines after it are plain: no
-    negation, no conditional or hold word, no `?`, no `#N`. Same-line text stays refused."""
+    """True when the FIRST line is exactly an affirmative and the lines after it are long-form unrelated
+    text: at least MIN_REST_WORDS words (a short follow-up is the likeliest to qualify the yes), none of the
+    negation, conditional or _DENY words, no `?`, no `#N`. Same-line text stays refused."""
     lines = (prompt or "").strip().splitlines()
     if len(lines) < 2 or _TAIL_PUNCT.sub("", lines[0].strip()).lower() not in AFFIRMATIVES:
         return False
     rest = "\n".join(lines[1:])
-    return not (_NEGATION.search(rest) or _CONDITIONAL.search(rest) or "?" in rest
-                or re.search(r"#\d+", rest))
+    return len(rest.split()) >= MIN_REST_WORDS and not (
+        _NEGATION.search(rest) or _CONDITIONAL.search(rest) or _DENY.search(rest) or "?" in rest
+        or re.search(r"#\d+", rest))
 
 
 def classify(prompt):
@@ -1288,9 +1309,32 @@ def selftest():
                                   "merge #12 <agent-message x>")):
             check("inj: text %r grants nothing" % txt[:30], pd(txt, "inj2-%d" % i_) is None)
         inf_ = {}
-        pd("yes\n<agent-message from=x>done</agent-message>", "inj3", info=inf_)
+        pd("yes\nthanks for the quick turnaround <agent-message from=x>done</agent-message>", "inj3", info=inf_)
         check("inj: an affirmative carrying an injected marker records the `injected` reason",
               (inf_.get("refused") or {}).get("code") == "injected", inf_)
+
+        check("F2: the #107 peer fixture and case variants are injected text",
+              all(injected_text(t_) for t_ in (PEER, "ANOTHER CLAUDE SESSION SENT a note", "[system notification] x",
+                                              "<TASK-NOTIFICATION>x", "fyi <agent-message>x", "fyi <Agent-Message\tid=1>")),
+              None)
+        for i_, extra in enumerate(({"origin": {"type": "peer"}}, {"source": "peer"}, {"origin": "user"},
+                                    {"origin": ""}, {"origin": {"kind": "human", "type": "task"}},
+                                    {"origin": {"kind": "agent"}})):
+            check("F2: origin shape %r grants nothing" % (extra,), pd("yes", "inj4-%d" % i_, extra) is None)
+        check("F2 (control): origin.type human and source human grant",
+              (pd("yes", "inj5", {"origin": {"kind": "human", "type": "human"}, "source": "human"}) or {}).get("pr") == 12)
+
+        # F1: a first-line yes followed by a retraction, condition or short follow-up
+        PAD = "thanks for the quick turnaround here, "
+        for i_, ph in enumerate(("nevermind", "nope", "nah, cancel that", "stop", "scratch that", "hang on",
+                                 "assuming Dana signed off", "as long as the tests pass", "provided the rebase is done",
+                                 "pending legal", "except the docs change", "cancelled", "hmm", "though", "however",
+                                 "rather not", "second thought", "undo it please", "revert that", "abort", "merge it",
+                                 "the PR is wrong", "never mind", "unless CI is red")):
+            check("F1: short %r after yes is refused" % ph, pd("yes\n" + ph, "f1s-%d" % i_) is None)
+            check("F1: long rest carrying %r after yes is refused" % ph, pd("yes\n" + PAD + ph, "f1l-%d" % i_) is None)
+        check("F1 (control): the same padding without a deny word grants",
+              (pd("yes\n" + PAD + "and see you next week", "f1c") or {}).get("pr") == 12)
 
         # 2. typed `merge #N in owner/repo` (#158)
         transcript("Reviewed.\n\nAnything else?")
@@ -1328,7 +1372,9 @@ def selftest():
         g_ = pd("yes.\nok I want a standing rule to make feature branches for each change.", "fl0")
         check("first line: `yes.` plus a plain instruction grants, and stores ONLY the first line",
               g_ and g_["pr"] == 12 and g_["prompt"] == "yes.", g_)
-        check("first line: `Go!` plus a plain line grants", (pd("Go!\nthanks, carry on", "fl0b") or {}).get("pr") == 12)
+        check("first line: `Go!` plus a long plain line grants",
+              (pd("Go!\nthanks for the quick turnaround on all of this", "fl0b") or {}).get("pr") == 12)
+        check("first line: a short plain rest (under 6 words) is refused", pd("Go!\nthanks, carry on", "fl0c") is None)
         for i_, txt in enumerate(("yes.\nbut fix the nit first", "yes\nafter CI", "yes\nonce #86 lands",
                                   "yes\nis CI green?", "yes\nno wait", "yes, fold it", "yes and yes", "\\yes",
                                   "yes\nunless it is red", "yes\nuntil then hold", "yes\nwhen it passes",
@@ -1356,9 +1402,9 @@ def selftest():
               why("yes", "rs1b", warm=False)[0] is None and why("yes", "rs1c")[0] is None)
         claude_tp(asst_at("Approved. merge #91?"), user_("<task-notification>x</task-notification>", "task-notification"))
         check("reason: a yes after a merge ask, voided by an injected entry, records the reason",
-              why("yes\n<agent-message x>", "rs1d")[0] == "injected")
+              why("yes\nthanks for the quick turnaround <agent-message x>", "rs1d")[0] == "injected")
         transcript("Approved. merge #91?")
-        check("reason: injected", why("yes\n<agent-message x>", "rs2")[0] == "injected")
+        check("reason: injected", why("yes\nthanks for the quick turnaround <agent-message x>", "rs2")[0] == "injected")
         check("reason: no transcript, nothing to tie the yes to a merge: nothing recorded", why("yes", "rs3", ptp=False)[0] is None)
         with open(tp, "w") as fh:
             for e in (asst_at("Approved. merge #91?"), user_("no, rebase first")):
@@ -1379,6 +1425,21 @@ def selftest():
               rs_ and rs_["code"] == "repo_unresolved" and rs_["pr"] == 91 and rs_["session"] == "rs7", rs_)
         check("newest_reason: the newest PR-less reason answers for a PR with none of its own",
               (newest_reason(555, T0 + 10) or {}).get("code") == "ask_not_single", newest_reason(555, T0 + 10))
+        # F3: a reason older than the newest grant for that PR and repo, or from another session, is not shown
+        add_reason(77, "first_prompt", 100.0, "sA")
+        add_grant({"repo": "example/proj", "pr": 77, "ts": 200.0, "session": "sA", "used": False}, 200.0)
+        check("F3: a reason older than the newest grant for that PR and repo is dropped",
+              (newest_reason(77, 300.0, "example/proj") or {}).get("session") != "sA"
+              and (newest_reason(77, 300.0) or {}).get("session") != "sA")
+        add_reason(77, "repo_conflict", 250.0, "sA")
+        add_reason(77, "no_reply", 260.0, "sB")
+        check("F3 (control): a reason newer than the grant shows; the newest wins without a session",
+              (newest_reason(77, 300.0, "example/proj") or {}).get("code") == "no_reply")
+        check("F3: with a session, other sessions' reasons are dropped",
+              (newest_reason(77, 300.0, "example/proj", "sA") or {}).get("code") == "repo_conflict"
+              and newest_reason(77, 300.0, "example/proj", "sC") is None)
+        check("F3: a grant for another repo does not drop the reason",
+              (newest_reason(77, 300.0, "other/repo") or {}).get("code") == "no_reply")
         check("newest_reason: expires after the TTL", newest_reason(91, T0 + TTL + 100) is None)
         raw_ = open(reasons_path()).read()
         check("reasons never hold the prompt text", "rebase first" not in raw_ and "agent-message" not in raw_
