@@ -28,7 +28,10 @@ merges. Do not start a review with failing checks.
 python3 $SESSION_NOTES/bin/review.py prepare <PR>
 ```
 
-It prints the prompt path, the head sha and the review round. The prompt has the test-edit check
+Its first output line is `reviewer: tier=<docs|small|large> model=<m> effort=<e> (agent=<a>)`,
+followed by `reason: ...`: `prepare` picked the reviewer tier from the PR's file list and the
+`[models]` config. Use exactly that model and effort in Step 3; do not choose a reviewer yourself.
+It then prints the prompt path, the head sha and the review round. The prompt has the test-edit check
 output first, then the contract, the reviewer's instructions, the PR title and body as the spec,
 the repo path and sha, and the diff.
 
@@ -45,9 +48,9 @@ round. `post CHANGES` prints the same stop line when it brings the CHANGES count
 
 ## Step 3: spawn the reviewer
 
-Read the config with `python3 $SESSION_NOTES/bin/notes_config.py` (it prints JSON; the key is
-`review.model`). Use the Agent tool with `model` set to that value when it is non-empty; when it is empty, use the strongest model available to you. Set `effort` explicitly to
-`high` on the call. The prompt is one instruction: read the whole
+Use the Agent tool with `model` and `effort` set explicitly to the `model=` and `effort=` values
+of the `reviewer:` line `prepare` printed (never a model of your own choosing, never the default
+effort). The prompt is one instruction: read the whole
 prompt file, giving its path (real prompts are too large to paste), and follow it. Add nothing
 else: no summary of the change, no "this looks done", no builder transcript.
 
@@ -60,6 +63,10 @@ Write the reviewer's reply, verbatim, to a file. Its last line is `VERDICT: APPR
 python3 $SESSION_NOTES/bin/review.py post <PR> <APPROVE|CHANGES> --body-file <file>
 ```
 
+Before posting, make sure the findings section names the tier and model the review ran on (for
+example a first findings line `Reviewer: tier=large model=fable effort=medium`; add it above the
+reviewer's reply if it is missing, but leave the reviewer's own text and its final `VERDICT:` line
+untouched). The comment's first line, `Review verdict: ...`, is written by `post` and never changes.
 Post only the verdict the reviewer returned, never one of your own. `post` refuses when the PR head
 moved since `prepare` (run `prepare` again and review the new head), when `prepare` was never run,
 when the body is empty, or when the body's final line disagrees with the verdict. Add `--dry-run`
