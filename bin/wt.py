@@ -509,13 +509,25 @@ def build_shim(script, repo):
             "exit 0\n") % (HOOK_MARKER, script, shlex.quote(script), shlex.quote(shlex.quote(repo)))
 
 
+def custom_hooks_path(main):
+    """The repo's core.hooksPath value, or None when unset or empty."""
+    r = git(main, "config", "--get", "core.hooksPath", check=False)
+    if r.returncode == 0 and r.stdout.strip():
+        return r.stdout.strip()
+    return None
+
+
+def own_hooks_message(main, hooks_path):
+    return ("%s manages its own hooks via core.hooksPath=%s; the session-notes pre-commit was "
+            "not installed" % (main, hooks_path))
+
+
 def install_hooks(repo=None, out=sys.stdout, dry_run=False):
     main, common = repo_main(repo)
     say = (lambda m: print(("would: " if dry_run else "") + m, file=out))
-    r = git(main, "config", "--get", "core.hooksPath", check=False)
-    if r.returncode == 0 and r.stdout.strip():
-        print("%s manages its own hooks via core.hooksPath=%s; the session-notes pre-commit was "
-              "not installed" % (main, r.stdout.strip()), file=out)
+    hp = custom_hooks_path(main)
+    if hp:
+        print(own_hooks_message(main, hp), file=out)
         return 0
     script = hook_script()
     if not os.path.isfile(script):
@@ -608,10 +620,9 @@ def cmd_new(args, cfg):
                 print("warning: pre-commit hook not installed: %s" % getattr(exc, "msg", exc),
                       file=sys.stderr)
         else:
-            hp = git(main, "config", "--get", "core.hooksPath", check=False)
-            if hp.returncode == 0 and hp.stdout.strip():
-                print("%s manages its own hooks via core.hooksPath=%s; the session-notes "
-                      "pre-commit was not installed" % (main, hp.stdout.strip()), file=sys.stderr)
+            hp = custom_hooks_path(main)
+            if hp:
+                print(own_hooks_message(main, hp), file=sys.stderr)
             else:
                 print("pre-commit hook not installed (set [wt] pre_commit = true in the config, "
                       "or run wt.py install-hooks)", file=sys.stderr)
