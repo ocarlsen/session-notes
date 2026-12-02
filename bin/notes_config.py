@@ -26,8 +26,9 @@ moved by codex mode, keeps tmux-wide state every agent must agree on (the bus
 mailbox, bcast's log, pane state, the pane registry).
 
 Python 3.11+ ships tomllib; on older interpreters (macOS still ships 3.9) a
-small parser below handles the subset the example config uses: tables,
-arrays of tables, strings, integers, booleans and flat arrays. A config that
+small parser below handles the subset the example config uses: tables (dotted headers such as
+[models.claude.reviewer_large] included), arrays of tables, strings, integers, booleans and
+flat arrays. A config that
 uses anything fancier fails loudly instead of being half-read.
 
     python3 notes_config.py            # print the resolved config as JSON
@@ -55,6 +56,7 @@ def encode_project_dir(path):
 
 
 AGENTS = ("claude", "codex")
+EFFORTS = ("low", "medium", "high", "xhigh")   # the effort levels a [models] entry may name
 
 
 # The agent-neutral runtime state home. Fixed on purpose: no $XDG_STATE_HOME or other lookup,
@@ -126,6 +128,11 @@ DEFAULTS = {
         # normal; an unreadable one is an error. Empty = no addendum.
         "local": "~/.config/session-notes/rules.local.md",
     },
+    "workflow": {
+        # Opt-in workflow pack (rules/workflow.md + rules/review-contract.md). Off = only
+        # rules/core.md loads as always-on rules.
+        "enabled": False,
+    },
     "budgets": {
         # Boot-prefix budgets, in bytes, checked by boot_budget.py.
         "global_index_bytes": 45000,
@@ -149,6 +156,16 @@ DEFAULTS = {
         "size_cap_kb": 1024,
         # Private terms file for public repos (format: tests/leak_scan.py docstring).
         "leak_terms": "~/.config/session-notes/leak-terms.txt",
+        # Install the session-notes pre-commit hook when `wt new` cuts a worktree. Off by
+        # default; `wt.py install-hooks` installs it explicitly either way.
+        "pre_commit": False,
+    },
+    # bin/memory_index_lint.py: caps on a MEMORY.md index line.
+    "memory": {
+        # Max characters in an index line's hook (the text after the separator): for a
+        # feedback_*.md entry / for every other entry.
+        "index_feedback_cap": 110,
+        "index_other_cap": 80,
     },
     # hooks/checkout_guard.py: refuse edits to tracked files on the default branch of a
     # main checkout, raw `gh pr merge`, and destructive git on a dirty tree.
@@ -180,6 +197,32 @@ DEFAULTS = {
     "review": {
         # Extra fnmatch globs for files the test-edit check treats as tests/fixtures/guards.
         "test_globs": [],
+        # DEPRECATED aliases (one release): a non-empty value overrides the model of
+        # models.claude.reviewer_large (`model`) / models.codex.reviewer_large (`codex_model`).
+        "model": "",
+        "codex_model": "",
+        # A PR with this many changed lines or more (or any risky path) gets the large tier.
+        "large_min_lines": 80,
+    },
+    # Which model and effort each role runs on, per agent (docs/tools.md, review section).
+    # bin/review.py prepare picks the reviewer tier and prints the model and effort for it.
+    # Effort is medium for every role and tier by default. `reviewer_large` is also set by the
+    # deprecated [review] model / codex_model keys (see _resolve).
+    "models": {
+        "claude": {
+            "session": {"model": "opus", "effort": "medium"},
+            "builder": {"model": "sonnet", "effort": "medium"},
+            "reviewer_docs": {"model": "sonnet", "effort": "medium"},
+            "reviewer_small": {"model": "opus", "effort": "medium"},
+            "reviewer_large": {"model": "fable", "effort": "medium"},
+        },
+        "codex": {
+            "session": {"model": "gpt-6.2-astra", "effort": "medium"},
+            "builder": {"model": "gpt-6.2-sol", "effort": "medium"},
+            "reviewer_docs": {"model": "gpt-6.2-sol", "effort": "medium"},
+            "reviewer_small": {"model": "gpt-6.2-astra", "effort": "medium"},
+            "reviewer_large": {"model": "gpt-6.2-astra", "effort": "medium"},
+        },
     },
     # Each scope is a project folder with its own memory store. `store` may be
     # empty, meaning ~/.claude/projects/<encoded root>/memory. `shared_store = true` opts the
@@ -197,7 +240,7 @@ class ConfigError(ValueError):
 
 # ---------------------------------------------------------------- mini TOML
 _KEY = r"[A-Za-z0-9_-]+"
-_TABLE_RE = re.compile(r"^\[(%s)\]$" % _KEY)
+_TABLE_RE = re.compile(r"^\[(%s(?:\.%s)*)\]$" % (_KEY, _KEY))
 _ARRAY_TABLE_RE = re.compile(r"^\[\[(%s)\]\]$" % _KEY)
 _PAIR_RE = re.compile(r"^(%s)\s*=\s*(.+)$" % _KEY)
 
@@ -263,23 +306,43 @@ def parse_toml(text):
             return _tomllib.loads(text)
         except _tomllib.TOMLDecodeError as exc:
             raise ConfigError(str(exc)) from None
+    return _parse_mini(text)
+
+
+def _parse_mini(text):
+    """The subset parser (always used below Python 3.11; selftests call it directly)."""
     root, cur = {}, None
     cur = root
+    defined = set()   # table headers written so far: tomllib refuses a repeat, so does this
+    arrays = set()    # keys created by a [[x]] header: only those may take another [[x]]
     for n, raw in enumerate(text.splitlines(), 1):
         line = _strip_comment(raw)
         if not line:
             continue
         m = _ARRAY_TABLE_RE.match(line)
         if m:
+            name = m.group(1)
+            if name in root and name not in arrays:
+                raise ConfigError("line %d: [[%s]] clashes with an existing value" % (n, name))
+            arrays.add(name)
             cur = {}
-            root.setdefault(m.group(1), []).append(cur)
+            root.setdefault(name, []).append(cur)
             continue
         m = _TABLE_RE.match(line)
         if m:
-            cur = root.setdefault(m.group(1), {})
+            if m.group(1) in defined:
+                raise ConfigError("line %d: table [%s] is defined twice" % (n, m.group(1)))
+            defined.add(m.group(1))
+            cur = root
+            for part in m.group(1).split("."):
+                cur = cur.setdefault(part, {})
+                if not isinstance(cur, dict):
+                    raise ConfigError("line %d: table %s clashes with a value" % (n, m.group(1)))
             continue
         m = _PAIR_RE.match(line)
         if m:
+            if m.group(1) in cur:
+                raise ConfigError("line %d: key %r is defined twice" % (n, m.group(1)))
             cur[m.group(1)] = _scalar(m.group(2), n)
             continue
         raise ConfigError("line %d: cannot parse %r" % (n, raw))
@@ -480,11 +543,34 @@ def _resolve(cfg, base=None, env=None):
     w = cfg["wt"]
     if type(w["size_cap_kb"]) is not int or w["size_cap_kb"] <= 0:
         raise ConfigError("wt.size_cap_kb must be a positive integer, got %r" % (w["size_cap_kb"],))
+    for k in ("index_feedback_cap", "index_other_cap"):
+        v = cfg["memory"][k]
+        if type(v) is not int or v <= 0:
+            raise ConfigError("memory.%s must be a positive integer, got %r" % (k, v))
     if not all(isinstance(x, str) and x.strip() for x in w["public_repos"]):
         raise ConfigError("wt.public_repos must be a list of path strings")
     tg = cfg["review"]["test_globs"]
     if not isinstance(tg, list) or not all(isinstance(x, str) and x.strip() for x in tg):
         raise ConfigError("review.test_globs must be a list of glob strings, got %r" % (tg,))
+    for k in ("model", "codex_model"):
+        cfg["review"][k] = cfg["review"][k].strip()   # _merge already enforced the type
+    lm = cfg["review"]["large_min_lines"]
+    if type(lm) is not int or lm <= 0:
+        raise ConfigError("review.large_min_lines must be a positive integer, got %r" % (lm,))
+    for agent, table in cfg["models"].items():
+        for role, mt in table.items():
+            where = "models.%s.%s" % (agent, role)
+            mt["model"] = mt["model"].strip()
+            if not mt["model"]:
+                raise ConfigError("%s.model must not be empty, got %r" % (where, mt["model"]))
+            mt["effort"] = mt["effort"].strip()
+            if mt["effort"] not in EFFORTS:
+                raise ConfigError("%s.effort must be one of %s, got %r"
+                                  % (where, "/".join(EFFORTS), mt["effort"]))
+    # The deprecated [review] aliases: a non-empty value is the reviewer_large model.
+    for agent, key in (("claude", "model"), ("codex", "codex_model")):
+        if cfg["review"][key]:
+            cfg["models"][agent]["reviewer_large"]["model"] = cfg["review"][key]
     w["root"] = _abs(w["root"], base) if w["root"].strip() else ""
     w["public_repos"] = [_abs(x, base) for x in w["public_repos"]]
     w["leak_terms"] = _abs(w["leak_terms"], base)
@@ -906,6 +992,32 @@ store = "/tmp/beta-store"
             check("wt.size_cap_kb 0 refused", False)
         except ConfigError:
             check("wt.size_cap_kb 0 refused", True)
+    # [wt].pre_commit and [memory] caps: defaults, kept values, bad values named.
+    with tempfile.TemporaryDirectory() as d:
+        f = os.path.join(d, "m.toml")
+        dflt = load(os.path.join(d, "none.toml"))
+        check("wt.pre_commit defaults off", dflt["wt"]["pre_commit"] is False)
+        check("memory caps default to 110 and 80",
+              dflt["memory"]["index_feedback_cap"] == 110 and dflt["memory"]["index_other_cap"] == 80)
+        with open(f, "w") as fh:
+            fh.write("[wt]\npre_commit = true\n[memory]\nindex_feedback_cap = 5\nindex_other_cap = 6\n")
+        got = load(f)
+        check("wt.pre_commit and memory caps kept",
+              got["wt"]["pre_commit"] is True and got["memory"]["index_feedback_cap"] == 5
+              and got["memory"]["index_other_cap"] == 6)
+        for body, key in (('[wt]\npre_commit = "yes"\n', "wt.pre_commit"),
+                          ('[wt]\npre_commit = 1\n', "wt.pre_commit"),
+                          ('[memory]\nindex_feedback_cap = 0\n', "memory.index_feedback_cap"),
+                          ('[memory]\nindex_other_cap = -3\n', "memory.index_other_cap"),
+                          ('[memory]\nindex_other_cap = true\n', "memory.index_other_cap"),
+                          ('[memory]\nindex_feedback_cap = "9"\n', "memory.index_feedback_cap")):
+            with open(f, "w") as fh:
+                fh.write(body)
+            try:
+                load(f)
+                check("%s bad value refused" % key, False)
+            except ConfigError as exc:
+                check("%s bad value refused: %s" % (key, body.split("\n")[1]), key in str(exc))
     # [checkout_guard] defaults and validation.
     with tempfile.TemporaryDirectory() as d:
         f = os.path.join(d, "g.toml")
@@ -969,6 +1081,140 @@ store = "/tmp/beta-store"
             check("review.test_globs non-list refused", False)
         except ConfigError as exc:
             check("review.test_globs non-list refused", "review.test_globs" in str(exc))
+    # [workflow].enabled and [review].model / codex_model: defaults, kept values, bad types named.
+    with tempfile.TemporaryDirectory() as d:
+        f = os.path.join(d, "w.toml")
+        dflt = load(os.path.join(d, "none.toml"))
+        check("workflow.enabled defaults off", dflt["workflow"]["enabled"] is False)
+        check("review.model and codex_model default empty",
+              dflt["review"]["model"] == "" and dflt["review"]["codex_model"] == "")
+        with open(f, "w") as fh:
+            fh.write('[workflow]\nenabled = true\n[review]\nmodel = " big "\ncodex_model = "cx"\n')
+        got = load(f)
+        check("workflow.enabled true kept", got["workflow"]["enabled"] is True)
+        check("review.model and codex_model kept (trimmed)",
+              got["review"]["model"] == "big" and got["review"]["codex_model"] == "cx")
+        for body, key in (('[workflow]\nenabled = "yes"\n', "workflow.enabled"),
+                          ('[workflow]\nenabled = 1\n', "workflow.enabled"),
+                          ('[review]\nmodel = 3\n', "review.model"),
+                          ('[review]\ncodex_model = true\n', "review.codex_model")):
+            with open(f, "w") as fh:
+                fh.write(body)
+            try:
+                load(f)
+                check("%s bad value refused" % key, False)
+            except ConfigError as exc:
+                check("%s bad value refused: %s" % (key, body.split("\n")[1]), key in str(exc))
+    # [models] and [review].large_min_lines: defaults, overrides, the deprecated aliases, refusals.
+    with tempfile.TemporaryDirectory() as d:
+        f = os.path.join(d, "m.toml")
+        dflt = load(os.path.join(d, "none.toml"))
+        mc, mx = dflt["models"]["claude"], dflt["models"]["codex"]
+        check("models claude defaults",
+              [(r, mc[r]["model"]) for r in sorted(mc)] == [
+                  ("builder", "sonnet"), ("reviewer_docs", "sonnet"), ("reviewer_large", "fable"),
+                  ("reviewer_small", "opus"), ("session", "opus")])
+        check("models codex defaults",
+              [(r, mx[r]["model"]) for r in sorted(mx)] == [
+                  ("builder", "gpt-6.2-sol"), ("reviewer_docs", "gpt-6.2-sol"),
+                  ("reviewer_large", "gpt-6.2-astra"), ("reviewer_small", "gpt-6.2-astra"),
+                  ("session", "gpt-6.2-astra")])
+        check("models: effort is medium for every role and tier, both agents",
+              all(t[r]["effort"] == "medium" for t in (mc, mx) for r in t))
+        check("review.large_min_lines defaults to 80", dflt["review"]["large_min_lines"] == 80)
+        with open(f, "w") as fh:
+            fh.write('[models.claude.reviewer_small]\nmodel = " haiku "\neffort = "high"\n'
+                     '[models.codex.session]\neffort = "xhigh"\n[review]\nlarge_min_lines = 40\n')
+        got = load(f)["models"]
+        check("models override: model trimmed, effort kept",
+              got["claude"]["reviewer_small"] == {"model": "haiku", "effort": "high"})
+        check("models override leaves siblings and the other agent alone",
+              got["claude"]["reviewer_docs"]["model"] == "sonnet"
+              and got["codex"]["session"] == {"model": "gpt-6.2-astra", "effort": "xhigh"})
+        check("review.large_min_lines override", load(f)["review"]["large_min_lines"] == 40)
+        with open(f, "w") as fh:
+            fh.write('[review]\nmodel = " m1 "\ncodex_model = "c1"\n')
+        got = load(f)["models"]
+        check("deprecated [review] model / codex_model override reviewer_large's model",
+              got["claude"]["reviewer_large"] == {"model": "m1", "effort": "medium"}
+              and got["codex"]["reviewer_large"] == {"model": "c1", "effort": "medium"})
+        with open(f, "w") as fh:
+            fh.write('[models.claude.reviewer_large]\nmodel = "x"\neffort = "high"\n'
+                     '[review]\nmodel = "m2"\n')
+        got = load(f)["models"]["claude"]["reviewer_large"]
+        check("the alias wins over [models] for the model only, effort kept",
+              got == {"model": "m2", "effort": "high"})
+        for body, key in (
+                ('[models.claude.reviewer_huge]\nmodel = "x"\n', "models.claude.reviewer_huge"),
+                ('[models.gemini.session]\nmodel = "x"\n', "models.gemini"),
+                ('[models.claude.session]\nspeed = "x"\n', "models.claude.session.speed"),
+                ('[models.claude.session]\nmodel = ""\n', "models.claude.session.model"),
+                ('[models.claude.session]\nmodel = "  "\n', "models.claude.session.model"),
+                ('[models.codex.builder]\nmodel = 3\n', "models.codex.builder.model"),
+                ('[models.codex.builder]\neffort = "max"\n', "models.codex.builder.effort"),
+                ('[models.codex.builder]\neffort = ""\n', "models.codex.builder.effort"),
+                ('[models.claude]\nsession = "opus"\n', "models.claude.session"),
+                ('[review]\nlarge_min_lines = 0\n', "review.large_min_lines"),
+                ('[review]\nlarge_min_lines = -5\n', "review.large_min_lines"),
+                ('[review]\nlarge_min_lines = "80"\n', "review.large_min_lines")):
+            with open(f, "w") as fh:
+                fh.write(body)
+            try:
+                load(f)
+                check("refused: %s" % body.replace("\n", " "), False)
+            except ConfigError as exc:
+                check("refused: %s" % body.replace("\n", " "), key in str(exc), str(exc))
+    # The subset parser itself (the only one on Python < 3.11): dotted table headers.
+    got = _parse_mini('[a.b.c]\nx = 1\n[a.b]\ny = "z"\n[a.d]\nw = true\n')
+    check("mini parser: dotted table headers nest",
+          got == {"a": {"b": {"c": {"x": 1}, "y": "z"}, "d": {"w": True}}}, got)
+    try:
+        _parse_mini('[a]\nb = 1\n[a.b]\nx = 1\n')
+        check("mini parser: a dotted header over a plain value refused", False)
+    except ConfigError as exc:
+        check("mini parser: a dotted header over a plain value refused", "a.b" in str(exc))
+    # tomllib parity: a repeated table header or key is refused; an implicit parent may be
+    # written later, once.
+    check("mini parser: a parent table after its child is accepted",
+          _parse_mini('[a.b]\nx = 1\n[a]\ny = 2\n') == {"a": {"b": {"x": 1}, "y": 2}})
+    for bad in ('[a]\nx = 1\n[a]\ny = 2\n', '[a.b]\nx = 1\n[a.b]\ny = 2\n',
+                '[review]\nm = 1\n[models.c.d]\ny = 2\n[review]\nl = 3\n',
+                '[a]\nx = 1\nx = 2\n', '[a.b]\nx = 1\n[a]\nb = 2\n'):
+        try:
+            _parse_mini(bad)
+            check("mini parser: duplicate refused %r" % bad, False)
+        except ConfigError as exc:
+            check("mini parser: duplicate refused %r" % bad,
+                  "twice" in str(exc) or "clashes" in str(exc) or "defined" in str(exc), exc)
+    for bad in ('scopes = []\n[[scopes]]\nx = 1\n', '[scopes]\nx = 1\n[[scopes]]\ny = 2\n'):
+        try:
+            _parse_mini(bad)
+            check("mini parser: [[x]] over an existing value refused %r" % bad, False)
+        except ConfigError as exc:
+            check("mini parser: [[x]] over an existing value refused %r" % bad,
+                  "[[scopes]]" in str(exc) and "line" in str(exc), exc)
+    check("mini parser: a repeated [[x]] still appends",
+          _parse_mini('[[s]]\na = 1\n[[s]]\na = 2\n') == {"s": [{"a": 1}, {"a": 2}]})
+    if _tomllib is not None:
+        for good in ('[a.b.c]\nx = 1\n[a.b]\ny = "z"\n[a.d]\nw = true\n',
+                     '[a.b]\nx = 1\n[a]\ny = 2\n'):
+            check("mini parser agrees with tomllib on %r" % good,
+                  _parse_mini(good) == _tomllib.loads(good))
+        for bad in ('[a]\nx = 1\n[a]\ny = 2\n', '[a.b]\nx = 1\n[a.b]\ny = 2\n',
+                    '[a]\nx = 1\nx = 2\n', '[a.b]\nx = 1\n[a]\nb = 2\n',
+                    'scopes = []\n[[scopes]]\nx = 1\n',
+                    '[scopes]\nx = 1\n[[scopes]]\ny = 2\n'):
+            try:
+                _tomllib.loads(bad)
+                check("tomllib refuses %r (premise of the parity cases)" % bad, False)
+            except _tomllib.TOMLDecodeError:
+                check("tomllib refuses %r (premise of the parity cases)" % bad, True)
+    for bad in ('[a..b]\n', '[.a]\n', '[a.]\n'):
+        try:
+            _parse_mini(bad)
+            check("mini parser: malformed header refused %r" % bad, False)
+        except ConfigError:
+            check("mini parser: malformed header refused %r" % bad, True)
     # shared_store: default off, one resolver for both agents, refused where it would leak.
     with tempfile.TemporaryDirectory() as d:
         f = os.path.join(d, "s.toml")

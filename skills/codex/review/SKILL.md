@@ -22,17 +22,19 @@ be an older version without the Codex code. If neither works, stop and say so.
 1. Read `$SESSION_NOTES/skills/codex/ADAPTER.md`: the Codex substitutions.
 2. Read `$SESSION_NOTES/skills/review/SKILL.md` in full, and follow it with every substitution
    from the adapter applied. In particular:
-   - Step 3 (the reviewer): spawn a native `spawn_agent` child with the model set explicitly to
-     `gpt-6.2-astra` (the reviewer row of `rules/core.md`) and the reasoning effort set explicitly
-     to HIGH on the call: a child defaults to effort LOW, and a review at LOW is not a review.
+   - Step 3 (the reviewer): spawn a native `spawn_agent` child with the model and reasoning
+     effort taken from the `reviewer: tier=... model=<m> effort=<e> (agent=codex)` line that
+     `review.py prepare` printed (never a model of your own choosing; a child defaults to effort
+     LOW, and a review at LOW is not a review, so set it explicitly).
      The child's prompt is one instruction: read the whole prompt file, giving its path (real
      prompts are too large to paste), and follow it; add nothing else. The call, as confirmed
-     by a live run in the Codex CLI: `model: "gpt-6.2-astra"`, `reasoning_effort: "high"`,
+     by a live run in the Codex CLI: `model: "<m>"`, `reasoning_effort: "<e>"`,
      `fork_turns: "none"` (the child starts with fresh context, never a fork of this one),
      a short `task_name`, and the one instruction as `message`. If the tool's schema differs,
      follow the schema and keep those three settings. Alternative:
-     `codex --no-daemon exec -m gpt-6.2-astra ...` with the prompt file on stdin (`--no-daemon`
+     `codex --no-daemon exec -m <m> -c 'model_reasoning_effort="<e>"' ...` with the prompt file on stdin (`--no-daemon`
      goes before `exec`), and its final message is the reply.
+   - The findings section of the verdict names the tier and model (Step 4 of the shared skill).
    - Every `review.py` call keeps `SESSION_NOTES_AGENT=codex` in front, like the other helpers.
    - If `review.py` fails, stop and report the error. Never patch it, wrap it in a copy, or
      run a modified version from `/tmp` or anywhere else.

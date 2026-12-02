@@ -23,9 +23,10 @@ which side it is on:
 | boot load | `@import` in CLAUDE.md | the SessionStart hook |
 | instruction files | CLAUDE.md | AGENTS.md |
 
-**Shared store (opt-in).** A scope with `shared_store = true` has one project store for both
+**Shared store (opt-in, experimental).** Not yet proven in daily use; the default is two
+separate stores. A scope with `shared_store = true` has one project store for both
 agents, at `~/.local/share/session-notes/stores/<encoded root>` (`paths.shared_stores_dir`), so a
-fact either agent saves is in the other's next session. The Codex side needs nothing else: the
+fact either agent saves is meant to reach the other's next session. The Codex side needs nothing else: the
 SessionStart hook, `codex_save.py` and `boot_budget.py --agent codex` all read the resolved store.
 `codex_save.py` accepts that root (and still refuses any other path outside the Codex home). The
 Claude side needs `autoMemoryDirectory` in the scope's `.claude/settings.local.json`:
@@ -85,8 +86,9 @@ It asks `[y/N]` before each step:
    install so an older install gets the newer sections too. It holds
    [`AGENTS.snippet.md`](../AGENTS.snippet.md) (only `$reflect` writes the store;
    without it a "remember this" turn makes Codex write memory files by hand before
-   any skill loads), the standing rules `rules/core.md` and
-   `rules/review-contract.md`, and an optional private addendum (config key
+   any skill loads), the standing rules `rules/core.md`
+   (plus `rules/workflow.md` and `rules/review-contract.md` when `[workflow] enabled` is
+   true), and an optional private addendum (config key
    `rules.local`). The same step sets a default model and effort in `config.toml`
    only where unset, and offers `build` and `review` profiles (`codex -p build`).
 6. Add two lines to `~/.codex/rules/default.rules` that approve exactly one

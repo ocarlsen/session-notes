@@ -1,6 +1,6 @@
 ---
 name: reflect
-description: "End-of-session reflection for Codex: checks for uncommitted work, reviews the session, and writes durable learnings to the session-notes Codex memory store (~/.codex/session-notes) and its RESUME note, never to ~/.claude. Use when the user says $reflect, 'reflect', 'save what we learned', or '$reflect consolidate' for a deep pass. Offer it once when a session is wrapping up ('thanks', 'done for now', 'that's all')."
+description: "End-of-session reflection for Codex: reviews the session (with the workflow pack on, it first checks for uncommitted work), and writes durable learnings to the session-notes Codex memory store (~/.codex/session-notes) and its RESUME note, never to ~/.claude. Use when the user says $reflect, 'reflect', 'save what we learned', or '$reflect consolidate' for a deep pass. Offer it once when a session is wrapping up ('thanks', 'done for now', 'that's all')."
 ---
 
 # $reflect (Codex)
@@ -32,6 +32,9 @@ Codex-specific points that matter most here:
   memory file, index line and RESUME change, then run `python3 $SESSION_NOTES/bin/codex_save.py
   commit` once, as a command on its own with exactly that text. Commit takes and releases the
   reflect lock itself, so skip the skill's own acquire (Step 5) and release (Step 8).
+- Steps 0, 0b and Step 8's exit-readiness line run only when `workflow.enabled` is true in the
+  config JSON (`SESSION_NOTES_AGENT=codex python3 $SESSION_NOTES/bin/notes_config.py`); otherwise
+  skip them, as the skill's Conventions say.
 - Nothing under `~/.claude` is read or written. If a step seems to need it, skip that step and
   say so in one line.
 - Step 5b's live-context line runs as `SESSION_NOTES_AGENT=codex python3 $SESSION_NOTES/bin/live.py

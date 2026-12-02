@@ -13,6 +13,9 @@ here, never restated.
         fix-round limit allows or the limit is already passed. From round 2 on it also runs the
         test-edit check on the range since the last reviewed head (the sha in the newest own
         verdict comment at another sha; no own verdict, no section) and names that comment.
+        It first prints one parseable line, `reviewer: tier=<docs|small|large> model=<m>
+        effort=<e> (agent=<claude|codex>)`, and a `reason:` line saying which rule picked the tier
+        (see TIERS below); the review skills run the reviewer on exactly that model and effort.
     review.py post <PR> APPROVE|CHANGES --body-file FILE [--dry-run]
         Post the reviewer's reply as the verdict comment: first line
         `Review verdict: <V> <head sha>`, then the body. Refuses when the PR head moved since
@@ -22,6 +25,15 @@ here, never restated.
         account's CHANGES verdicts past the fix-round limit prints a stop-and-report line.
         --dry-run prints the comment and posts nothing.
     review.py --selftest
+
+TIERS. The tier is computed from the PR's FILE LIST (`gh pr view --json files`), never from
+diff text, and models and efforts come from config `[models]`:
+    docs   every changed file is prose (PROSE_EXT) or a docs/ image, and none is risky
+    small  code under `[review].large_min_lines` changed lines (default 80), no risky path
+    large  that many lines or more, OR any RISKY path (one list, RISKY_*, below), OR anything
+           unmeasurable or odd (no file list, a truncated list, a list that disagrees with the
+           diff's own headers, a binary or rename-only code file): review is never skipped.
+Lines count only non-prose files.
 
 The comment is posted with the token from `[wt].token_command` (the account whose verdicts
 `wt merge` trusts). The test-edit check's extra globs come from `[review].test_globs`.
@@ -34,6 +46,7 @@ verdict word, unknown flag); 3 token command failed; 4 the PR head moved since p
 import argparse
 import json
 import os
+import posixpath
 import re
 import subprocess
 import sys
@@ -49,6 +62,7 @@ import wt  # noqa: E402
 CONTRACT = os.path.join(os.path.dirname(HERE), "rules", "review-contract.md")
 BINDIR = HERE                # where on_verdict_posted looks for live.py
 DIFF_INLINE_CAP = 200 * 1024
+LIST_CAP = 100               # gh returns at most this many files; a full list may be truncated
 FIX_ROUND_LIMIT = 2          # the contract allows at most this many fix rounds
 _BODY_VERDICT = re.compile(r"^VERDICT: (%s|%s)$" % (wt.APPROVE, wt.CHANGES))
 
@@ -88,7 +102,7 @@ def _review_dir(owner, repo, pr, cfg):
 
 
 def _pr_view(gh, main, pr, owner_repo=None):
-    args = ["pr", "view", str(pr), "--json", "number,headRefOid,state,url,title,body"]
+    args = ["pr", "view", str(pr), "--json", "number,headRefOid,state,url,title,body,files"]
     if owner_repo:
         args += ["-R", owner_repo]
     try:
@@ -119,6 +133,119 @@ def count_rounds(comments, login):
            if ((c.get("user") or {}).get("login") or "").lower() == login.lower()]
     own = [v for v in own if v]
     return len(own), sum(1 for v in own if v[0] == wt.CHANGES)
+
+
+# ------------------------------------------------------------------ tiers
+# THE risky-path list: a PR touching any of these is `large` whatever its size or kind (a one-line
+# edit to a guard, hook or rule is the change that most needs a strong reviewer). Matched on the
+# lowercased, normalized path. Add a path here and nowhere else.
+RISKY_PREFIXES = (
+    "hooks/", "githooks/", ".githooks/", ".github/",   # hooks and CI
+    "rules/",                                           # the standing rules and review contract
+    "skills/review/", "skills/codex/review/",           # the review procedure itself
+)
+RISKY_FILES = (
+    "install.sh", "makefile",
+    "bin/wt.py", "bin/review.py", "bin/test_edit_check.py",   # merge gate, review, test-edit check
+    "bin/state_home.py", "bin/notes_config.py",               # state paths and config
+    "bin/rules_block.py",                                     # writes the rules into both agents
+    "tests/run_selftests.sh", "tests/leak_scan.py",           # the test runner and leak scan
+)
+# Any file whose name says it is one (the checkout guard, the merge-grant hook, tests' guards).
+RISKY_NAME_WORDS = ("guard", "consent")
+PROSE_EXT = (".md", ".markdown", ".txt", ".rst")
+DOCS_MEDIA_EXT = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg")   # only under docs/
+
+
+def _norm(path):
+    path = posixpath.normpath(str(path).replace("\\", "/")).lstrip("/").lower()
+    return path[2:] if path.startswith("./") else path
+
+
+def risky_reason(path):
+    """Why `path` is risky, or None."""
+    p = _norm(path)
+    for pre in RISKY_PREFIXES:
+        if p.startswith(pre):
+            return "%s is under %s" % (path, pre)
+    if p in RISKY_FILES:
+        return "%s is a risky file" % path
+    base = posixpath.basename(p)
+    for w in RISKY_NAME_WORDS:
+        if w in base:
+            return "%s looks like a guard (%r in its name)" % (path, w)
+    return None
+
+
+# Prose that agents FOLLOW is behaviour, not documentation: it tiers like code.
+INSTRUCTION_PREFIXES = ("skills/", "templates/")
+INSTRUCTION_NAMES = ("skill.md", "adapter.md")
+INSTRUCTION_SUFFIXES = (".snippet.md",)   # AGENTS/CLAUDE.snippet.md are installed into agent rules
+
+
+def is_prose(path):
+    p = _norm(path)
+    if (p.startswith(INSTRUCTION_PREFIXES + ("rules/",)) or p.endswith(INSTRUCTION_SUFFIXES)
+            or posixpath.basename(p) in INSTRUCTION_NAMES):
+        return False
+    return p.endswith(PROSE_EXT) or (p.startswith("docs/") and p.endswith(DOCS_MEDIA_EXT))
+
+
+_DIFF_HDR = re.compile(r"^diff --git a/(.+) b/(.+)$", re.M)
+
+
+def pick_tier(files, diff, large_min):
+    """(tier, reason) from the PR's file list. `files` is the `gh pr view --json files` list
+    ([{path, additions, deletions}]) or None. `diff` is used only to ESCALATE: a path in its
+    headers (a rename's old name) that is risky, or headers that disagree with the list, make
+    the PR large. Anything unmeasurable or odd is large; review is never skipped."""
+    if not isinstance(files, list) or not files:
+        return "large", "unmeasurable: no file list for the PR"
+    paths, lines, odd = [], 0, None
+    for f in files:
+        if not isinstance(f, dict) or not isinstance(f.get("path"), str) or not f["path"]:
+            return "large", "unmeasurable: malformed file list entry %r" % (f,)
+        a, d = f.get("additions"), f.get("deletions")
+        if type(a) is not int or type(d) is not int or a < 0 or d < 0:
+            return "large", "unmeasurable: no line counts for %s" % f["path"]
+        paths.append(f["path"])
+        if not is_prose(f["path"]):
+            lines += a + d
+            if a + d == 0 and odd is None:
+                odd = f["path"]
+    if len(files) >= LIST_CAP:
+        return "large", "unmeasurable: %d files, the list may be truncated" % len(files)
+    hdr_old, hdr_new, pairs = set(), set(), []
+    for m in _DIFF_HDR.finditer(diff or ""):
+        hdr_old.add(m.group(1))
+        hdr_new.add(m.group(2))
+        pairs.append((m.group(1), m.group(2)))
+    for path in paths + sorted(hdr_old):
+        why = risky_reason(path)
+        if why:
+            return "large", "risky path: " + why
+    if {_norm(x) for x in hdr_new} != {_norm(x) for x in paths}:
+        return "large", "unmeasurable: the diff's files do not match the PR's file list"
+    kept = {_norm(y) for y in paths}
+    renamed = sorted(o for o, n in pairs
+                     if not is_prose(o) and is_prose(n) and _norm(o) not in kept)
+    if renamed:
+        return "large", "code renamed to a prose name: %s" % renamed[0]
+    if all(is_prose(x) for x in paths):
+        return "docs", "all %d changed file(s) are prose or docs media" % len(paths)
+    if odd:
+        return "large", "unmeasurable: %s has no changed lines (binary or rename-only)" % odd
+    if lines >= large_min:
+        return "large", "%d changed code lines >= %d" % (lines, large_min)
+    return "small", "%d changed code lines < %d, no risky path" % (lines, large_min)
+
+
+def reviewer_choice(cfg, files, diff):
+    """(tier, reason, model, effort, agent) for this PR and the running agent."""
+    agent = cfg["agent"]["kind"]
+    tier, reason = pick_tier(files, diff, cfg["review"]["large_min_lines"])
+    m = cfg["models"][agent]["reviewer_" + tier]
+    return tier, reason, m["model"], m["effort"], agent
 
 
 # ------------------------------------------------------------------ prepare
@@ -257,10 +384,14 @@ def cmd_prepare(args, cfg):
     prompt_path = os.path.join(d, "prompt.md")
     with open(prompt_path, "w", encoding="utf-8") as fh:
         fh.write(prompt)
-    meta = {"owner_repo": orp, "pr": str(num), "head_sha": sha, "prepared_at": _now()}
+    tier, reason, model, effort, agent = reviewer_choice(cfg, view.get("files"), diff)
+    meta = {"owner_repo": orp, "pr": str(num), "head_sha": sha, "prepared_at": _now(),
+            "tier": tier, "model": model, "effort": effort}
     with open(os.path.join(d, "meta.json"), "w", encoding="utf-8") as fh:
         json.dump(meta, fh, indent=2)
         fh.write("\n")
+    print("reviewer: tier=%s model=%s effort=%s (agent=%s)" % (tier, model, effort, agent))
+    print("reason: %s" % reason)
     print("prompt: %s" % prompt_path)
     print("head: %s" % sha)
     print("review round %d" % (total + 1))
@@ -910,6 +1041,171 @@ def selftest():
         put("comments.json", [verdict_comment("reviewer-bot", wt.CHANGES, sha1, i) for i in (1, 2, 3)])
         rc, out, err = run("post", "7", wt.APPROVE, "--body-file", body)
         check("post APPROVE never prints the stop line", rc == 0 and "LIMIT" not in out, out)
+
+        # ---- reviewer tiers: the picker on realistic file lists
+        def F(path, a=5, d=0):
+            return {"path": path, "additions": a, "deletions": d}
+
+        def D(*files):
+            return "".join("diff --git a/%s b/%s\n--- a/%s\n+++ b/%s\n" % ((f["path"],) * 4)
+                           for f in files)
+
+        def tier_of(*files, **kw):
+            fl = list(files)
+            return pick_tier(fl, kw.get("diff", D(*fl)), kw.get("min", 80))
+
+        check("tier: all-markdown PR is docs",
+              tier_of(F("README.md", 40, 3), F("docs/tools.md", 20, 5), F("docs/media/a.png", 0, 0))[0]
+              == "docs")
+        check("tier: a big markdown PR is still docs",
+              tier_of(F("docs/tools.md", 900, 100))[0] == "docs")
+        for risky in ("rules/core.md", "install.sh", "hooks/em_dash_guard.py", "bin/wt.py",
+                      "bin/review.py", "bin/notes_config.py", "bin/state_home.py",
+                      "tests/run_selftests.sh", "skills/review/SKILL.md", ".githooks/pre-commit",
+                      "hooks/merge_consent.py", "tests/consent_guard.py", "./Hooks/x.py",
+                      "bin/../rules/workflow.md"):
+            check("tier: a docs-looking PR touching %s is large" % risky,
+                  tier_of(F("README.md", 3, 1), F(risky, 1, 1))[0] == "large")
+        check("tier: 79 changed code lines is small",
+              tier_of(F("bin/live.py", 50, 29))[0] == "small")
+        check("tier: 80 changed code lines is large",
+              tier_of(F("bin/live.py", 50, 30))[0] == "large")
+        check("tier: prose lines do not count toward the code threshold",
+              tier_of(F("bin/live.py", 10, 0), F("README.md", 500, 0))[0] == "small")
+        check("tier: a risky path with 3 lines is large",
+              tier_of(F("hooks/session_bus_hook.py", 2, 1))[0] == "large")
+        check("tier: a risky path's reason names it",
+              "hooks/x.py" in tier_of(F("hooks/x.py", 1, 0))[1])
+        check("tier: large_min_lines is honoured",
+              tier_of(F("bin/live.py", 20, 0), min=20)[0] == "large"
+              and tier_of(F("bin/live.py", 20, 0), min=21)[0] == "small")
+        for name, got in (
+                ("no file list", pick_tier(None, "", 80)),
+                ("empty file list", pick_tier([], "", 80)),
+                ("malformed entry", pick_tier(["bin/x.py"], "", 80)),
+                ("missing counts", pick_tier([{"path": "bin/x.py"}], "", 80)),
+                ("a binary code file", tier_of(F("bin/blob.so", 0, 0))),
+                ("a rename-only code file", tier_of(F("bin/new_name.py", 0, 0))),
+                ("100 files (maybe truncated)",
+                 tier_of(*[F("docs/%d.md" % i, 1, 0) for i in range(100)])),
+                ("a rename out of a risky path", tier_of(
+                    F("bin/moved.py", 1, 1),
+                    diff="diff --git a/hooks/old.py b/bin/moved.py\nsimilarity index 90%\n")),
+                ("a list that disagrees with the diff", tier_of(
+                    F("README.md", 1, 0), diff=D(F("README.md"), F("bin/live.py"))))):
+            check("tier: unmeasurable or odd (%s) is large" % name, got[0] == "large", got)
+        check("tier: partial rename of code to a prose name is large",
+              tier_of(F("docs/x.md", 3, 1), diff="diff --git a/bin/live.py b/docs/x.md\n"
+                      "similarity index 60%\n")[0] == "large")
+        check("tier: 100% rename of code to a .md name is large",
+              tier_of(F("bin/live.md", 0, 0), diff="diff --git a/bin/live.py b/bin/live.md\n"
+                      "similarity index 100%\n")[0] == "large")
+        check("tier: code renamed to prose inside a mixed PR is large",
+              tier_of(F("docs/tool.md", 0, 0), F("bin/helper.py", 1, 0),
+                      diff="diff --git a/bin/tool.py b/docs/tool.md\nsimilarity index 100%\n"
+                      "diff --git a/bin/helper.py b/bin/helper.py\n")[0] == "large")
+        for snip in ("AGENTS.snippet.md", "CLAUDE.snippet.md"):
+            check("tier: %s is agent instructions, small not docs" % snip,
+                  tier_of(F(snip, 3, 1))[0] == "small")
+            check("tier: a big %s is large" % snip, tier_of(F(snip, 70, 20))[0] == "large")
+        check("tier: a code-to-code rename plus a docs edit is small, not a prose rename",
+              (lambda r: r[0] == "small" and "prose name" not in r[1])(tier_of(
+                  F("bin/b.py", 3, 1), F("docs/tools.md", 2, 2),
+                  diff="diff --git a/bin/a.py b/bin/b.py\nsimilarity index 80%\n"
+                  "diff --git a/docs/tools.md b/docs/tools.md\n")))
+        check("tier: a rename between prose files is still docs",
+              tier_of(F("docs/b.md", 1, 0), diff="diff --git a/docs/a.md b/docs/b.md\n")[0] == "docs")
+        for instr in ("skills/reflect/SKILL.md", "skills/codex/ADAPTER.md", "templates/environment.md",
+                      "docs/ADAPTER.md", "x/SKILL.md"):
+            check("tier: agent-instruction prose %s is not docs" % instr,
+                  tier_of(F(instr, 3, 1))[0] == "small")
+        check("tier: a big skills/ edit is large",
+              tier_of(F("skills/reflect/SKILL.md", 70, 20))[0] == "large")
+        check("tier: skills/review stays risky",
+              tier_of(F("skills/codex/review/SKILL.md", 1, 0))[0] == "large")
+        check("tier: a docs PR's file list wins over diff text that merely mentions code",
+              tier_of(F("README.md", 1, 0),
+                      diff=D(F("README.md")) + "+ see hooks/x.py and install.sh\n")[0] == "docs")
+
+        # ---- reviewer tiers: prepare prints the line, before anything else, for each agent
+        def view_files(files):
+            put("pr_view.json", {"number": 7, "headRefOid": sha1, "state": "OPEN",
+                                 "url": "https://github.com/example/proj/pull/7",
+                                 "title": "t", "body": "b", "files": files})
+
+        def prepare_line(files, diff, env=None):
+            view_files(files)
+            put("diff.patch", diff)
+            put("comments.json", [])
+            saved = {k: os.environ.get(k) for k in (env or {})}
+            os.environ.update(env or {})
+            try:
+                rc, out, err = run("prepare", "7")
+            finally:
+                for k, v in saved.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+            return rc, (out.splitlines() or ["(no output, rc=%s) %s" % (rc, err)]), err
+
+        md = [F("README.md", 4, 1)]
+        rc, lines, err = prepare_line(md, D(*md))
+        check("prepare: first line is the parseable reviewer line (claude docs)",
+              rc == 0 and lines[0] == "reviewer: tier=docs model=sonnet effort=medium (agent=claude)"
+              and lines[1].startswith("reason: ") and lines[2].startswith("prompt: "), (lines, err))
+        code = [F("bin/live.py", 10, 2)]
+        rc, lines, err = prepare_line(code, D(*code))
+        check("prepare: small tier on claude",
+              lines[0] == "reviewer: tier=small model=opus effort=medium (agent=claude)", lines)
+        risky = [F("hooks/x.py", 1, 0)]
+        rc, lines, err = prepare_line(risky, D(*risky))
+        check("prepare: large tier on claude is fable at medium",
+              lines[0] == "reviewer: tier=large model=fable effort=medium (agent=claude)", lines)
+        rc, lines, err = prepare_line(md, D(*md), {"SESSION_NOTES_AGENT": "codex"})
+        check("prepare: codex docs prints codex models",
+              lines[0] == "reviewer: tier=docs model=gpt-6.2-sol effort=medium (agent=codex)", lines)
+        rc, lines, err = prepare_line(code, D(*code), {"SESSION_NOTES_AGENT": "codex"})
+        check("prepare: codex small prints codex models",
+              lines[0] == "reviewer: tier=small model=gpt-6.2-astra effort=medium (agent=codex)", lines)
+        put("pr_view.json", {"number": 7, "headRefOid": sha1, "state": "OPEN",
+                             "url": "https://github.com/example/proj/pull/7",
+                             "title": "t", "body": "b"})
+        rc, out, err = run("prepare", "7")
+        check("prepare: a view with no file list picks large and still prepares",
+              rc == 0 and out.splitlines()[0].startswith("reviewer: tier=large ")
+              and "unmeasurable" in out.splitlines()[1], out)
+        meta = json.load(open(os.path.join(sdir, "meta.json")))
+        check("prepare: meta.json records tier, model and effort",
+              (meta["tier"], meta["model"], meta["effort"]) == ("large", "fable", "medium"), meta)
+
+        # ---- reviewer tiers: config overrides take effect
+        base_cfg = open(cfgfile).read()
+        with open(cfgfile, "w") as fh:
+            fh.write(base_cfg.replace('[review]\n', '[review]\nlarge_min_lines = 10\n')
+                     + '[models.claude.reviewer_small]\nmodel = "haiku"\neffort = "high"\n')
+        rc, lines, err = prepare_line([F("bin/live.py", 9, 0)], D(F("bin/live.py")))
+        check("override: [models] table and effort used",
+              lines[0] == "reviewer: tier=small model=haiku effort=high (agent=claude)", (lines, err))
+        rc, lines, err = prepare_line([F("bin/live.py", 10, 0)], D(F("bin/live.py")))
+        check("override: [review].large_min_lines lowers the large threshold",
+              lines[0].startswith("reviewer: tier=large "), lines)
+        with open(cfgfile, "w") as fh:
+            fh.write(base_cfg.replace('[review]\n', '[review]\nmodel = "claude-big"\n'
+                                      'codex_model = "cx-big"\n'))
+        rc, lines, err = prepare_line(risky, D(*risky))
+        check("override: deprecated [review] model is the claude large model",
+              lines[0] == "reviewer: tier=large model=claude-big effort=medium (agent=claude)", lines)
+        rc, lines, err = prepare_line(risky, D(*risky), {"SESSION_NOTES_AGENT": "codex"})
+        check("override: deprecated [review] codex_model is the codex large model",
+              lines[0] == "reviewer: tier=large model=cx-big effort=medium (agent=codex)", lines)
+        with open(cfgfile, "w") as fh:
+            fh.write(base_cfg + '[models.claude.reviewer_docs]\neffort = "max"\n')
+        rc, out, err = run("prepare", "7")
+        check("override: a bad effort fails loudly naming the key and value",
+              rc == 1 and "models.claude.reviewer_docs.effort" in err and "'max'" in err, (rc, err))
+        with open(cfgfile, "w") as fh:
+            fh.write(base_cfg)
 
     BINDIR = saved_bindir
     os.chdir(saved_cwd)
