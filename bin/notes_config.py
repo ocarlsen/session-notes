@@ -525,30 +525,57 @@ def _resolve(cfg, base=None, env=None):
         seen[real] = s["name"]
     # Two owners (scopes, or a scope and the global store) must never share one store dir, for
     # ANY agent: Claude Code's folder encoding maps '/', '.' and '-' alike, so /a/b.c and /a/b-c
-    # would silently share one store. Built only from the store resolvers above.
+    # would silently share one store. Built only from the store resolvers above. Paths are
+    # compared by realpath, by device+inode when both exist, and case-folded on a case-insensitive
+    # filesystem (roots that differ only in case are one folder there).
     for agent in AGENTS:
-        owners = {}
+        owners = []     # (path, key, label, root, shared_store, custom claude store)
+
+        def find_owner(path):
+            key = _store_key(path)
+            for o in owners:
+                if o[1] == key or _same_dir(o[0], path):
+                    return o
+            return None
+
         for s, cs in zip(scopes, claude_stores):
             path = os.path.realpath(store_for({"root": s["root"], "shared_store": s["shared_store"],
                                                "claude_store": cs}, agent, cfg))
-            if path in owners:
+            hit = find_owner(path)
+            if hit:
+                if agent == "claude" and cs and hit[5]:
+                    why = ("the two `store` keys are equal; give one scope a distinct `store`")
+                elif agent == "claude" and (s["shared_store"] or hit[4]):
+                    why = ("Claude Code's folder encoding maps '/', '.' and '-' alike; rename or move a "
+                           "root (a shared_store scope cannot take a distinct `store`)")
+                elif agent == "claude":
+                    why = ("Claude Code's folder encoding maps '/', '.' and '-' alike; give one a "
+                           "distinct `store`, or rename or move a root")
+                elif s["shared_store"] or hit[4]:
+                    why = "both roots map to one folder name; rename or move a root"
+                else:
+                    why = ("both roots map to one folder name (a Codex store takes no `store` key); set "
+                           "`shared_store = true` on one scope, or rename or move a root")
                 raise ConfigError(
-                    "scopes (%s, root %s) and (%s, root %s) resolve to the same %s store %s: Claude "
-                    "Code's folder encoding maps '/', '.' and '-' alike; give one a distinct `store` "
-                    "(not with shared_store), or rename or move a root"
-                    % (owners[path][0], owners[path][1], s["name"], s["root"], agent, path))
-            owners[path] = (s["name"], s["root"])
+                    "scopes (%s, root %s) and (%s, root %s) resolve to the same %s store %s: %s"
+                    % (hit[2], hit[3], s["name"], s["root"], agent, path, why))
+            owners.append((path, _store_key(path), s["name"], s["root"], s["shared_store"], cs))
         if gshared:
-            gpath = shared_global_store(cfg)
+            # the migration sources stay owners too: a scope at home must not sit on them
+            gpaths = [shared_global_store(cfg),
+                      p["claude_global_store"] if agent == "claude" else p["codex_global_store"]]
         else:
-            gpath = p["claude_global_store"] if agent == "claude" else p["codex_global_store"]
-        gpath = os.path.realpath(gpath)
-        if gpath in owners:
-            raise ConfigError(
-                "scope (%s, root %s) and the global store resolve to the same %s store %s: Claude "
-                "Code's folder encoding maps '/', '.' and '-' alike; give the scope a distinct `store` "
-                "(not with shared_store), or rename or move its root"
-                % (owners[gpath][0], owners[gpath][1], agent, gpath))
+            gpaths = [p["claude_global_store"] if agent == "claude" else p["codex_global_store"]]
+        for gpath in gpaths:
+            gpath = os.path.realpath(gpath)
+            hit = find_owner(gpath)
+            if hit:
+                fix = ("give the scope a distinct `store` (not with shared_store), or rename or move its root"
+                       if agent == "claude" else "rename or move its root")
+                raise ConfigError(
+                    "scope (%s, root %s) and the global store resolve to the same %s store %s: Claude "
+                    "Code's folder encoding maps '/', '.' and '-' alike; %s"
+                    % (hit[2], hit[3], agent, gpath, fix))
     w = cfg["wt"]
     if type(w["size_cap_kb"]) is not int or w["size_cap_kb"] <= 0:
         raise ConfigError("wt.size_cap_kb must be a positive integer, got %r" % (w["size_cap_kb"],))
@@ -608,6 +635,38 @@ def _resolve(cfg, base=None, env=None):
         raise ConfigError("time.stale_after_minutes must be positive, got %r"
                           % cfg["time"]["stale_after_minutes"])
     return cfg
+
+
+
+def _same_dir(a, b):
+    """True when both paths exist and are the same directory (device + inode)."""
+    try:
+        return os.path.exists(a) and os.path.exists(b) and os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def _case_insensitive_at(path):
+    """True when the filesystem holding `path` (or its nearest existing ancestor) ignores case."""
+    cur = os.path.realpath(path)
+    while cur and not os.path.exists(cur):
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return False
+        cur = parent
+    base = os.path.basename(cur)
+    if not base or base.swapcase() == base:
+        # no letters to flip in this component: look one level up
+        parent = os.path.dirname(cur)
+        return _case_insensitive_at(parent) if parent != cur else False
+    alt = os.path.join(os.path.dirname(cur), base.swapcase())
+    return _same_dir(cur, alt)
+
+
+def _store_key(path):
+    """The comparison key for a store path: its realpath, case-folded on a case-insensitive volume."""
+    real = os.path.realpath(path)
+    return real.lower() if _case_insensitive_at(real) else real
 
 
 def load(path=None, env=None, *, text=None):
@@ -1169,6 +1228,26 @@ store = "/tmp/beta-store"
             check("collision: shared scope at home vs the shared global store refused",
                   "scope (H, root %s) and the global store resolve to the same" % d in got
                   and os.path.join(d, "st", global_slug()) in got, got)
+            # F2: the error text names the right cause and remedy per case
+            check("collision text (codex): a per-agent codex collision points at shared_store, not a distinct store",
+                  attempt(sc("A", "/a/b.c", 'store = "%s/own1"\n' % d) + sc("B", "/a/b-c", 'store = "%s/own2"\n' % d))
+                  .endswith("set `shared_store = true` on one scope, or rename or move a root"))
+            got = attempt(sc("A", "/q/1", 'store = "%s/own"\n' % d) + sc("B", "/q/2", 'store = "%s/own"\n' % d))
+            check("collision text: two equal custom `store` keys are named as such, not blamed on the encoding",
+                  "resolve to the same claude store" in got and "the two `store` keys are equal" in got
+                  and "folder encoding" not in got, got)
+            # F3: with [global] shared on, a scope at home may not sit on a per-agent (old) global store
+            got = attempt(sc("H", d), glob="[global]\nshared = true\n")
+            check("collision: scope at home vs the old Claude global store while [global] shared is on",
+                  "scope (H, root %s) and the global store resolve to the same claude store" % d in got
+                  and os.path.join(d, "c", "projects") in got, got)
+            # F1: roots that differ only in case are one store on a case-insensitive volume
+            if _case_insensitive_at(d):
+                got = attempt(sc("A", "/a/My.App") + sc("B", "/a/my-app"))
+                check("collision: roots differing only in case are refused on a case-insensitive volume",
+                      "resolve to the same claude store" in got, got)
+            else:
+                print("skipped: the case-only collision (this volume is case-sensitive)")
             check("control loads: distinct roots", attempt(sc("A", "/a/b") + sc("B", "/a/c")) == "loaded")
             check("control loads: one shared-store scope and one per-agent scope on colliding names",
                   attempt(sc("A", "/a/b.c", "shared_store = true\n") + sc("B", "/a/b-c")) == "loaded")
