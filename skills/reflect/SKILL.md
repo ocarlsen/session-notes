@@ -34,7 +34,7 @@ below are author-workflow policy, not memory reflection: Step 0 (commit offer), 
 triage) and Step 8's exit-readiness line. Run them only when `workflow.enabled` is true; otherwise
 skip them silently (the core reflection, Steps 1 to 7, and the lock release in Step 8 always run;
 Step 2b's skill-feedback capture is memory capture, not workflow policy, so it stays on). If the
-config command fails or `$SESSION_NOTES` is unset, treat the pack as off and say so once.
+config command fails or no checkout can be found, treat the pack as off and say so once.
 
 ---
 
