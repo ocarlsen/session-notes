@@ -176,9 +176,12 @@ rerun when CI finishes.
 
 **The consent gate.** An APPROVE comment is something any session can post, so it does not
 authorize a merge. The session ends its reply with a final sentence that IS the ask:
-`merge #N?`, optionally after a short lead-in ending in `:` or followed by ` in owner/repo`, with
+`merge #N in owner/repo?` (always name the repo; a bare `merge #N?` and a short lead-in ending in `:` are still read), with
 no other `#N` and no negation in it. The user answers a bare yes (yes, y, yep, yeah, ok, go, do
-it, merge it) or types `merge #N`. The `hooks/merge_consent.py` UserPromptSubmit hook (Claude Code
+it, merge it) or types `merge #N` or `merge #N in owner/repo` (case-insensitive, backticks and trailing punctuation ok). A yes may be
+followed by more lines when the first line is exactly the affirmative and the rest holds no negation, no conditional or
+hold word (but, if, unless, until, after, before, first, once, when, instead, actually, wait, hold, later), no `?` and no
+`#N`; text on the same line as the yes is refused. The grant stores only the first line, which is what `wt merge` posts on the PR. The `hooks/merge_consent.py` UserPromptSubmit hook (Claude Code
 and Codex) records that human prompt in `~/.local/state/session-notes-consent/grants.json`
 (the passwd home of the user and a fixed path: `$HOME`, `SESSION_NOTES_CONFIG` and the configured
 state dir do not move it): repo, PR number, time, the prompt verbatim, the session. A yes counts
@@ -187,20 +190,26 @@ reply (a "no, rebase first" in between voids it; a background task's notificatio
 another session in between does not, because Claude Code marks those entries with their own
 `origin.kind`, and an entry with any other or no origin counts as the user); the previous reply is read from the Claude
 transcript or the Codex rollout. The first prompt of a session, bus nudges and bcast lines grant
-nothing. The repo comes from the ask itself when it names one (`merge #N in owner/repo?`, and its N
+nothing, and neither does an injected prompt: a hook input whose structured origin/kind is not human, or a
+prompt that starts with `<task-notification>`, `[SYSTEM NOTIFICATION` or `Another Claude session sent a message`
+or contains `<agent-message ` (a human who types one of these is refused too, by design). The repo comes from the ask itself when it names one (`merge #N in owner/repo?`, and its N
 matches the grant's N), even when that is not the cwd's repo; else the cwd's `origin`; else the
 one `owner/repo` or PR URL the reply names; else the one github checkout under a configured
 scope root. For a bare ask, when the cwd at the yes is no checkout, the repo of the folder the
 session was in when it wrote the ask (the Claude transcript records it) comes right after the
 cwd's. Conflicts grant nothing: an ask naming one repo with a PR URL for another, a bare
 ask whose PR URL names a repo other than the cwd's, and a bare ask with no checkout at all whose
-last paragraph links PRs in two different repos. A typed `merge #N` uses the reply's repo only
+last paragraph links PRs in two different repos. A typed `merge #N in owner/repo` names the repo itself and beats the cwd; it grants nothing when the ask or a PR URL
+in the reply's last paragraph names another repo, or the ask names another N together with a repo. A typed `merge #N` uses the reply's repo only
 when the reply asked about that same N; otherwise it takes the cwd's repo or scope child. With no
-repo at all, `merge` refuses the grant. Every refusal that teaches the ask also teaches the
-`merge #N in owner/repo?` form. A PR URL for another repo in the reply's last paragraph grants nothing from a typed
+repo at all, `merge` refuses the grant. Every refusal that teaches the ask teaches the
+`merge #N in owner/repo?` form (the only form it teaches). When a prompt that reads as a yes or a typed merge earns
+no usable grant, the hook records why (a code and one line, never the prompt) in `refusals.json` beside the grants,
+kept like grants and capped; `wt merge`'s consent refusal prints the newest one for that PR (or the newest one recorded before a PR was known). A PR URL for another repo in the reply's last paragraph grants nothing from a typed
 prompt either (from a scope root, any bare `owner/repo` token for another repo there grants nothing
-too; dates like `11/28`, `and/or` and file paths like `bin/wt.py` are not repo names and are ignored, but a name
-ending in `.js` or `.ts` still counts as a repo).
+too; dates like `11/28`, `and/or`, file paths like `bin/wt.py`, git refs like `origin/main` or `feat/x` and stock pairs like
+`client/server` are not repo names and are ignored, but a name ending in `.js` or `.ts` still counts as a repo. A repo
+named like a file or a number (`antirez/kilo.c`, `gabrielecirulli/2048`) is ignored the same way).
 A yes to a named-repo ask drops that session's other live grants for the same PR number in other repos.
 
 `merge` then requires an unexpired (30 minutes), unused grant for that repo and PR, and a newest
@@ -251,8 +260,7 @@ it reuses `wt.py`'s GitHub access (`[wt].token_command`, `$WT_GH`) and its verdi
 
 Exit codes: 1 fatal, a refusal or a selftest failure, 2 usage error (argparse), 3 token command failed, 4 the head moved since `prepare`. A PR diff that is not UTF-8 is a clear exit 1. `test_edit_check.py` decodes a non-UTF-8 diff (file or stdin) with replacement and a warning.
 The `/review` skill (and `$review` in Codex) is the procedure: checks and rebase, `prepare`, a
-reviewer sub-agent on the model and effort `prepare` printed, `post`, then ask the user `merge #N?` (write `merge #N in owner/repo?`
-when the session's folder is not a checkout of the PR's repo) and, on their yes, `wt merge`.
+reviewer sub-agent on the model and effort `prepare` printed, `post`, then ask the user `merge #N in owner/repo?` (always name the repo) and, on their yes, `wt merge`.
 
 `bin/test_edit_check.py` reads a unified diff on stdin (or `--diff-file`) and reports every
 removed or changed line in a test, fixture or guard file, every deleted test file, and every

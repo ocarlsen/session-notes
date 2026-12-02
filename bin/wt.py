@@ -42,7 +42,7 @@ naming the checks; no checks at all proceeds. A check that is also red on the ba
 blocks, so the red gets fixed instead of normalized.
 
 THE CONSENT GATE: an APPROVE verdict is something any session can post, so it is not enough. The
-session asks the user `merge #N?` and the user answers yes (or types `merge #N`); the
+session asks the user `merge #N in owner/repo?` and the user answers yes (or types `merge #N in owner/repo`); the
 UserPromptSubmit hook hooks/merge_consent.py records that human prompt as a grant, and `merge`
 refuses (exit 7) without an unexpired, unused grant for this PR and repo, and when the newest
 APPROVE verdict was posted at or after the yes (a push or a new review after the yes needs a new
@@ -181,42 +181,54 @@ def _pages(obj, key):
     return out
 
 
-def ask_hint(number, orp):
-    """The sentence every refusal that teaches the bare ask appends, so the in-repo form is taught too."""
-    return ("If this session's folder is not a checkout of %s, ask `merge #%s in %s?` instead."
-            % (orp, number, orp))
+def ask_text(number, orp):
+    """The one question every refusal teaches: it always names the repo."""
+    return "`merge #%s in %s?`" % (number, orp)
+
+
+def _why_refused(number):
+    """One sentence saying why the newest yes for this PR earned no grant (the hook records it), or ''."""
+    try:
+        r = merge_consent.newest_reason(number)
+    except Exception:
+        return ""
+    if not r:
+        return ""
+    return " Why the user's last yes grants nothing: %s (%s)%s." % (
+        r.get("text") or r.get("code"), r.get("code"),
+        "" if r.get("pr") == number else ", recorded before a PR was known")
 
 
 def consent_refusal(number, orp):
-    return ("no user consent for PR #%s: ask the user `merge #%s?` and wait for their yes (or for "
-            "them to type `merge #%s`). A yes counts for 30 minutes, for that one PR, once. If they "
+    return ("no user consent for PR #%s: ask the user %s and wait for their yes (or for "
+            "them to type `merge #%s in %s`). A yes counts for 30 minutes, for that one PR, once. If they "
             "already did and this still fires, the reply before it may have named another repo or "
-            "PR URL, which grants nothing: ask again naming the repo. Do not "
-            "run `wt merge` again until they answer. %s"
-            % (number, number, number, ask_hint(number, orp)))
+            "PR URL, which grants nothing: ask again naming the repo.%s Do not "
+            "run `wt merge` again until they answer."
+            % (number, ask_text(number, orp), number, orp, _why_refused(number)))
 
 
 def stale_approve_refusal(number, orp):
     return ("the newest APPROVE verdict on PR #%s was posted at or after the user's yes "
             "(a push or a new review since). The user said yes to an earlier state: ask the "
-            "user `merge #%s?` again and wait for their yes. %s" % (number, number, ask_hint(number, orp)))
+            "user %s again and wait for their yes." % (number, ask_text(number, orp)))
 
 
 def comment_failed_refusal(number, orp, exc):
     return ("could not post the authorization comment (%s); not merging. The user's yes is "
-            "spent: ask `merge #%s?` again. %s" % (exc, number, ask_hint(number, orp)))
+            "spent: ask %s again." % (exc, ask_text(number, orp)))
 
 
 def merge_failed_refusal(number, orp, exc):
-    return ("gh pr merge failed (the user's yes is spent; ask `merge #%s?` again after "
-            "fixing it): %s. %s" % (number, exc, ask_hint(number, orp)))
+    return ("gh pr merge failed (the user's yes is spent; ask %s again after "
+            "fixing it): %s." % (ask_text(number, orp), exc))
 
 
 def null_repo_refusal(number, orp):
     return ("the user's yes for #%s names no repository (the session was not inside a "
             "git checkout and the question did not name one), so it is not accepted for %s. "
-            "Ask the user again from inside the repo, or name the repo in the question: "
-            "`merge #%s in %s?`." % (number, orp, number, orp))
+            "Ask the user again naming the repo: %s, or they can type `merge #%s in %s`.%s"
+            % (number, orp, ask_text(number, orp), number, orp, _why_refused(number)))
 
 
 def newest_own_approve_time(comments, login):
@@ -1710,11 +1722,11 @@ def selftest():
         setup_gate(capprove, v=cview, consent=False)
         rc, out, err = wt(cw, "merge")
         check("consent: APPROVE but no grant is refused with the ask text (7), nothing merged",
-              rc == 7 and "ask the user `merge #12?` and wait for their yes" in err and not merges(), (rc, err))
+              rc == 7 and "ask the user `merge #12 in example/proj?` and wait for their yes" in err and not merges(), (rc, err))
         check("consent (#134): the refusal says a reply that named another repo grants nothing",
               "the reply before it may have named another repo or PR URL, which grants nothing" in err, err)
-        check("consent (#120): the refusal tells a session outside the PR's repo to name it",
-              "If this session's folder is not a checkout of example/proj, ask `merge #12 in example/proj?` instead." in err, err)
+        check("consent (#120): the refusal always names the repo, and teaches the typed form too",
+              "ask the user `merge #12 in example/proj?`" in err and "type `merge #12 in example/proj`" in err, err)
         import re as _re
         asks = []
         for txt in (consent_refusal(12, "Example/Proj"), null_repo_refusal(12, "Example/Proj"),
@@ -1727,8 +1739,22 @@ def selftest():
             asks += found
         parsed = [merge_consent.parse_ask(a) for a in asks]
         check("consent (#120): every ask the five refusals print parses back to its PR and repo",
-              len(asks) == 9 and all(p_ and p_[0] == 12 for p_ in parsed)
-              and sorted(str(p_[1]).lower() for p_ in parsed) == ["example/proj"] * 5 + ["none"] * 4, (asks, parsed))
+              len(asks) == 5 and all(p_ and p_[0] == 12 for p_ in parsed)
+              and sorted(str(p_[1]).lower() for p_ in parsed) == ["example/proj"] * 5, (asks, parsed))
+        import time as _t
+        check("consent (reasons): the reason file sits beside the grants, inside the sandbox",
+              merge_consent.reasons_path().startswith(os.path.dirname(grants_file) + os.sep), merge_consent.reasons_path())
+        merge_consent.add_reason(12, "human_between", _t.time(), "sess-r")
+        rc, out, err = wt(cw, "merge")
+        check("consent (reasons): the refusal prints the newest recorded reason for the PR",
+              rc == 7 and "(human_between)" in err and "a human prompt came between the ask and the yes" in err
+              and not merges(), (rc, err))
+        check("consent (reasons): the typed form and the reason reach the null-repo refusal too",
+              "type `merge #12 in Example/Proj`" in null_repo_refusal(12, "Example/Proj")
+              and "(human_between)" in null_repo_refusal(12, "Example/Proj"))
+        merge_consent._write(merge_consent.reasons_path(), [], "reasons")
+        check("consent (reasons): no recorded reason, no reason sentence",
+              "Why the user's last yes" not in consent_refusal(12, "Example/Proj"))
         grant(13)
         rc, out, err = wt(cw, "merge")
         check("consent: a grant for #13 does not authorize #12", rc == 7 and not merges(), (rc, err))

@@ -19,8 +19,8 @@ the end (`check`) judges the file by content, comparing grants as a multiset:
   * unparseable JSON fails.
 Known limit, by design: a forged grant that reuses a REAL snapshotted session id (for example the
 invoking session's own id) is indistinguishable from that session's own grant.
-`filter` applies the name rule to the other paths under the consent dir: only grants.json,
-grants.json.lock and grants.json.<digits>.tmp are exempt; everything else is a leak.
+`filter` applies the name rule to the other paths under the consent dir: only grants.json and
+refusals.json (each with .lock and .<digits>.tmp siblings) are exempt; everything else is a leak.
 
   consent_guard.py snap   <consent_dir> <snap_dir>
   consent_guard.py check  <consent_dir> <snap_dir> <start_marker>  (one line per failure, rc 1)
@@ -39,7 +39,7 @@ import time
 
 UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 GRANTS = "grants.json"
-EXEMPT = re.compile(r"^grants\.json(\.lock|\.[0-9]+\.tmp)?$")
+EXEMPT = re.compile(r"^(grants|refusals)\.json(\.lock|\.[0-9]+\.tmp)?$")
 HOOK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "hooks", "merge_consent.py")
 UNDECODABLE = "\x00undecodable"
 
@@ -229,7 +229,10 @@ def selftest():
                       ("grants.json.-1.tmp", False), ("grants.json.1e5.tmp", False),
                       ("grants.json.12.tmp.bak", False), ("grants.json.lock2", False),
                       ("xgrants.json.1.tmp", False), ("seen/notuuid", False), ("sub/grants.json", False),
-                      ("sub/grants.json.lock", False), ("grants.json.7.tmp.d", False)]:
+                      ("sub/grants.json.lock", False), ("grants.json.7.tmp.d", False),
+                      ("refusals.json", True), ("refusals.json.lock", True), ("refusals.json.4242.tmp", True),
+                      ("refusals.json.abc.tmp", False), ("refusals.json.lock2", False), ("sub/refusals.json", False),
+                      ("refusals.jsonx", False), ("xrefusals.json", False)]:
         got = filter_paths("/c", ["/c/" + rel]) == []
         ok("name filter %s: %s" % (rel, "exempt" if want else "leak"), got == want)
     ok("name filter: a path outside the dir is a leak", filter_paths("/c", ["/d/grants.json"]) == ["/d/grants.json"])

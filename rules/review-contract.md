@@ -59,8 +59,8 @@ the branch moves, rerun `wt feature-pr` to refresh it.
 ## Merging
 Rebase onto the default branch and run the checks BEFORE asking for review, so the approved sha is
 the one that merges. On that APPROVE the session ends its
-reply with a question naming exactly one PR, `merge #N?` (`merge #N in owner/repo?` when the session's folder is not a checkout of the PR's repo), and runs `wt merge` only after the user
-answers yes (or types `merge #N`). A hook records that human prompt as the authorization (30
+reply with a question naming exactly one PR and its repo, `merge #N in owner/repo?`, and runs `wt merge` only after the user
+answers yes (or types `merge #N in owner/repo`). A hook records that human prompt as the authorization (30
 minutes, that PR, once); an APPROVE alone merges nothing, and a session that merges without the
 user's yes is outside the contract. A failing or pending CI check also blocks `wt merge`. If the default branch moves
 and a rebase is needed after the verdict, the head sha changes and the change needs a fresh
