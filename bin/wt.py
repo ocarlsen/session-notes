@@ -465,7 +465,9 @@ def open_prs_targeting(gh, main, branch):
                        "--json", "number", "--limit", "50"], main)
     except (GhError, Die):
         return None
-    return [p.get("number") for p in prs if isinstance(p, dict)] if isinstance(prs, list) else []
+    if not isinstance(prs, list):
+        return None  # an unexpected answer is "cannot say", never "nothing targets it"
+    return [p.get("number") for p in prs if isinstance(p, dict)]
 
 
 def may_delete_head(head_branch, base, default, targeting):
@@ -586,7 +588,7 @@ def cmd_new(args, cfg):
         raise Die(1, "%s already exists" % path)
     if git(main, "show-ref", "--verify", "--quiet", "refs/heads/" + name, check=False).returncode == 0:
         raise Die(1, "branch %r already exists" % name)
-    r = git(main, "fetch", "origin", check=False)
+    r = git(main, "fetch", *(["--prune"] if base is not None else []), "origin", check=False)
     if r.returncode != 0:
         raise Die(1, "git fetch origin failed: %s" % r.stderr.strip())
     if base is not None and not has_remote_ref(main, base):
@@ -630,7 +632,7 @@ def cmd_feature(args, cfg):
     default = default_branch(main)
     if git(main, "check-ref-format", "--branch", branch, check=False).returncode != 0:
         raise Die(1, "bad feature name %r" % args.name)
-    r = git(main, "fetch", "origin", check=False)
+    r = git(main, "fetch", "--prune", "origin", check=False)
     if r.returncode != 0:
         raise Die(1, "git fetch origin failed: %s" % r.stderr.strip())
     if has_remote_ref(main, branch) or git(main, "show-ref", "--verify", "--quiet",
@@ -638,7 +640,8 @@ def cmd_feature(args, cfg):
         raise Die(1, "branch %s already exists" % branch)
     if not has_remote_ref(main, default):
         raise Die(1, "origin/%s not found" % default)
-    push = ["git", "push", "origin", "refs/remotes/origin/%s:refs/heads/%s" % (default, branch)]
+    push = ["git", "push", "--force-with-lease=refs/heads/%s:" % branch, "origin",
+            "refs/remotes/origin/%s:refs/heads/%s" % (default, branch)]
     if args.dry_run:
         print("dry run, nothing pushed:\n  " + shlex.join(push))
         return 0
@@ -728,6 +731,8 @@ def cmd_merge(args, cfg):
         raise Die(4, "%s has uncommitted changes; commit and push, then retry" % path)
     head = gout(path, "rev-parse", "HEAD") if path else \
         git(main, "rev-parse", "--verify", "-q", "refs/remotes/origin/" + branch, check=False).stdout.strip()
+    if not head:
+        raise Die(4, "origin/%s not found; nothing to merge" % branch)
     remote = git(main, "rev-parse", "--verify", "-q", "refs/remotes/origin/" + branch, check=False).stdout.strip()
     if remote != head:
         raise Die(4, "local HEAD %s is not origin/%s (%s); push first" % (
@@ -747,6 +752,12 @@ def cmd_merge(args, cfg):
         raise Die(1, "PR #%s is %s, not OPEN" % (view["number"], view.get("state")))
     if view.get("headRefOid") != head:
         raise Die(4, "PR head %s is not local HEAD %s" % (view.get("headRefOid"), head))
+    rec = recorded_base(main, branch) if path else None
+    if rec and view.get("baseRefName") and view["baseRefName"] != rec:
+        raise Die(1, "PR #%s targets %s but %s was cut from %s (recorded by wt new --base); a retarget "
+                     "after review is not what was reviewed. Retarget the PR back to %s, or "
+                     "re-review and clear the record with: git config --unset branch.%s.wt-base"
+                  % (view["number"], view["baseRefName"], branch, rec, rec, branch))
     ok, msg = check_gate(comments if isinstance(comments, list) else [], login, head)
     if not ok:
         raise Die(6, "verdict gate refused PR #%s: %s" % (view["number"], msg))
@@ -777,6 +788,7 @@ def cmd_merge(args, cfg):
     delete, why = may_delete_head(branch, base, default, open_prs_targeting(gh, main, branch))
     merge = ["gh", "pr", "merge", str(view["number"]), "--squash"] + (["--delete-branch"] if delete else []) + [
         "--match-head-commit", head, "-R", "%s/%s" % (owner, repo)]
+    print("PR #%s merges %s into %s" % (view["number"], branch, base))
     if not delete:
         print("remote branch %s will be kept: %s" % (branch, why))
     if args.dry_run:
@@ -981,45 +993,80 @@ def cmd_feature_pr(args, cfg):
     branch = _feature_name(args.name)
     main, common = repo_main()
     default = default_branch(main)
-    r = git(main, "fetch", "origin", check=False)
+    r = git(main, "fetch", "--prune", "origin", check=False)
     if r.returncode != 0:
         raise Die(1, "git fetch origin failed: %s" % r.stderr.strip())
     if not has_remote_ref(main, branch):
         raise Die(1, "origin/%s does not exist (create it with: wt.py feature %s)" % (branch, args.name))
     gh = Gh(cfg)
+    tip = gout(main, "rev-parse", "origin/" + branch)
+    rng = "origin/%s..origin/%s" % (default, branch)
+    on_branch = set(gout(main, "rev-list", rng).split())
     try:
-        subs = gh.json(["pr", "list", "--base", branch, "--state", "merged",
-                        "--json", "number,title,headRefOid,mergeCommit,url", "--limit", "100"], main)
+        found = gh.json(["pr", "list", "--base", branch, "--state", "merged",
+                         "--json", "number,title,headRefOid,mergeCommit,url", "--limit", "100"], main)
+        login = gh.run(["api", "user", "--jq", ".login"], main).strip()
     except GhError as exc:
         raise Die(1, "gh failed: %s" % exc)
-    subs = [p for p in subs if isinstance(p, dict)] if isinstance(subs, list) else []
-    subs.sort(key=lambda p: p.get("number") or 0)
-    rng = "origin/%s..origin/%s" % (default, branch)
-    covered = {(p.get("mergeCommit") or {}).get("oid") for p in subs}
+    if not login:
+        raise Die(1, "gh api user returned no login")
+    found = [p for p in found if isinstance(p, dict)] if isinstance(found, list) else []
+    # Only PRs whose merge commit is on the branch now: an older feat/<name> of the same name,
+    # or a force-pushed one, does not count.
+    subs = sorted((p for p in found if (p.get("mergeCommit") or {}).get("oid") in on_branch),
+                  key=lambda p: p.get("number") or 0)
+    verified, unverified = [], []
+    for p in subs:
+        try:
+            owner, repo = _owner_repo(p.get("url"))
+            comments = gh.json(["api", "--paginate", "repos/%s/%s/issues/%s/comments"
+                                % (owner, repo, p["number"])], main)
+            ok, msg = check_gate(comments if isinstance(comments, list) else [], login,
+                                 p.get("headRefOid") or "")
+        except (GhError, Die, KeyError) as exc:
+            ok, msg = False, "could not read the PR's comments (%s)" % getattr(exc, "msg", exc)
+        (verified if ok else unverified).append((p, msg))
+    covered = {(p.get("mergeCommit") or {}).get("oid") for p, _ in verified}
     commits = gout(main, "log", "--first-parent", "--format=%H %s", rng).splitlines()
     uncovered = [c for c in commits if c.split(" ", 1)[0] not in covered]
     stat = gout(main, "diff", "--stat", "origin/%s...origin/%s" % (default, branch))
-    lines = ["Final PR for feature `%s`: merges %s into %s." % (args.name, branch, default), "",
-             "Merged sub-PRs (each reviewed and approved at the head sha shown):", ""]
-    lines += ["- #%s %s (approved head %s)" % (p.get("number"), " ".join(str(p.get("title")).split()),
-                                              p.get("headRefOid")) for p in subs] or ["- none found"]
-    lines += ["", "Commits on %s (first-parent) that no merged sub-PR produced: %s" % (
-        branch, "none" if not uncovered else str(len(uncovered)))]
-    lines += ["- " + c for c in uncovered]
-    if uncovered:
-        lines += ["", "Review those commits (conflict fixes, merges of %s) as new code." % default]
+    one = lambda t: " ".join(str(t).split())
+    lines = ["Final PR for feature `%s`: merges %s into %s." % (args.name, branch, default),
+             "This body describes %s at %s; if the branch moves, run `wt feature-pr %s` again to refresh it."
+             % (branch, tip, args.name), "",
+             "Sub-PRs merged into %s whose review verdict was checked (newest APPROVE by the configured "
+             "account at the PR's head sha):" % branch, ""]
+    lines += ["- #%s %s (approved at %s)" % (p.get("number"), one(p.get("title")), p.get("headRefOid"))
+              for p, _ in verified] or ["- none"]
+    unv_oids = {(p.get("mergeCommit") or {}).get("oid") for p, _ in unverified}
+    rows = ["#%s %s (%s)" % (p.get("number"), one(p.get("title")), why) for p, why in unverified]
+    rows += ["%s (no merged sub-PR produced it)" % c for c in uncovered if c.split(" ", 1)[0] not in unv_oids]
+    lines += ["", "NOT verified: review as new code (%d)" % len(rows), ""]
+    lines += ["- " + r for r in rows] or ["- none"]
     lines += ["", "Combined diff against %s:" % default, "", "```", stat or "(empty)", "```"]
     body = "\n".join(lines) + "\n"
     title = args.title or "Feature: %s" % args.name
-    create = ["pr", "create", "--head", branch, "--base", default, "--title", title, "--body", body]
     print(body)
+    try:
+        existing = gh.json(["pr", "list", "--head", branch, "--state", "open",
+                            "--json", "number,baseRefName", "--limit", "20"], main)
+    except GhError as exc:
+        raise Die(1, "gh failed: %s" % exc)
+    existing = [p for p in (existing if isinstance(existing, list) else [])
+                if isinstance(p, dict) and p.get("baseRefName") == default]
+    if existing:
+        cmd = ["pr", "edit", str(existing[0]["number"]), "--body", body]
+        what = "refresh the body of PR #%s" % existing[0]["number"]
+    else:
+        cmd = ["pr", "create", "--head", branch, "--base", default, "--title", title, "--body", body]
+        what = "open the PR"
     if args.dry_run:
-        print("dry run, nothing created: gh " + shlex.join(create))
+        print("dry run, would %s: gh %s" % (what, shlex.join(cmd)))
         return 0
     try:
-        out = gh.run(create, main)
+        out = gh.run(cmd, main)
     except GhError as exc:
-        raise Die(1, "gh pr create failed: %s" % exc)
+        raise Die(1, "gh %s failed: %s" % (cmd[1], exc))
     print(out.strip())
     return 0
 
@@ -1115,7 +1162,7 @@ if a[:2] == ["pr", "view"]:
 if a[:2] == ["api", "user"]:
     sys.exit(canned("login"))
 if a[0] == "api" and a[-1].endswith("/comments"):
-    sys.exit(canned("comments.json"))
+    sys.exit(canned("comments_%s.json" % a[-1].split("/")[-2], "comments.json"))
 if a[0] == "api" and any("/check-runs" in x for x in a):
     sys.exit(canned("check_runs.json")) if os.path.exists(os.path.join(d, "check_runs.json")) else sys.exit(print('{"total_count": 0, "check_runs": []}') or 0)
 if a[0] == "api" and any("/status" in x for x in a):
@@ -1124,6 +1171,8 @@ if a[:2] == ["pr", "comment"]:
     if os.path.exists(os.path.join(d, "fail_comment")):
         sys.stderr.write("stub: comment failed\n"); sys.exit(1)
     print("https://github.com/example/proj/pull/7#issuecomment-9"); sys.exit(0)
+if a[:2] == ["pr", "edit"]:
+    print("https://github.com/example/proj/pull/%s" % a[2]); sys.exit(0)
 if a[:2] == ["pr", "create"]:
     print("https://github.com/example/proj/pull/7"); sys.exit(0)
 if a[:2] == ["pr", "merge"]:
@@ -2143,12 +2192,17 @@ def selftest():
         g(RF, "checkout", "-q", "main")
         g(RF, "push", "-q", "origin", xs + ":refs/heads/feat/x")
         reset_stub()
-        canned("pr_list_base_merged_feat_x.json", [{"number": 7, "title": "Sub", "headRefOid": sub_head,
-                                                    "mergeCommit": {"oid": sub_head}}])
+        subs_json = [{"number": 7, "title": "Sub", "headRefOid": sub_head, "mergeCommit": {"oid": sub_head},
+                      "url": "https://github.com/example/proj/pull/7"}]
+        canned("pr_list_base_merged_feat_x.json", subs_json)
+        canned("login", "me\n")
+        canned("comments_7.json", sub_ok)
         rc, out, err = wt(RF, "feature-pr", "x", "--dry-run")
-        check("feature-pr --dry-run lists the sub-PR with its approved head and flags the uncovered commit",
-              rc == 0 and "#7 Sub (approved head %s)" % sub_head in out
-              and "unreviewed conflict fix" in out and "produced: 1" in out and "--base main" in out
+        check("feature-pr --dry-run lists the verified sub-PR with its approved head and flags the uncovered commit",
+              rc == 0 and "#7 Sub (approved at %s)" % sub_head in out
+              and "unreviewed conflict fix" in out and "NOT verified: review as new code (1)" in out
+              and "--base main" in out and ("describes origin/feat/x at %s" % xs) not in out
+              and "feat/x at " in out
               and "--head feat/x" in out and "s.txt" in out
               and not any(e["argv"][:2] == ["pr", "create"] for e in log()), (rc, out, err))
         rc, out, err = wt(RF, "feature-pr", "x")
@@ -2182,6 +2236,67 @@ def selftest():
         rc, out, err = wt(RF, "merge", "feat/x", "--dry-run")
         check("a feat/* head merged into another feature branch is never deleted",
               rc == 0 and "--delete-branch" not in out, (rc, out, err))
+
+        # fix round 1: verified approvals, lookups that fail closed, base mismatch, prune + lease
+        reset_stub()
+        canned("pr_list_base_merged_feat_x.json", subs_json + [
+            {"number": 5, "title": "Old", "headRefOid": "d" * 40, "mergeCommit": {"oid": "f" * 40},
+             "url": "https://github.com/example/proj/pull/5"}])
+        canned("login", "me\n")
+        canned("comments_7.json", [cm("me", verdict_line(CHANGES, sub_head), "2026-01-02T00:00:00Z", 2)])
+        rc, out, err = wt(RF, "feature-pr", "x", "--dry-run")
+        check("feature-pr: a sub-PR without an APPROVE is NOT verified, never 'approved', and its commit is not covered",
+              rc == 0 and "(approved at %s)" % sub_head not in out and "- #7 Sub (the newest verdict is CHANGES" in out
+              and "NOT verified: review as new code (2)" in out, (rc, out, err))
+        check("feature-pr: a PR whose merge commit is not on the branch is not listed", "#5 " not in out, out)
+        canned("comments_7.json", sub_ok)
+        canned("pr_list_open.json", [{"number": 9, "baseRefName": "main"}])
+        rc, out, err = wt(RF, "feature-pr", "x")
+        calls = [e["argv"] for e in log()]
+        check("feature-pr is re-runnable: an existing final PR gets its body refreshed, not a failing create",
+              rc == 0 and any(c[:3] == ["pr", "edit", "9"] and "--body" in c for c in calls)
+              and not any(c[:2] == ["pr", "create"] for c in calls), (rc, out, err, calls))
+        setup_gate(final_ok, v=final_view)
+        canned("pr_list_base_open_feat_x.json", '{"unexpected": true}')
+        rc, out, err = wt(RF, "merge", "feat/x", "--dry-run")
+        check("open-PR lookup: a non-list answer keeps the branch",
+              rc == 0 and "--delete-branch" not in out and "could not check" in out, (rc, out, err))
+        setup_gate(final_ok, v=final_view)
+        open(os.path.join(stubdir, "fail_list"), "w").write("1")
+        rc, out, err = wt(RF, "merge", "feat/x")
+        mc = [e["argv"] for e in log() if e["argv"][:2] == ["pr", "merge"]]
+        check("open-PR lookup: a failed lookup keeps the branch end to end (real merge, no --delete-branch)",
+              rc == 0 and len(mc) == 1 and "--delete-branch" not in mc[0] and "could not check" in out, (rc, out, err, mc))
+        rc, out, err = wt(RF, "merge", "feat/nope")
+        check("merge of a feat branch missing on origin is refused up front (4)", rc == 4 and "not found" in err, (rc, err))
+        # base mismatch
+        rc, out, err = wt(RF, "new", "sub2", "--base", "feat/x")
+        PS2 = os.path.join(RF, ".worktrees", "sub2")
+        commit(PS2, "s2.txt", "s2\n", "sub2 work")
+        g(PS2, "push", "-q", "-u", "origin", "sub2")
+        h2 = g(PS2, "rev-parse", "HEAD")
+        setup_gate([cm("me", verdict_line(APPROVE, h2), "2026-01-02T00:00:00Z", 2)],
+                   v=dict(sub_view, headRefOid=h2, baseRefName="main"))
+        rc, out, err = wt(PS2, "merge")
+        check("merge refuses when the PR was retargeted away from the recorded base, naming both",
+              rc == 1 and "feat/x" in err and "main" in err and "retarget" in err
+              and not any(e["argv"][:2] == ["pr", "merge"] for e in log()), (rc, out, err))
+        setup_gate([cm("me", verdict_line(APPROVE, h2), "2026-01-02T00:00:00Z", 2)],
+                   v=dict(sub_view, headRefOid=h2, baseRefName="feat/x"))
+        rc, out, err = wt(PS2, "merge", "--dry-run")
+        check("merge with a matching base proceeds and prints the base", rc == 0 and "merges sub2 into feat/x" in out, (rc, out, err))
+        # prune + lease
+        rc, out, err = wt(RF, "feature", "y", "--dry-run")
+        check("feature pushes with a lease that expects the branch absent",
+              rc == 0 and "--force-with-lease=refs/heads/feat/y:" in out, (rc, out, err))
+        rc, out, err = wt(RF, "feature", "y")
+        check("feature y created", rc == 0 and g(RF, "ls-remote", "--heads", "origin", "feat/y") != "", (rc, err))
+        sh(["git", "--git-dir", os.path.join(T, "featrepo.git"), "update-ref", "-d", "refs/heads/feat/y"], T)
+        rc, out, err = wt(RF, "new", "sub3", "--base", "feat/y")
+        check("new --base prunes: a feature branch deleted on origin is not a base (stale tracking ref)",
+              rc == 1 and "does not exist" in err, (rc, err))
+        rc, out, err = wt(RF, "feature", "y")
+        check("feature prunes: a branch deleted on origin can be created again", rc == 0, (rc, err))
 
     print("%d failed" % len(fails) if fails else "all ok")
     return 1 if fails else 0
