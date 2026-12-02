@@ -57,8 +57,9 @@ that absorbed unreviewed commits is a CHANGES. The body describes the branch tip
 the branch moves, rerun `wt feature-pr` to refresh it.
 
 ## Merging
-Rebase onto the default branch and run the checks BEFORE asking for review, so the approved sha is
-the one that merges. On that APPROVE the session ends its
+Bring the branch up to date with the default branch using `wt sync` (it merges the base and pushes
+without a force-push; a rebase also works) and run the checks BEFORE asking for review, so the
+approved sha is the one that merges. On that APPROVE the session ends its
 reply with a question naming exactly one PR, `merge #N?` (`merge #N in owner/repo?` when the session's folder is not a checkout of the PR's repo), and runs `wt merge` only after the user
 answers yes (or types `merge #N`). A hook records that human prompt as the authorization (30
 minutes, that PR, once); an APPROVE alone merges nothing, and a session that merges without the

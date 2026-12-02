@@ -711,17 +711,50 @@ def _owner_repo(url):
     return m.group(1), m.group(2)
 
 
+PR_FIELDS = "number,headRefName,headRefOid,state,url,title,baseRefName"
+
+
+def _pr_number(name):
+    m = re.fullmatch(r"#?(\d+)", name or "")
+    return int(m.group(1)) if m else None
+
+
+def resolve_target(gh, main, name, allow_feature=True):
+    """(path, branch, view). A worktree name or branch first, then a feat/ branch (merge only), then a
+    PR number (`77` or `#77`): the PR's head branch and the worktree on it (same branch name, else same
+    HEAD commit). `branch` is the LOCAL branch; the PR's own head name is view['headRefName']."""
+    try:
+        w = find_worktree(main, name)
+        return w["path"], w["branch"], None
+    except Die:
+        if allow_feature and (name or "").startswith(FEATURE_PREFIX):
+            # The final PR's head, feat/<name>, has no worktree: it is merged by branch name.
+            return None, name, None
+        num = _pr_number(name)
+        if num is None:
+            raise
+    try:
+        view = gh.json(["pr", "view", str(num), "--json", PR_FIELDS], main)
+    except GhError as exc:
+        raise Die(1, "gh failed: %s" % exc)
+    ref, oid = view.get("headRefName") or "", view.get("headRefOid") or ""
+    wts = [w for w in list_worktrees(main) if not w["main"]]
+    for w in wts:
+        if ref and w["branch"] == ref:
+            return w["path"], w["branch"], view
+    for w in wts:
+        if oid and git(w["path"], "rev-parse", "HEAD", check=False).stdout.strip() == oid:
+            return w["path"], w["branch"], view
+    if allow_feature and ref.startswith(FEATURE_PREFIX):
+        return None, ref, view
+    raise Die(1, "PR #%s (head %s) has no worktree here (see: wt.py list)" % (num, ref or "?"))
+
+
 def cmd_merge(args, cfg):
     main, common = repo_main()
     default = default_branch(main)
-    try:
-        w = find_worktree(main, args.name)
-        branch, path = w["branch"], w["path"]
-    except Die:
-        # The final PR's head, feat/<name>, has no worktree: it is merged by branch name.
-        if not (args.name or "").startswith(FEATURE_PREFIX):
-            raise
-        branch, path = args.name, None
+    gh = Gh(cfg)
+    path, branch, view = resolve_target(gh, main, args.name)
     if not branch or branch == default:
         raise Die(1, "%s is not on a non-default branch" % (path or branch))
     r = git(main, "fetch", "origin", check=False)
@@ -735,11 +768,16 @@ def cmd_merge(args, cfg):
         raise Die(4, "origin/%s not found; nothing to merge" % branch)
     remote = git(main, "rev-parse", "--verify", "-q", "refs/remotes/origin/" + branch, check=False).stdout.strip()
     if remote != head:
-        raise Die(4, "local HEAD %s is not origin/%s (%s); push first" % (
-            head[:10], branch, remote[:10] or "branch not on origin"))
-    gh = Gh(cfg)
+        # The PR's head branch may have another name on GitHub; its exact sha is compared below. Here
+        # only the certain case is refused without asking gh: no origin branch points at HEAD at all.
+        onorigin = git(main, "for-each-ref", "--points-at", head, "--format=%(refname)",
+                       "refs/remotes/origin", check=False).stdout.strip()
+        if not onorigin:
+            raise Die(4, "local HEAD %s is not origin/%s (%s); push first" % (
+                head[:10], branch, remote[:10] or "branch not on origin"))
     try:
-        view = gh.json(["pr", "view", branch, "--json", "number,headRefOid,state,url,title,baseRefName"], main)
+        if view is None:
+            view = gh.json(["pr", "view", branch, "--json", PR_FIELDS], main)
         owner, repo = _owner_repo(view.get("url"))
         login = gh.run(["api", "user", "--jq", ".login"], main).strip()
         comments = gh.json(["api", "--paginate",
@@ -751,7 +789,8 @@ def cmd_merge(args, cfg):
     if view.get("state") != "OPEN":
         raise Die(1, "PR #%s is %s, not OPEN" % (view["number"], view.get("state")))
     if view.get("headRefOid") != head:
-        raise Die(4, "PR head %s is not local HEAD %s" % (view.get("headRefOid"), head))
+        raise Die(4, "PR head %s is not local HEAD %s; push first" % (view.get("headRefOid"), head))
+    head_ref = view.get("headRefName") or branch   # the PR's head branch on GitHub, whatever the local name
     rec = recorded_base(main, branch) if path else None
     if rec and view.get("baseRefName") and view["baseRefName"] != rec:
         raise Die(1, "PR #%s targets %s but %s was cut from %s (recorded by wt new --base); a retarget "
@@ -785,12 +824,12 @@ def cmd_merge(args, cfg):
         raise Die(7, stale_approve_refusal(view["number"], orp))
     print("user consent found: %r" % grant.get("prompt"))
     base = view.get("baseRefName") or (recorded_base(main, branch) if path else None) or default
-    delete, why = may_delete_head(branch, base, default, open_prs_targeting(gh, main, branch))
+    delete, why = may_delete_head(head_ref, base, default, open_prs_targeting(gh, main, head_ref))
     merge = ["gh", "pr", "merge", str(view["number"]), "--squash"] + (["--delete-branch"] if delete else []) + [
         "--match-head-commit", head, "-R", "%s/%s" % (owner, repo)]
-    print("PR #%s merges %s into %s" % (view["number"], branch, base))
+    print("PR #%s merges %s into %s" % (view["number"], head_ref, base))
     if not delete:
-        print("remote branch %s will be kept: %s" % (branch, why))
+        print("remote branch %s will be kept: %s" % (head_ref, why))
     if args.dry_run:
         print("dry run, would do (PR base %s):" % base)
         print("  " + shlex.join(merge))
@@ -852,6 +891,65 @@ def cmd_merge(args, cfg):
         live.add(main, text, cfg)
     except Exception as exc:
         print("warning: live context not updated (%s)" % exc, file=sys.stderr)
+    return 0
+
+
+def cmd_sync(args, cfg):
+    """Bring a PR branch up to date with its base by MERGING the base in and pushing plainly:
+    no rebase, no force-push (a force-push is blocked in auto mode, and a hand-chained rebase once
+    pushed a half-rebased HEAD)."""
+    main, common = repo_main()
+    default = default_branch(main)
+    gh = Gh(cfg)
+    path, branch, view = resolve_target(gh, main, args.name, allow_feature=False)
+    if view is None:
+        try:
+            view = gh.json(["pr", "view", branch, "--json", PR_FIELDS], main)
+        except (GhError, Die):
+            view = {}
+    if not isinstance(view, dict):
+        view = {}
+    head_ref = view.get("headRefName") or branch
+    if not branch or branch == default:
+        raise Die(1, "%s is not on a non-default branch" % (path or branch))
+    if branch.startswith(FEATURE_PREFIX) or head_ref.startswith(FEATURE_PREFIX):
+        raise Die(1, "%s is a feature branch: syncing it with %s would put an unreviewed merge commit "
+                     "into the final feature PR. A feature branch is updated only by merging reviewed "
+                     "sub-PRs; resolve conflicts on a sub-PR branch (wt sync <sub-PR>) instead."
+                  % (head_ref, default))
+    if is_dirty(path):
+        raise Die(4, "%s has uncommitted changes; commit them, then retry" % path)
+    base = view.get("baseRefName") or default
+    cmds = [["git", "fetch", "origin"], ["git", "merge", "--no-edit", "origin/" + base],
+            ["git", "push", "origin", "HEAD:" + head_ref]]
+    if args.dry_run:
+        print("dry run, would do in %s:" % path)
+        for c in cmds:
+            print("  " + shlex.join(c))
+        return 0
+    r = git(path, "fetch", "origin", check=False)
+    if r.returncode != 0:
+        raise Die(1, "git fetch origin failed: %s" % r.stderr.strip())
+    if git(path, "rev-parse", "--verify", "-q", "refs/remotes/origin/" + base, check=False).returncode != 0:
+        raise Die(1, "origin/%s not found" % base)
+    if git(path, "merge-base", "--is-ancestor", "origin/" + base, "HEAD", check=False).returncode == 0:
+        print("%s already contains origin/%s; nothing to sync, nothing pushed" % (head_ref, base))
+        return 0
+    r = git(path, "merge", "--no-edit", "origin/" + base, check=False)
+    if r.returncode != 0:
+        files = gout(path, "diff", "--name-only", "--diff-filter=U").splitlines()
+        git(path, "merge", "--abort", check=False)
+        print("merge of origin/%s conflicts in:" % base, file=sys.stderr)
+        for f in files or ["(unknown; see: git merge origin/%s)" % base]:
+            print("  " + f, file=sys.stderr)
+        raise Die(5, "merge aborted, worktree left as it was, nothing pushed. Resolve the conflicts "
+                     "by hand in %s (git merge origin/%s), commit, then push." % (path, base))
+    r = git(path, "push", "origin", "HEAD:" + head_ref, check=False)
+    if r.returncode != 0:
+        raise Die(1, "push of %s failed (not forced): %s" % (head_ref, r.stderr.strip()))
+    print("merged origin/%s into %s and pushed it (no force)" % (base, head_ref))
+    print("NOTE: the head sha changed, so any earlier APPROVE verdict no longer applies. "
+          "A fresh review of the new head is needed before merging.")
     return 0
 
 
@@ -1096,6 +1194,9 @@ def build_parser():
     p = sub.add_parser("merge")
     p.add_argument("name", nargs="?")
     p.add_argument("--dry-run", action="store_true")
+    p = sub.add_parser("sync")
+    p.add_argument("name")
+    p.add_argument("--dry-run", action="store_true")
     sub.add_parser("list")
     p = sub.add_parser("rm")
     p.add_argument("name")
@@ -1108,7 +1209,7 @@ def build_parser():
     return ap
 
 
-COMMANDS = {"feature": cmd_feature, "feature-pr": cmd_feature_pr, "new": cmd_new, "pr": cmd_pr, "merge": cmd_merge, "list": cmd_list, "rm": cmd_rm,
+COMMANDS = {"feature": cmd_feature, "feature-pr": cmd_feature_pr, "new": cmd_new, "pr": cmd_pr, "merge": cmd_merge, "sync": cmd_sync, "list": cmd_list, "rm": cmd_rm,
             "gc": cmd_gc, "install-hooks": cmd_install_hooks}
 
 
@@ -2297,6 +2398,137 @@ def selftest():
               rc == 1 and "does not exist" in err, (rc, err))
         rc, out, err = wt(RF, "feature", "y")
         check("feature prunes: a branch deleted on origin can be created again", rc == 0, (rc, err))
+
+        # merge by PR number, a mismatched head branch name, and `wt sync`
+        def pushed_as(name, remote_name):
+            wt(R, "new", name)
+            pp = os.path.join(R, ".worktrees", name)
+            commit(pp, name + ".txt", name + "\n")
+            g(pp, "push", "-q", "origin", "HEAD:" + remote_name)
+            return pp, g(pp, "rev-parse", "HEAD")
+
+        def merge_ready(v, pr_head):
+            setup_gate([cm("me", verdict_line(APPROVE, pr_head), "2026-01-02T00:00:00Z", 2)], v=v)
+            canned("check_runs.json", {"total_count": 0, "check_runs": []})
+
+        bn, bn_sha = pushed_wt("bynum")
+        bview = dict(view, number=31, headRefOid=bn_sha, headRefName="bynum", baseRefName="main",
+                     url="https://github.com/example/proj/pull/31")
+        merge_ready(bview, bn_sha)
+        rc, out, err = wt(R, "merge", "31", "--dry-run")
+        check("merge by PR number: finds the worktree on the PR's head branch",
+              rc == 0 and "merges bynum into main" in out and "user consent found" in out, (rc, out, err))
+        rc, out, err = wt(R, "merge", "#31", "--dry-run")
+        check("merge by #PR number works too", rc == 0 and "merges bynum into main" in out, (rc, out, err))
+        rc, out, err = wt(R, "merge", "31")
+        mc = [e["argv"] for e in log() if e["argv"][:2] == ["pr", "merge"]]
+        check("merge by PR number merges that PR, pinned to the head, consent keyed on (repo, number)",
+              rc == 0 and len(mc) == 1 and mc[0][2] == "31" and bn_sha in mc[0] and not os.path.isdir(bn),
+              (rc, out, err, mc))
+        rc, out, err = wt(R, "merge", "9999")
+        check("merge of a number that is neither a worktree nor a PR here is refused",
+              rc != 0 and "9999" in err or "gh failed" in err, (rc, err))
+
+        wn, wn_sha = pushed_wt("77")
+        na, na_sha = pushed_wt("numa")
+        nview = dict(view, number=77, headRefOid=na_sha, headRefName="numa", baseRefName="main",
+                     url="https://github.com/example/proj/pull/77")
+        merge_ready(nview, na_sha)
+        rc, out, err = wt(R, "merge", "77", "--dry-run")
+        check("merge: a worktree named like a number wins over the PR number",
+              rc == 4 and "PR head" in err and "merges" not in out, (rc, out, err))
+
+        mm, mm_sha = pushed_as("mmlocal", "mmremote")
+        mview = dict(view, number=33, headRefOid=mm_sha, headRefName="mmremote", baseRefName="main",
+                     url="https://github.com/example/proj/pull/33")
+        merge_ready(mview, mm_sha)
+        rc, out, err = wt(R, "merge", "33", "--dry-run")
+        check("merge: local branch name differs from the PR head name; pushed check uses the PR head sha",
+              rc == 0 and "merges mmremote into main" in out and "--delete-branch" in out, (rc, out, err))
+        canned("pr_list_base_open_mmremote.json", [{"number": 99}])
+        rc, out, err = wt(R, "merge", "33", "--dry-run")
+        check("merge: the #178 check asks about headRefName, so a PR targeting mmremote keeps the branch",
+              rc == 0 and "--delete-branch" not in out and "#99 target mmremote" in out, (rc, out, err))
+        check("merge: open-PR lookup used the head name, never the local name",
+              any(e["argv"][:2] == ["pr", "list"] and "mmremote" in e["argv"] for e in log())
+              and not any(e["argv"][:2] == ["pr", "list"] and "mmlocal" in e["argv"] for e in log()))
+        commit(mm, "mm2.txt", "more\n")
+        rc, out, err = wt(R, "merge", "mmlocal", "--dry-run")
+        check("merge: an unpushed commit on a mismatched branch is still refused (4)",
+              rc == 4 and "push first" in err, (rc, err))
+
+        SR = mkrepo("syncrepo")
+
+        def sync_wt(name, remote_name=None, fname=None, text="x\n"):
+            wt(SR, "new", name)
+            pp = os.path.join(SR, ".worktrees", name)
+            commit(pp, fname or name + ".txt", text)
+            g(pp, "push", "-q", "origin", "HEAD:" + (remote_name or name))
+            g(pp, "fetch", "-q", "origin")
+            return pp
+
+        def advance_main(fname, text):
+            commit(SR, fname, text, "main moves")
+            g(SR, "push", "-q", "origin", "main")
+
+        sa = sync_wt("synca")
+        advance_main("m1.txt", "m1\n")
+        reset_stub()
+        rc, out, err = wt(SR, "sync", "synca")
+        g(sa, "fetch", "-q", "origin")
+        check("sync clean: merges the base, pushes plainly, reminds that the head sha changed",
+              rc == 0 and "no force" in out and "fresh review" in out
+              and g(sa, "rev-parse", "HEAD") == g(sa, "rev-parse", "origin/synca")
+              and len(g(sa, "rev-list", "--parents", "-n1", "HEAD").split()) == 3
+              and os.path.exists(os.path.join(sa, "m1.txt")), (rc, out, err))
+        before = g(sa, "rev-parse", "origin/synca")
+        rc, out, err = wt(SR, "sync", "synca")
+        check("sync up to date: says so and pushes nothing",
+              rc == 0 and "nothing pushed" in out and g(sa, "rev-parse", "origin/synca") == before, (rc, out, err))
+
+        sb = sync_wt("syncb", fname="README", text="branch side\n")
+        advance_main("README", "main side\n")
+        sb_head = g(sb, "rev-parse", "HEAD")
+        rc, out, err = wt(SR, "sync", "syncb")
+        g(sb, "fetch", "-q", "origin")
+        check("sync conflict: aborts, names the files, exits 5, pushes nothing",
+              rc == 5 and "README" in err and g(sb, "rev-parse", "HEAD") == sb_head
+              and g(sb, "rev-parse", "origin/syncb") == sb_head and not is_dirty(sb)
+              and sh(["git", "rev-parse", "-q", "--verify", "MERGE_HEAD"], sb)[0] != 0, (rc, out, err))
+
+        sf = sync_wt("featwt")
+        g(sf, "branch", "-m", "feat/featwt")
+        sf_head = g(sf, "rev-parse", "HEAD")
+        rc, out, err = wt(SR, "sync", "featwt")
+        check("sync refuses a feat/ branch and says why",
+              rc == 1 and "feature branch" in err and "unreviewed merge" in err
+              and g(sf, "rev-parse", "HEAD") == sf_head, (rc, out, err))
+
+        sc = sync_wt("syncc")
+        advance_main("m3.txt", "m3\n")
+        sc_head = g(sc, "rev-parse", "HEAD")
+        rc, out, err = wt(SR, "sync", "syncc", "--dry-run")
+        check("sync --dry-run prints the commands and changes nothing",
+              rc == 0 and "git merge --no-edit origin/main" in out and "HEAD:syncc" in out
+              and "--force" not in out and g(sc, "rev-parse", "HEAD") == sc_head, (rc, out, err))
+        open(os.path.join(sc, "wip.txt"), "w").write("w\n")
+        rc, out, err = wt(SR, "sync", "syncc")
+        check("sync refuses a dirty worktree (4)", rc == 4 and "uncommitted" in err, (rc, err))
+        os.remove(os.path.join(sc, "wip.txt"))
+
+        sd = sync_wt("syncd", remote_name="syncd-remote")
+        advance_main("m4.txt", "m4\n")
+        sd_head = g(sd, "rev-parse", "HEAD")
+        reset_stub()
+        canned("pr_view.json", {"number": 61, "headRefName": "syncd-remote", "headRefOid": sd_head,
+                                "baseRefName": "main", "state": "OPEN",
+                                "url": "https://github.com/example/proj/pull/61"})
+        rc, out, err = wt(SR, "sync", "61")
+        g(sd, "fetch", "-q", "origin")
+        check("sync by PR number: merges the PR's base and pushes to the PR's head branch name",
+              rc == 0 and g(sd, "rev-parse", "HEAD") == g(sd, "rev-parse", "origin/syncd-remote")
+              and g(sd, "rev-parse", "HEAD") != sd_head and os.path.exists(os.path.join(sd, "m4.txt")),
+              (rc, out, err))
 
     print("%d failed" % len(fails) if fails else "all ok")
     return 1 if fails else 0
