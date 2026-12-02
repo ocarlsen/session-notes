@@ -1049,11 +1049,12 @@ def cmd_feature_pr(args, cfg):
     print(body)
     try:
         existing = gh.json(["pr", "list", "--head", branch, "--state", "open",
-                            "--json", "number,baseRefName", "--limit", "20"], main)
+                            "--json", "number,baseRefName,isCrossRepository", "--limit", "20"], main)
     except GhError as exc:
         raise Die(1, "gh failed: %s" % exc)
     existing = [p for p in (existing if isinstance(existing, list) else [])
-                if isinstance(p, dict) and p.get("baseRefName") == default]
+                if isinstance(p, dict) and p.get("baseRefName") == default
+                and not p.get("isCrossRepository")]
     if existing:
         cmd = ["pr", "edit", str(existing[0]["number"]), "--body", body]
         what = "refresh the body of PR #%s" % existing[0]["number"]
@@ -2201,8 +2202,7 @@ def selftest():
         check("feature-pr --dry-run lists the verified sub-PR with its approved head and flags the uncovered commit",
               rc == 0 and "#7 Sub (approved at %s)" % sub_head in out
               and "unreviewed conflict fix" in out and "NOT verified: review as new code (1)" in out
-              and "--base main" in out and ("describes origin/feat/x at %s" % xs) not in out
-              and "feat/x at " in out
+              and "--base main" in out and ("feat/x at %s" % xs) in out
               and "--head feat/x" in out and "s.txt" in out
               and not any(e["argv"][:2] == ["pr", "create"] for e in log()), (rc, out, err))
         rc, out, err = wt(RF, "feature-pr", "x")
@@ -2256,6 +2256,21 @@ def selftest():
         check("feature-pr is re-runnable: an existing final PR gets its body refreshed, not a failing create",
               rc == 0 and any(c[:3] == ["pr", "edit", "9"] and "--body" in c for c in calls)
               and not any(c[:2] == ["pr", "create"] for c in calls), (rc, out, err, calls))
+        canned("pr_list_open.json", [{"number": 12, "baseRefName": "main", "isCrossRepository": True},
+                                     {"number": 9, "baseRefName": "main", "isCrossRepository": False}])
+        n0 = len(log())
+        rc, out, err = wt(RF, "feature-pr", "x")
+        calls = [e["argv"] for e in log()][n0:]
+        check("feature-pr: an open PR from a fork with the same branch name is skipped, never edited",
+              rc == 0 and any(c[:3] == ["pr", "edit", "9"] for c in calls)
+              and not any(c[:3] == ["pr", "edit", "12"] for c in calls), (rc, out, err, calls))
+        canned("pr_list_open.json", [{"number": 12, "baseRefName": "main", "isCrossRepository": True}])
+        n0 = len(log())
+        rc, out, err = wt(RF, "feature-pr", "x")
+        calls = [e["argv"] for e in log()][n0:]
+        check("feature-pr: only a fork PR open means a new PR is created, the fork's is untouched",
+              rc == 0 and any(c[:2] == ["pr", "create"] for c in calls)
+              and not any(c[:2] == ["pr", "edit"] for c in calls), (rc, out, err, calls))
         setup_gate(final_ok, v=final_view)
         canned("pr_list_base_open_feat_x.json", '{"unexpected": true}')
         rc, out, err = wt(RF, "merge", "feat/x", "--dry-run")
