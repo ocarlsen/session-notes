@@ -454,6 +454,7 @@ def _resolve(cfg, base=None, env=None):
         if type(lv[k]) is not int or lv[k] <= 0:
             raise ConfigError("live.%s must be a positive integer, got %r" % (k, lv[k]))
     scopes = []
+    claude_stores = []  # each scope's custom Claude `store` (or ""), parallel to `scopes`
     for i, s in enumerate(cfg["scopes"]):
         if not isinstance(s, dict) or not s.get("name") or not s.get("root"):
             raise ConfigError("scopes[%d] needs a name and a root" % i)
@@ -471,8 +472,9 @@ def _resolve(cfg, base=None, env=None):
                               " the shared store IS the scope's store" % (i, s["name"], s["store"]))
         # The resolved scope the rest of the code sees: `store` is this agent's store, from
         # the one resolver below.
-        store = store_for({"root": root, "shared_store": shared,
-                           "claude_store": _abs(s["store"], base) if s.get("store") else ""},
+        claude_store = _abs(s["store"], base) if s.get("store") else ""
+        claude_stores.append(claude_store)
+        store = store_for({"root": root, "shared_store": shared, "claude_store": claude_store},
                           kind, cfg)
         manifest = s.get("manifest", "")
         if not isinstance(manifest, str):
@@ -521,6 +523,32 @@ def _resolve(cfg, base=None, env=None):
             raise ConfigError("scopes (%s) and (%s) resolve live_file to the same file %s; "
                               "each own scope needs its own" % (seen[real], s["name"], real))
         seen[real] = s["name"]
+    # Two owners (scopes, or a scope and the global store) must never share one store dir, for
+    # ANY agent: Claude Code's folder encoding maps '/', '.' and '-' alike, so /a/b.c and /a/b-c
+    # would silently share one store. Built only from the store resolvers above.
+    for agent in AGENTS:
+        owners = {}
+        for s, cs in zip(scopes, claude_stores):
+            path = os.path.realpath(store_for({"root": s["root"], "shared_store": s["shared_store"],
+                                               "claude_store": cs}, agent, cfg))
+            if path in owners:
+                raise ConfigError(
+                    "scopes (%s, root %s) and (%s, root %s) resolve to the same %s store %s: Claude "
+                    "Code's folder encoding maps '/', '.' and '-' alike; give one a distinct `store` "
+                    "(not with shared_store), or rename or move a root"
+                    % (owners[path][0], owners[path][1], s["name"], s["root"], agent, path))
+            owners[path] = (s["name"], s["root"])
+        if gshared:
+            gpath = shared_global_store(cfg)
+        else:
+            gpath = p["claude_global_store"] if agent == "claude" else p["codex_global_store"]
+        gpath = os.path.realpath(gpath)
+        if gpath in owners:
+            raise ConfigError(
+                "scope (%s, root %s) and the global store resolve to the same %s store %s: Claude "
+                "Code's folder encoding maps '/', '.' and '-' alike; give the scope a distinct `store` "
+                "(not with shared_store), or rename or move its root"
+                % (owners[gpath][0], owners[gpath][1], agent, gpath))
     w = cfg["wt"]
     if type(w["size_cap_kb"]) is not int or w["size_cap_kb"] <= 0:
         raise ConfigError("wt.size_cap_kb must be a positive integer, got %r" % (w["size_cap_kb"],))
@@ -1098,6 +1126,60 @@ store = "/tmp/beta-store"
             with open(f, "w") as fh:
                 fh.write(head + '[[scopes]]\nname = "x"\nroot = "/r/x"\n' + body)
             check("control loads: shared_store %s" % tag, bool(load(f)["scopes"]))
+    # Two store owners resolving to one store dir are refused at load, for EVERY agent.
+    with tempfile.TemporaryDirectory() as d:
+        d = os.path.realpath(d)
+        saved_home = os.environ.get("HOME")
+        os.environ["HOME"] = d
+        try:
+            f = os.path.join(d, "col.toml")
+            head = ('[paths]\nclaude_home = "%s/c"\nshared_stores_dir = "%s/st"\n[agent]\ncodex_home = "%s/x"\n'
+                    % (d, d, d))
+
+            def attempt(body, glob=""):
+                with open(f, "w") as fh:
+                    fh.write(head + glob + body)
+                try:
+                    load(f)
+                    return "loaded"
+                except ConfigError as exc:
+                    return str(exc)
+
+            def sc(name, root, extra=""):
+                return '[[scopes]]\nname = "%s"\nroot = "%s"\n%s' % (name, root, extra)
+
+            check("collision fixtures sit under the tempdir", _under(f, d))
+            got = attempt(sc("A", "/a/b.c") + sc("B", "/a/b-c"))
+            check("collision: /a/b.c vs /a/b-c refused for claude, naming both owners",
+                  "scopes (A, root /a/b.c) and (B, root /a/b-c) resolve to the same claude store "
+                  + os.path.join(d, "c", "projects", "-a-b-c", "memory") in got, got)
+            got = attempt(sc("A", "/a/b.c", "shared_store = true\n") + sc("B", "/a/b-c", "shared_store = true\n"))
+            check("collision: shared_store pair refused",
+                  "scopes (A, root /a/b.c) and (B, root /a/b-c) resolve to the same claude store "
+                  + os.path.join(d, "st", "-a-b-c") in got, got)
+            got = attempt(sc("A", "/a/b.c", 'store = "%s/own"\n' % d) + sc("B", "/a/b-c"))
+            check("collision: only codex collides (custom claude store on one) -> refused as codex",
+                  "resolve to the same codex store" in got and "(A, root /a/b.c)" in got, got)
+            got = attempt(sc("A", "/a/b.c") + sc("A2", "/a/b.c"))
+            check("collision: identical roots refused", "resolve to the same claude store" in got, got)
+            got = attempt(sc("H", d))
+            check("collision: scope at home vs the global store refused (claude)",
+                  "scope (H, root %s) and the global store resolve to the same claude store" % d in got, got)
+            got = attempt(sc("H", d, "shared_store = true\n"), glob="[global]\nshared = true\n")
+            check("collision: shared scope at home vs the shared global store refused",
+                  "scope (H, root %s) and the global store resolve to the same" % d in got
+                  and os.path.join(d, "st", global_slug()) in got, got)
+            check("control loads: distinct roots", attempt(sc("A", "/a/b") + sc("B", "/a/c")) == "loaded")
+            check("control loads: one shared-store scope and one per-agent scope on colliding names",
+                  attempt(sc("A", "/a/b.c", "shared_store = true\n") + sc("B", "/a/b-c")) == "loaded")
+            check("control loads: real-world style scopes under ~/Projects",
+                  attempt("".join(sc(n, "%s/Projects/%s" % (d, n)) for n in ("Alpha", "Beta", "Gamma"))
+                          + sc("Own", "%s/Documents/Fin" % d, 'live = "none"\n')) == "loaded")
+        finally:
+            if saved_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = saved_home
     # [global] shared: ONE global store for both agents; the per-agent stores stay as migration sources.
     with tempfile.TemporaryDirectory() as d:
         d = os.path.realpath(d)

@@ -4,9 +4,14 @@
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SANDBOX=$(mktemp -d)
-trap 'command rm -rf "$SANDBOX"' EXIT
+CONSENT_SNAP=$(mktemp -d)   # outside the tests' HOME, so no test can read or alter its baseline
+trap 'command rm -rf "$SANDBOX" "$CONSENT_SNAP"' EXIT
 REAL_HOME=$HOME
 MARK="$SANDBOX/.start"
+# Snapshot the real consent grants and seen/ names BEFORE the start marker exists, for the
+# end-of-run check below (a grants.json newer than the marker was written during this run).
+CONSENT="$REAL_HOME/.local/state/session-notes-consent"
+python3 "$ROOT/tests/consent_guard.py" snap "$CONSENT" "$CONSENT_SNAP"
 : > "$MARK"
 export HOME="$SANDBOX"
 export SESSION_NOTES_CONFIG="$SANDBOX/config.toml"
@@ -73,22 +78,39 @@ else
   echo "FAIL tests/test_codex_save_hardening.py"; echo "$out" | grep -v '^ok' | sed 's/^/    /'; fail=1
 fi
 
+if out=$(python3 "$ROOT/tests/consent_guard.py" --selftest 2>&1); then
+  echo "PASS tests/consent_guard.py"
+else
+  echo "FAIL tests/consent_guard.py"; echo "$out" | grep -v '^ok' | sed 's/^/    /'; fail=1
+fi
+
 # No test may write into the real home. session-notes' old default state lived
 # under ~/.claude/session-notes and its config lives under ~/.config/session-notes,
 # so anything created or changed there during this run is a leak out of the
 # sandbox; the state home is checked below. (The private leak-terms file is the user's own and is excluded.)
 # The consent hook in every LIVE session writes seen/<session uuid> on that
 # session's first prompt, so a marker named like a real session id (and the
-# seen directory's own mtime) is not a leak; any other name there still is.
+# seen directory's own mtime) is not a leak; any other name there still is. The same hook rewrites
+# grants.json (and its .lock / .<pid>.tmp siblings) when the human answers a merge question, so those
+# names are skipped here and grants.json is judged by content instead (tests/consent_guard.py, #166):
+# only grants from a session that had already prompted at run start may be new or changed.
+# Known limit: a forged grant reusing a real snapshotted session id looks like that session's own.
 UUID='????????-????-????-????-????????????'
 for d in "$REAL_HOME/.claude/session-notes" "$REAL_HOME/.config/session-notes" "$REAL_HOME/.local/state/session-notes-consent"; do
   [ -e "$d" ] || continue
   stray=$(find "$d" -newer "$MARK" ! -name leak-terms.txt ! -path "$d" \
             ! -path "$d/seen" ! -path "$d/seen/$UUID" 2>/dev/null)
+  if [ "$d" = "$CONSENT" ] && [ -n "$stray" ]; then
+    stray=$(echo "$stray" | python3 "$ROOT/tests/consent_guard.py" filter "$d")
+  fi
   if [ -n "$stray" ]; then
     echo "FAIL real HOME touched by the test run:"; echo "$stray" | sed 's/^/    /'; fail=1
   fi
 done
+if gout=$(python3 "$ROOT/tests/consent_guard.py" check "$CONSENT" "$CONSENT_SNAP" "$MARK" 2>&1); then :; else
+  echo "FAIL real HOME touched by the test run: $CONSENT/grants.json"
+  echo "$gout" | sed 's/^/    /'; fail=1
+fi
 # The runtime state home (~/.local/state/session-notes) is where a test that writes state would
 # leak now. Live hooks in the owner's own sessions write there all the time (the bus, the pane
 # registry and its pane_state, time-sense stamps in both agents' dirs, review prompts, the reflect
