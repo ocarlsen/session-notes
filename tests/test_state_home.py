@@ -730,6 +730,26 @@ def test_writable_roots(tmp):
         fh.write('[live]\npath = "%s/live-context.md"\n' % b.sh)
     rc, out = b.run("roots", "--codex-dir", codex)
     check("writable_roots: a live.path whose directory contains shared/ is refused", rc != 0 and "shared" in out, out)
+    # #109 F2: a live.path directly in ~/.local/state would make the merge-consent grants writable.
+    # The grant file lives under the passwd home, not $HOME, so the expected path is computed from it.
+    import pwd
+    pw_home = pwd.getpwuid(os.getuid()).pw_dir
+    grant_dir = os.path.join(pw_home, ".local", "state", "session-notes-consent")
+    with open(b.cfg, "w") as fh:
+        fh.write('[live]\npath = "%s/.local/state/live-context.md"\n' % pw_home)
+    rc, out = b.run("roots", "--codex-dir", codex)
+    check("writable_roots (#109 F2): a live dir that contains the consent grant dir is refused, naming it",
+          rc != 0 and grant_dir in out and "merge-consent" in out, out)
+    with open(b.cfg, "w") as fh:
+        fh.write('[live]\npath = "%s"\n' % os.path.join(pw_home, ".local", "state", "session-notes-consent", "live.md"))
+    rc, out = b.run("roots", "--codex-dir", codex)
+    check("writable_roots (#109 F2): a live dir that IS the consent grant dir is refused too",
+          rc != 0 and "merge-consent" in out, out)
+    with open(b.cfg, "w") as fh:
+        fh.write('[live]\npath = "%s/.local/state/sn-live/live-context.md"\n' % pw_home)
+    rc, out = b.run("roots", "--codex-dir", codex)
+    check("writable_roots (#109 F2, control): a live dir of its own beside it is accepted",
+          rc == 0 and os.path.join(pw_home, ".local", "state", "sn-live") in out, out)
 
 
 def copy_repo(tmp):
