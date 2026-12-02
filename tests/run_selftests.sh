@@ -4,14 +4,15 @@
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SANDBOX=$(mktemp -d)
-trap 'command rm -rf "$SANDBOX"' EXIT
+CONSENT_SNAP=$(mktemp -d)   # outside the tests' HOME, so no test can read or alter its baseline
+trap 'command rm -rf "$SANDBOX" "$CONSENT_SNAP"' EXIT
 REAL_HOME=$HOME
 MARK="$SANDBOX/.start"
-: > "$MARK"
-# Snapshot the real consent grants and seen/ names now, for the end-of-run check below.
+# Snapshot the real consent grants and seen/ names BEFORE the start marker exists, for the
+# end-of-run check below (a grants.json newer than the marker was written during this run).
 CONSENT="$REAL_HOME/.local/state/session-notes-consent"
-CONSENT_SNAP="$SANDBOX/consent-snap"
 python3 "$ROOT/tests/consent_guard.py" snap "$CONSENT" "$CONSENT_SNAP"
+: > "$MARK"
 export HOME="$SANDBOX"
 export SESSION_NOTES_CONFIG="$SANDBOX/config.toml"
 : > "$SESSION_NOTES_CONFIG"   # empty config = all defaults
@@ -78,35 +79,20 @@ fi
 # grants.json (and its .lock / .<pid>.tmp siblings) when the human answers a merge question, so those
 # names are skipped here and grants.json is judged by content instead (tests/consent_guard.py, #166):
 # only grants from a session that had already prompted at run start may be new or changed.
-# Drop the consent hook's lock and temp files (exact name shapes only) from a list of paths on stdin.
-# A function, not an inline case in $(...): bash 3.2's sh mode mis-parses that.
-consent_strays() {
-  while IFS= read -r p; do
-    case "$p" in
-      "$1/grants.json"|"$1/grants.json.lock") continue ;;
-      "$1"/grants.json.*.tmp)
-        x=${p#"$1"/grants.json.}; x=${x%.tmp}
-        case "$x" in
-          ''|*[!0-9]*) ;;
-          *) continue ;;
-        esac ;;
-    esac
-    echo "$p"
-  done
-}
+# Known limit: a forged grant reusing a real snapshotted session id looks like that session's own.
 UUID='????????-????-????-????-????????????'
 for d in "$REAL_HOME/.claude/session-notes" "$REAL_HOME/.config/session-notes" "$REAL_HOME/.local/state/session-notes-consent"; do
   [ -e "$d" ] || continue
   stray=$(find "$d" -newer "$MARK" ! -name leak-terms.txt ! -path "$d" \
             ! -path "$d/seen" ! -path "$d/seen/$UUID" 2>/dev/null)
   if [ "$d" = "$CONSENT" ] && [ -n "$stray" ]; then
-    stray=$(echo "$stray" | consent_strays "$d")
+    stray=$(echo "$stray" | python3 "$ROOT/tests/consent_guard.py" filter "$d")
   fi
   if [ -n "$stray" ]; then
     echo "FAIL real HOME touched by the test run:"; echo "$stray" | sed 's/^/    /'; fail=1
   fi
 done
-if gout=$(python3 "$ROOT/tests/consent_guard.py" check "$CONSENT" "$CONSENT_SNAP" 2>&1); then :; else
+if gout=$(python3 "$ROOT/tests/consent_guard.py" check "$CONSENT" "$CONSENT_SNAP" "$MARK" 2>&1); then :; else
   echo "FAIL real HOME touched by the test run: $CONSENT/grants.json"
   echo "$gout" | sed 's/^/    /'; fail=1
 fi
