@@ -50,8 +50,8 @@ that merges it into the default branch is reviewed like any other (verdict at th
 the user's yes), but the reviewer's question is narrower: is the combined diff exactly the
 already-approved sub-PRs plus any conflict fixes? `wt feature-pr` checks each sub-PR's verdict with
 the same gate `wt merge` uses and puts the ones that pass (with their approved head shas) in the PR
-body. Everything else is listed under "NOT verified": sub-PRs that fail the check (merged outside
-`wt`, no verdict, CHANGES, a stale sha) and commits no verified sub-PR produced. The reviewer
+body. Everything else is listed under "NOT verified": sub-PRs that fail the check (no verdict, CHANGES,
+a stale sha; how the PR was merged does not matter, only the verdict at its head sha) and commits no verified sub-PR produced. The reviewer
 checks the lists against the diff and reviews every NOT verified item as new code. A feature branch
 that absorbed unreviewed commits is a CHANGES. The body describes the branch tip named in it; if
 the branch moves, rerun `wt feature-pr` to refresh it.
