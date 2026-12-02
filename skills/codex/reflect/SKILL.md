@@ -32,6 +32,9 @@ Codex-specific points that matter most here:
   memory file, index line and RESUME change, then run `python3 $SESSION_NOTES/bin/codex_save.py
   commit` once, as a command on its own with exactly that text. Commit takes and releases the
   reflect lock itself, so skip the skill's own acquire (Step 5) and release (Step 8).
+- Steps 0, 0b and Step 8's exit-readiness line run only when `workflow.enabled` is true in the
+  config JSON (`SESSION_NOTES_AGENT=codex python3 $SESSION_NOTES/bin/notes_config.py`); otherwise
+  skip them, as the skill's Conventions say.
 - Nothing under `~/.claude` is read or written. If a step seems to need it, skip that step and
   say so in one line.
 - Step 5b's live-context line runs as `SESSION_NOTES_AGENT=codex python3 $SESSION_NOTES/bin/live.py

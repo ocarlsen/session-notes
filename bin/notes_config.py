@@ -154,6 +154,15 @@ DEFAULTS = {
         "size_cap_kb": 1024,
         # Private terms file for public repos (format: tests/leak_scan.py docstring).
         "leak_terms": "~/.config/session-notes/leak-terms.txt",
+        # Install the session-notes pre-commit hook when `wt new` cuts a worktree. Off by
+        # default; `wt.py install-hooks` installs it explicitly either way.
+        "pre_commit": False,
+    },
+    # bin/memory_index_lint.py: line caps for a MEMORY.md index.
+    "memory": {
+        # Max index lines for a feedback entry file's section / for every other entry.
+        "index_feedback_cap": 110,
+        "index_other_cap": 80,
     },
     # hooks/checkout_guard.py: refuse edits to tracked files on the default branch of a
     # main checkout, raw `gh pr merge`, and destructive git on a dirty tree.
@@ -489,6 +498,10 @@ def _resolve(cfg, base=None, env=None):
     w = cfg["wt"]
     if type(w["size_cap_kb"]) is not int or w["size_cap_kb"] <= 0:
         raise ConfigError("wt.size_cap_kb must be a positive integer, got %r" % (w["size_cap_kb"],))
+    for k in ("index_feedback_cap", "index_other_cap"):
+        v = cfg["memory"][k]
+        if type(v) is not int or v <= 0:
+            raise ConfigError("memory.%s must be a positive integer, got %r" % (k, v))
     if not all(isinstance(x, str) and x.strip() for x in w["public_repos"]):
         raise ConfigError("wt.public_repos must be a list of path strings")
     tg = cfg["review"]["test_globs"]
@@ -917,6 +930,32 @@ store = "/tmp/beta-store"
             check("wt.size_cap_kb 0 refused", False)
         except ConfigError:
             check("wt.size_cap_kb 0 refused", True)
+    # [wt].pre_commit and [memory] caps: defaults, kept values, bad values named.
+    with tempfile.TemporaryDirectory() as d:
+        f = os.path.join(d, "m.toml")
+        dflt = load(os.path.join(d, "none.toml"))
+        check("wt.pre_commit defaults off", dflt["wt"]["pre_commit"] is False)
+        check("memory caps default to 110 and 80",
+              dflt["memory"]["index_feedback_cap"] == 110 and dflt["memory"]["index_other_cap"] == 80)
+        with open(f, "w") as fh:
+            fh.write("[wt]\npre_commit = true\n[memory]\nindex_feedback_cap = 5\nindex_other_cap = 6\n")
+        got = load(f)
+        check("wt.pre_commit and memory caps kept",
+              got["wt"]["pre_commit"] is True and got["memory"]["index_feedback_cap"] == 5
+              and got["memory"]["index_other_cap"] == 6)
+        for body, key in (('[wt]\npre_commit = "yes"\n', "wt.pre_commit"),
+                          ('[wt]\npre_commit = 1\n', "wt.pre_commit"),
+                          ('[memory]\nindex_feedback_cap = 0\n', "memory.index_feedback_cap"),
+                          ('[memory]\nindex_other_cap = -3\n', "memory.index_other_cap"),
+                          ('[memory]\nindex_other_cap = true\n', "memory.index_other_cap"),
+                          ('[memory]\nindex_feedback_cap = "9"\n', "memory.index_feedback_cap")):
+            with open(f, "w") as fh:
+                fh.write(body)
+            try:
+                load(f)
+                check("%s bad value refused" % key, False)
+            except ConfigError as exc:
+                check("%s bad value refused: %s" % (key, body.split("\n")[1]), key in str(exc))
     # [checkout_guard] defaults and validation.
     with tempfile.TemporaryDirectory() as d:
         f = os.path.join(d, "g.toml")

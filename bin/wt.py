@@ -547,11 +547,15 @@ def cmd_new(args, cfg):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     git(main, "worktree", "add", path, "-b", name, "origin/" + default)
     if not hook_present(common):
-        try:
-            install_hooks(main, out=sys.stderr)
-        except (Die, OSError) as exc:
-            print("warning: pre-commit hook not installed: %s" % getattr(exc, "msg", exc),
-                  file=sys.stderr)
+        if cfg["wt"]["pre_commit"]:
+            try:
+                install_hooks(main, out=sys.stderr)
+            except (Die, OSError) as exc:
+                print("warning: pre-commit hook not installed: %s" % getattr(exc, "msg", exc),
+                      file=sys.stderr)
+        else:
+            print("pre-commit hook not installed (set [wt] pre_commit = true in the config, "
+                  "or run wt.py install-hooks)", file=sys.stderr)
     print("worktree %s on branch %s (from origin/%s)" % (path, name, default), file=sys.stderr)
     print(path)
     return 0
@@ -1000,9 +1004,10 @@ def selftest():
         os.makedirs(env["HOME"])
         os.environ.update({k: env[k] for k in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM")})
 
-        def write_cfg(extra="", cap=1024, public=(), terms=None):
+        def write_cfg(extra="", cap=1024, public=(), terms=None, pre_commit=True):
             with open(cfgfile, "w") as fh:
                 fh.write('[wt]\ntoken_command = "echo test-token"\nsize_cap_kb = %d\n' % cap)
+                fh.write("pre_commit = %s\n" % ("true" if pre_commit else "false"))
                 fh.write("public_repos = [%s]\n" % ", ".join('"%s"' % p for p in public))
                 if terms:
                     fh.write('leak_terms = "%s"\n' % terms)
@@ -1638,6 +1643,29 @@ def selftest():
         rc, out, err = wt(R13, "new", "w3")
         check("new: a hook-install failure warns, still prints the path, exit 0",
               rc == 0 and out.strip() == os.path.join(R13, ".worktrees", "w3") and "warning" in err, (rc, out, err))
+
+        # pre_commit = false (the default): `wt new` installs nothing and says how to enable it
+        write_cfg(pre_commit=False)
+        R14 = mkrepo("newnohook")
+        rc, out, err = wt(R14, "new", "w4")
+        check("new: pre_commit false installs no hook, prints one enabling line, still prints the path",
+              rc == 0 and out.strip() == os.path.join(R14, ".worktrees", "w4")
+              and not hook_present(os.path.join(R14, ".git"))
+              and err.count("[wt] pre_commit = true") == 1 and "install-hooks" in err, (rc, out, err))
+        rc, out, err = wt(T, "install-hooks", R14)
+        check("new: install-hooks still installs the hook explicitly when pre_commit is false",
+              rc == 0 and hook_present(os.path.join(R14, ".git")), (rc, out, err))
+        rc, out, err = wt(R14, "new", "w5")
+        check("new: nothing printed about the hook once it is present",
+              rc == 0 and "pre_commit" not in err, (rc, out, err))
+        write_cfg()
+        with open(cfgfile, "w") as fh:
+            fh.write('[wt]\ntoken_command = "echo test-token"\n')
+        R15 = mkrepo("newdefault")
+        rc, out, err = wt(R15, "new", "w6")
+        check("new: the default config (no pre_commit key) installs no hook",
+              rc == 0 and not hook_present(os.path.join(R15, ".git")), (rc, out, err))
+        write_cfg()
 
         # N4: an edited verdict comment is refused
         edited = dict(cm("me", verdict_line(APPROVE, sha), "2026-01-01T00:00:00Z", 5),

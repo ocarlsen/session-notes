@@ -28,7 +28,10 @@ plain Python 3.9+ with no dependencies.
 
 - **`/reflect`** at the end of a session saves lasting lessons and where
   things stand (`RESUME.md`) to the project's memory store. Concurrent
-  reflects take turns under a lock.
+  reflects take turns under a lock. With the workflow pack on
+  (`[workflow] enabled = true`) it also offers to commit the session's
+  changes, triages the work items the session filed, and ends with an
+  exit-readiness line; with it off, those steps are skipped.
 - **`/refresh`** mid-session reloads memory and reports what changed since
   the session started, because Claude Code reads memory once, at startup.
   `/reflect` re-reads each file again right before it writes, so a late

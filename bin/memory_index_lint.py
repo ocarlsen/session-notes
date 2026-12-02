@@ -42,6 +42,7 @@ sys.path.insert(0, BIN)
 import boot_budget  # noqa: E402
 import notes_config  # noqa: E402
 
+# Defaults; [memory] index_feedback_cap / index_other_cap override them (notes_config.py).
 FEEDBACK_CAP = 110
 OTHER_CAP = 80
 
@@ -110,9 +111,13 @@ def parse_index(text):
     return {t: (line, hook) for t, line, hook in parse_index_lines(text)}
 
 
-def cap_for(target):
+def cap_for(target, cfg=None):
+    """The hook-length cap for an index target, from [memory] in the config (a bad
+    config exits loudly, never falls back to the defaults)."""
+    cfg = cfg or _load_config_or_exit()
     name = os.path.basename(target)
-    return FEEDBACK_CAP if name.startswith("feedback_") else OTHER_CAP
+    key = "index_feedback_cap" if name.startswith("feedback_") else "index_other_cap"
+    return cfg["memory"][key]
 
 
 def check_line(line):
@@ -472,6 +477,28 @@ def selftest():
             except Exception:
                 rc_missing = "traceback"
         check(rc_missing == 2, "a missing index file is refused (rc 2), not a traceback")
+
+        # --- [memory] caps come from the config; defaults equal the old constants ---
+        cap_cfg = d / "caps.toml"
+        cap_cfg.write_text("[memory]\nindex_feedback_cap = 10\nindex_other_cap = 20\n")
+        saved_env = os.environ.get("SESSION_NOTES_CONFIG")
+        try:
+            (d / "empty.toml").write_text("")
+            os.environ["SESSION_NOTES_CONFIG"] = str(d / "empty.toml")
+            check(cap_for("feedback_x.md") == 110 and cap_for("reference_x.md") == 80,
+                  "caps default to 110 (feedback) and 80 (other)")
+            os.environ["SESSION_NOTES_CONFIG"] = str(cap_cfg)
+            check(cap_for("feedback_x.md") == 10 and cap_for("reference_x.md") == 20,
+                  "[memory] index_feedback_cap / index_other_cap override the caps")
+            r11 = check_line("- [F](feedback_x.md) - " + "x" * 11)
+            r10 = check_line("- [F](feedback_x.md) - " + "x" * 10)
+            check(not r11["ok"] and r11["cap"] == 10 and r10["ok"],
+                  "check_line enforces the configured cap exactly at the boundary")
+        finally:
+            if saved_env is None:
+                os.environ.pop("SESSION_NOTES_CONFIG", None)
+            else:
+                os.environ["SESSION_NOTES_CONFIG"] = saved_env
 
         bad_cfg = d / "bad.toml"
         bad_cfg.write_text("this is not toml\n")
