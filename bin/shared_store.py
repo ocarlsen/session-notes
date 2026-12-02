@@ -1542,7 +1542,7 @@ sys.exit(c.main(sys.argv[1:]))""" % (BIN, queue)
 
         plain_before = snap(os.path.join(d, "claude", "projects", plain_slug), os.path.join(d, "codex", "session-notes", "projects", plain_slug))
         # Codex writes a fact; Claude's side (claude-mode store) reads it from the same files
-        rc, out, err = cs(["stage", "--store", "project", "--file", "project_from_codex.md"],
+        rc, out, err = cs(["stage", "--store", "project", "--file", "project_from_codex.md", "--base", "absent"],
                           "---\nname: from codex\ndescription: d\nmetadata:\n  type: project\n---\ncodex fact\n")
         check("codex_save stages into the shared store", rc == 0 and shared in out, (rc, out, err))
         cs(["stage", "--store", "project", "--index-line", "- [From Codex](project_from_codex.md) - learned in Codex"])
@@ -1552,7 +1552,7 @@ sys.exit(c.main(sys.argv[1:]))""" % (BIN, queue)
         # commit locks the stores its ITEMS write, not the cwd: a held store lock stops a shared-store
         # commit run from a folder outside the scope (red if commit used try_acquire on the state lock alone)
         commit_py = codex_save_py.replace("sys.exit(c.main(sys.argv[1:]))", "sys.exit(c.commit(timeout=1))")
-        rc, out, err = cs(["stage", "--store", "project", "--file", "project_locked.md"],
+        rc, out, err = cs(["stage", "--store", "project", "--file", "project_locked.md", "--base", "absent"],
                           "---\nname: locked\ndescription: d\nmetadata:\n  type: project\n---\nlocked fact\n")
         cs(["stage", "--store", "project", "--index-line", "- [Locked](project_locked.md) - written under a lock"])
         store_lock = os.path.join(shared, ".reflect.lock")
@@ -1593,7 +1593,7 @@ sys.exit(c.main(sys.argv[1:]))""" % (BIN, queue)
               plain_before == snap(os.path.join(d, "claude", "projects", plain_slug), os.path.join(d, "codex", "session-notes", "projects", plain_slug)))
 
         # --- harness label: present for both, marked in the index
-        rc, _, err = cs(["stage", "--store", "project", "--file", "feedback_codex_quirk.md", "--harness", "codex"],
+        rc, _, err = cs(["stage", "--store", "project", "--file", "feedback_codex_quirk.md", "--base", "absent", "--harness", "codex"],
                         "---\nname: q\ndescription: d\nmetadata:\n  type: feedback\n---\ncodex-only quirk\n")
         cs(["stage", "--store", "project", "--index-line", "- [Quirk](feedback_codex_quirk.md) - a Codex tool gotcha", "--harness", "codex"])
         rc2, out2, _ = cs(["commit"])

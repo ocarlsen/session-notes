@@ -34,7 +34,10 @@ no `reflect_lock.py acquire`/`release` of your own. The split is what keeps the 
 asking for approval on every write.
 
 1. **Stage** each change (runs inside the sandbox; it only writes `/tmp`):
-   - a memory file: `SESSION_NOTES_AGENT=codex python3 $SESSION_NOTES/bin/codex_save.py stage --store global --file NAME.md` with the whole file on stdin (`<<'EOF'`)
+   - a memory file: first `SESSION_NOTES_AGENT=codex python3 $SESSION_NOTES/bin/codex_save.py hash --store global --file NAME.md`
+     when you READ it (it prints a hash, or `absent` if the file does not exist yet), then
+     `SESSION_NOTES_AGENT=codex python3 $SESSION_NOTES/bin/codex_save.py stage --store global --file NAME.md --base <that hash or absent>`
+     with the whole file on stdin (`<<'EOF'`). Stage refuses a `--file` without `--base`.
      The frontmatter has this exact form; `type:` goes under `metadata:`, never at the top level (stage refuses that):
      ```
      ---
@@ -53,8 +56,12 @@ asking for approval on every write.
    `cd`, no env prefix, no `&&`), so the saved approval rule matches:
    `python3 $SESSION_NOTES/bin/codex_save.py commit`
    It waits for the reflect lock if another session holds it, applies the queue in order, and
-   releases the lock. A line starting `SKIPPED` means RESUME changed since you read it: re-read,
-   merge, stage again, commit again.
+   releases the lock. A line starting `SKIPPED` or `FAILED` means that change was NOT applied (a
+   memory file or RESUME changed since you read it, or a write failed). Commit then stops: that change
+   and everything staged after it are kept, not deleted, in a `held-*` folder whose paths it prints,
+   and it exits nonzero. Recover: re-read the file as it is now, merge your change into it, re-hash,
+   stage again with the new `--base`, and commit again. A later commit never applies held changes by
+   itself.
 
 ## Reporting a refresh
 

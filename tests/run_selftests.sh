@@ -67,6 +67,11 @@ if out=$(python3 "$ROOT/tests/test_fence_legacy.py" 2>&1); then
 else
   echo "FAIL tests/test_fence_legacy.py"; echo "$out" | grep -v '^ok' | sed 's/^/    /'; fail=1
 fi
+if out=$(python3 "$ROOT/tests/test_codex_save_hardening.py" 2>&1); then
+  echo "PASS tests/test_codex_save_hardening.py"
+else
+  echo "FAIL tests/test_codex_save_hardening.py"; echo "$out" | grep -v '^ok' | sed 's/^/    /'; fail=1
+fi
 
 # No test may write into the real home. session-notes' old default state lived
 # under ~/.claude/session-notes and its config lives under ~/.config/session-notes,

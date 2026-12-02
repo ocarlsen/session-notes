@@ -12,7 +12,8 @@ command whose arguments change can never be approved once and for all.
 This splits a save into:
 
   stage   python3 <repo>/bin/codex_save.py stage --store global|project ...  < content
-          Queues one change in /tmp/session-notes-<uid>/<thread>/. Writes only /tmp, which
+          Queues one change in /tmp/session-notes-<uid>/<thread>/ (below home-<hash>/ when HOME is
+          not the account's own home). Writes only /tmp, which
           the sandbox allows, so it never asks. The arguments may differ every time.
 
   commit  python3 <repo>/bin/codex_save.py commit
@@ -20,10 +21,16 @@ This splits a save into:
           approves it for good. It takes the reflect lock (waiting for another holder),
           applies this thread's queue in order, releases the lock and clears the queue.
           If the global store moved, that queued change is set aside in a retired-*
-          folder for review and restaging against the current global store.
+          folder for review and restaging against the current global store. The first
+          change that fails or is skipped (stale base hash, any error) stops the commit:
+          it and every change after it are moved, not deleted, into a held-* folder in the
+          queue, their paths are printed with how to recover, and commit exits nonzero.
+          Held changes are never applied by a later commit.
 
 What a staged change can be:
-  --file NAME.md                 a memory file (content on stdin), created or replaced
+  --file NAME.md --base SHA      a memory file (content on stdin), created or replaced, only if the
+                                 file on disk still hashes to SHA (`hash --store ... --file NAME.md`
+                                 prints it, or `absent` for a new file); otherwise commit holds it
   --index-line "- [T](f.md) - h" a MEMORY.md line, through append_memory_index (cap,
                                  REFERENCE routing and duplicate checks included)
   --resume --base SHA            RESUME.md replaced by stdin, only if the file on disk still
@@ -41,7 +48,8 @@ RESUME-archive.md first. `--harness claude|codex` on --file stamps `harness:` fr
 apply to it (absent = applies to all).
 Commit needs CODEX_THREAD_ID (set by Codex for every command) to find its own queue.
 
-    codex_save.py stage --store global --file feedback_x.md < body.md
+    codex_save.py hash --store global --file feedback_x.md        # a hash, or `absent` for a new file
+    codex_save.py stage --store global --file feedback_x.md --base <hash or absent> < body.md
     codex_save.py stage --store global --index-line "- [X](feedback_x.md) - hook"
     codex_save.py hash --store project
     codex_save.py stage --store project --resume --base <sha> < new_resume.md
@@ -52,6 +60,7 @@ import argparse
 import hashlib
 import json
 import os
+import pwd
 import re
 import sys
 import tempfile
@@ -78,7 +87,19 @@ class SaveError(Exception):
 
 
 def queue_root():
-    return os.path.join("/tmp", "session-notes-%d" % os.getuid())
+    """The queue lives under /tmp (the only place the Codex desktop sandbox can write). The account's
+    real HOME keeps the original path, so items already queued there stay found; any other HOME (a test
+    or selftest under a temp HOME) gets its own folder below it, so it never shares a queue with live
+    Codex threads."""
+    base = os.path.join("/tmp", "session-notes-%d" % os.getuid())
+    try:
+        real = os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir)
+    except KeyError:
+        real = None
+    home = os.path.realpath(os.environ.get("HOME") or os.path.expanduser("~"))
+    if real is not None and home == real:
+        return base
+    return os.path.join(base, "home-" + hashlib.sha256(home.encode("utf-8")).hexdigest()[:12])
 
 
 def _thread():
@@ -175,7 +196,11 @@ def stage(args, content):
             labeled = shared_store.with_harness(content, harness)
         except ValueError as exc:
             raise SaveError("%s: %s" % (args.file, exc)) from None
-        item.update(kind="file", name=args.file, content=labeled)
+        if not args.base:
+            raise SaveError("--file needs --base: the hash of %s as you read it, or `absent` for a new file"
+                            " (run `codex_save.py hash --store %s --file %s` when you read it)"
+                            % (args.file, args.store, args.file))
+        item.update(kind="file", name=args.file, content=labeled, base=args.base)
     elif args.index_line:
         line = args.index_line.strip()
         if harness:
@@ -220,6 +245,13 @@ def apply_item(item, cfg=None):
     check_root(store, cfg or notes_config.load())
     if item["kind"] == "file":
         path = os.path.join(store, item["name"])
+        base = item.get("base")
+        if base is None:
+            return ("SKIPPED %s: it was staged without a base hash; hash the file,"
+                    " merge, and stage --file again with --base" % path)
+        if file_hash(path) != base:
+            return ("SKIPPED %s: it changed since you read it (another session wrote it, or it appeared"
+                    " after you staged it as new); re-read it, merge, re-hash and stage --file again" % path)
         _atomic_write(path, item["content"])
         return "wrote %s" % path
     if item["kind"] == "index":
@@ -327,30 +359,54 @@ def commit(timeout=LOCK_TIMEOUT):
     rc = 0
     retired = None
     try:
-        for n in names:
+        for i, n in enumerate(names):
             p = os.path.join(d, n)
-            with open(p, encoding="utf-8") as fh:
-                item = json.load(fh)
-            if _queued_global_store_moved(item, cfg):
-                if retired is None:
-                    retired = tempfile.mkdtemp(prefix="retired-", dir=d)
-                saved = os.path.join(retired, n)
-                os.rename(p, saved)
-                print("SKIPPED %s: the global store moved. Saved queued change in %s. "
-                      "Review the saved JSON against %s, then use codex_save.py stage --store global "
-                      "to restage it. For a RESUME, merge with the current file and use its fresh hash."
-                      % (item["store"], saved, cfg["paths"]["global_store"]))
-                rc = 1
-                continue
+            failure = None
+            kind = n
             try:
+                with open(p, encoding="utf-8") as fh:
+                    item = json.load(fh)
+                kind = item.get("kind") or n
+                if _queued_global_store_moved(item, cfg):
+                    if retired is None:
+                        retired = tempfile.mkdtemp(prefix="retired-", dir=d)
+                    saved = os.path.join(retired, n)
+                    os.rename(p, saved)
+                    print("SKIPPED %s: the global store moved. Saved queued change in %s. "
+                          "Review the saved JSON against %s, then use codex_save.py stage --store global "
+                          "to restage it. For a RESUME, merge with the current file and use its fresh hash."
+                          % (item["store"], saved, cfg["paths"]["global_store"]))
+                    rc = 1
+                    continue
                 report = apply_item(item, cfg)
-            except (SaveError, memory_index_lint.HookCapError, OSError) as exc:
-                report = "FAILED %s: %s" % (item.get("kind"), exc)
-                rc = 1
-            if report.startswith("SKIPPED"):
-                rc = 1
-            print(report)
-            os.unlink(p)
+                print(report)
+                if report.startswith("SKIPPED"):
+                    failure = report
+            except Exception as exc:  # any failure stops the commit; the item is kept, never dropped
+                failure = "FAILED %s: %s" % (kind, exc)
+                print(failure)
+            if failure is None:
+                os.unlink(p)
+                continue
+            # Stop at the first failure: later items (an index line for a note that was not written)
+            # must not land without it. Keep this item and every unprocessed one, in order.
+            rc = 1
+            held = tempfile.mkdtemp(prefix="held-", dir=d)
+            kept = []
+            for m in names[i:]:
+                src = os.path.join(d, m)
+                if os.path.exists(src):
+                    os.rename(src, os.path.join(held, m))
+                    kept.append(os.path.join(held, m))
+            print("STOPPED: this change was not applied, and nothing after it was. %d queued change(s) kept, "
+                  "not deleted, in %s:" % (len(kept), held))
+            for k in kept:
+                print("  kept: " + k)
+            print("To recover: re-read the memory file(s) as they are now, merge the proposed content "
+                  "(the \"content\" field in each kept JSON), re-hash with `codex_save.py hash --store ... "
+                  "[--file NAME.md]`, and restage with --base <that hash>, then commit again. "
+                  "Held changes are never applied automatically.")
+            break
         try:
             os.rmdir(d)  # only succeeds when the queue is empty
         except OSError:
@@ -376,6 +432,7 @@ def main(argv=None):
     s.add_argument("--harness", choices=HARNESSES)
     h = sub.add_parser("hash")
     h.add_argument("--store", choices=["global", "project"], required=True)
+    h.add_argument("--file", help="hash this memory file (NAME.md) instead of RESUME.md; `absent` if it does not exist")
     sub.add_parser("commit")
     args = ap.parse_args(argv)
     try:
@@ -384,7 +441,10 @@ def main(argv=None):
             stage(args, content)
             return 0
         if args.cmd == "hash":
-            print(file_hash(os.path.join(resolve_store(args.store), "RESUME.md")))
+            name = args.file or "RESUME.md"
+            if not _NAME_RE.match(name) or name in ("MEMORY.md", "REFERENCE.md"):
+                raise SaveError("--file must be a plain NAME.md (not MEMORY.md or REFERENCE.md): %r" % name)
+            print(file_hash(os.path.join(resolve_store(args.store), name)))
             return 0
         if args.cmd == "commit":
             return commit()
@@ -437,7 +497,7 @@ def selftest():
         os.chdir(repo)
         try:
             g = os.path.join(d, "codex", "session-notes", "global")
-            rc, out, _ = run(["stage", "--store", "global", "--file", "user_x.md"], "---\nname: x\n---\nbody\n")
+            rc, out, _ = run(["stage", "--store", "global", "--file", "user_x.md", "--base", "absent"], "---\nname: x\n---\nbody\n")
             check("stage a file", rc == 0 and "staged file" in out)
             rc, _, _ = run(["stage", "--store", "global", "--index-line", "- [X](user_x.md) - hook"])
             check("stage an index line", rc == 0)
@@ -460,7 +520,7 @@ def selftest():
             rc, _, err = run(["stage", "--store", "global", "--file", "user_t.md"],
                              "\ufeff---\nname: t\ndescription: d\ntype: reference\n---\nbody\n")
             check("a top-level type: behind a BOM is refused too", rc == 2 and "metadata:" in err, (rc, err))
-            rc, out, _ = run(["stage", "--store", "global", "--file", "user_t.md"],
+            rc, out, _ = run(["stage", "--store", "global", "--file", "user_t.md", "--base", "absent"],
                              "---\nname: t\ndescription: d\nmetadata:\n  type: reference\n---\nbody\n")
             check("the nested metadata type is accepted", rc == 0 and "staged file" in out, (rc, out))
             run(["commit"])
@@ -514,7 +574,7 @@ def selftest():
             run(["commit"])
 
             # Lock contention: another holder makes commit wait, then time out without writing.
-            run(["stage", "--store", "global", "--file", "user_y.md"], "body\n")
+            run(["stage", "--store", "global", "--file", "user_y.md", "--base", "absent"], "body\n")
             reflect_lock.try_acquire("codex-other", "other", os.getpid(), "shell")
             out, err = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):

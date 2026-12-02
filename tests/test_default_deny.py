@@ -91,7 +91,7 @@ BODY = "---\nname: x\ndescription: d\nmetadata:\n  type: user\n---\nbody\n"
 def test_codex_commit_refuses(tmp):
     b = project_box(tmp, "commit")
     with Commit(b, b.project) as c:
-        rc, out, err = c.run(["stage", "--store", "project", "--file", "x.md"], BODY)
+        rc, out, err = c.run(["stage", "--store", "project", "--file", "x.md", "--base", "absent"], BODY)
         check("stage into an unmigrated scope still queues", rc == 0, err)
         rc, out, err = c.run(["commit"])
         check("codex_save commit refuses an unmigrated scope and names the migrate command",
@@ -110,7 +110,7 @@ def test_codex_commit_refuses(tmp):
     # a brand-new user: no old content, no migration record, writes create the store as today
     f = project_box(tmp, "commit-new", scope="fresh", seed=False)
     with Commit(f, f.project) as c:
-        c.run(["stage", "--store", "project", "--file", "x.md"], BODY)
+        c.run(["stage", "--store", "project", "--file", "x.md", "--base", "absent"], BODY)
         rc, out, err = c.run(["commit"])
         check("a scope with no old content writes as today",
               rc == 0 and os.path.isfile(os.path.join(f.pshared, "x.md")) and "migrate" not in err, (rc, out, err))
@@ -149,7 +149,7 @@ def test_global_denied(tmp):
           rc != 0 and SLUG_CMD % "global" in out + err, (rc, out, err))
     b.run(RL, "release", agent="claude")  # red-state cleanup
     with Commit(b, b.home) as c:
-        c.run(["stage", "--store", "global", "--file", "x.md"], BODY)
+        c.run(["stage", "--store", "global", "--file", "x.md", "--base", "absent"], BODY)
         rc, out, err = c.run(["commit"])
         check("codex_save commit to the unmigrated global store is refused",
               rc != 0 and SLUG_CMD % "global" in err, (rc, out, err))
@@ -318,7 +318,7 @@ def test_fresh_record(tmp):
     check("a later stray write to an old path does not lock the recorded store out",
           rc == 0 and "migrate" not in out + err, (rc, out, err))
     with Commit(f, f.project) as c:
-        c.run(["stage", "--store", "project", "--file", "x.md"], BODY)
+        c.run(["stage", "--store", "project", "--file", "x.md", "--base", "absent"], BODY)
         rc, out, err = c.run(["commit"])
         check("... nor a Codex commit", rc == 0 and os.path.isfile(os.path.join(f.pshared, "x.md")), (rc, out, err))
     # N2: identical content, record missing

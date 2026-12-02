@@ -357,14 +357,24 @@ So the skills save in two steps with `bin/codex_save.py`:
 
 1. `stage` queues each change (a memory file, an index line, or a new
    RESUME.md) in `/tmp/session-notes-<uid>/<thread>/`. It writes only `/tmp`,
-   so it runs in the sandbox without asking.
+   so it runs in the sandbox without asking. (Under a HOME other than the account's own, such as a
+   test's temp HOME, the folder is `/tmp/session-notes-<uid>/home-<hash>/<thread>/`, so a test never
+   shares a queue with live threads.)
 2. `commit` is always the same text, so the rule from step 6 of the install
    approves it. It takes the lock, applies the queue through the same helpers
    as before (`append_memory_index.py` for index lines), and releases the lock.
 
 A RESUME change carries the hash of the file the model read
-(`codex_save.py hash`). If another session wrote RESUME.md in between, commit
-skips that change and says to re-read and stage again, instead of overwriting.
+(`codex_save.py hash`), and a memory file change carries the hash of that file
+(`codex_save.py hash --file NAME.md`, or `absent` for a new file) as `--base`; `stage --file`
+without `--base` is refused. If another session wrote the file in between (Claude and Codex share
+a store when a scope opts in), commit does not apply that change, instead of overwriting.
+Commit stops at the first change it cannot apply, whatever the reason (a stale base, an error): that
+change and every one staged after it are moved, not deleted, into a `held-*` folder inside the
+thread's queue folder, their paths are printed, and commit exits nonzero. Nothing after the
+failure is applied, so an index line never lands without its note. To recover, re-read the file,
+merge the held content (the `content` field of the kept JSON), re-hash, stage again with the new
+`--base`, and commit. A later commit never applies held changes by itself.
 A command with anything in front of `commit` (a `cd`, an env prefix) does not
 match the rule and falls back to an approval prompt.
 
