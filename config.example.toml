@@ -101,6 +101,16 @@ public_repos = []
 size_cap_kb = 1024
 # Private terms for public repos, in the format tests/leak_scan.py documents.
 leak_terms = "~/.config/session-notes/leak-terms.txt"
+# Install the pre-commit hook when `wt new` cuts a worktree. false (default) = `wt new` installs
+# nothing and prints how to enable it; `wt.py install-hooks` installs it explicitly either way.
+pre_commit = false
+
+[memory]
+# bin/memory_index_lint.py: caps on a MEMORY.md index line. Positive integers, in characters:
+# the longest allowed hook (the text after the separator) for a feedback_*.md entry, and for
+# every other entry.
+index_feedback_cap = 110
+index_other_cap = 80
 
 [checkout_guard]
 # hooks/checkout_guard.py: a PreToolUse guard that refuses edits to tracked files in a repo's

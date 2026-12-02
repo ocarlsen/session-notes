@@ -107,7 +107,7 @@ def append_line(path, line, enforce_cap=True, pin=False):
 
     `enforce_cap` (default True): before touching disk at all, runs `line` through
     memory_index_lint.check_line() and raises memory_index_lint.HookCapError if its
-    hook is over cap (110 chars for a feedback_*.md target, 80 otherwise): the
+    hook is over cap (`[memory]` caps in the config: default 110 chars for a feedback_*.md target, 80 otherwise): the
     chokepoint. A line that isn't index-shaped (doesn't match the
     `- [Title](file.md) - hook` pattern) is unaffected, same as check_line()'s own
     behavior. Pass enforce_cap=False only for a deliberate non-index append (this
@@ -199,6 +199,23 @@ def _usage(stream=sys.stderr):
 
 
 def selftest():
+    """Hermetic against the caller's config: the process config is pinned to an empty file
+    (so the default caps apply) for the body and its CLI subprocesses, then restored."""
+    saved = os.environ.get("SESSION_NOTES_CONFIG")
+    with tempfile.TemporaryDirectory() as pin:
+        empty = os.path.join(pin, "empty.toml")
+        open(empty, "w").close()
+        os.environ["SESSION_NOTES_CONFIG"] = empty
+        try:
+            return _selftest_body()
+        finally:
+            if saved is None:
+                os.environ.pop("SESSION_NOTES_CONFIG", None)
+            else:
+                os.environ["SESSION_NOTES_CONFIG"] = saved
+
+
+def _selftest_body():
     failures = 0
 
     def check(desc, cond):
