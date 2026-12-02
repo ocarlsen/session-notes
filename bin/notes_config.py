@@ -203,6 +203,9 @@ DEFAULTS = {
         "codex_model": "",
         # A PR with this many changed lines or more (or any risky path) gets the large tier.
         "large_min_lines": 80,
+        # A fix round (the newest prior own verdict is CHANGES) of a large PR drops to the small
+        # tier when the fix since that head is small and touches no risky path. False turns it off.
+        "rereview_downgrade": True,
     },
     # Which model and effort each role runs on, per agent (docs/tools.md, review section).
     # bin/review.py prepare picks the reviewer tier and prints the model and effort for it.
@@ -557,6 +560,9 @@ def _resolve(cfg, base=None, env=None):
     lm = cfg["review"]["large_min_lines"]
     if type(lm) is not int or lm <= 0:
         raise ConfigError("review.large_min_lines must be a positive integer, got %r" % (lm,))
+    rd = cfg["review"]["rereview_downgrade"]
+    if type(rd) is not bool:
+        raise ConfigError("review.rereview_downgrade must be true or false, got %r" % (rd,))
     for agent, table in cfg["models"].items():
         for role, mt in table.items():
             where = "models.%s.%s" % (agent, role)
@@ -1122,6 +1128,12 @@ store = "/tmp/beta-store"
         check("models: effort is medium for every role and tier, both agents",
               all(t[r]["effort"] == "medium" for t in (mc, mx) for r in t))
         check("review.large_min_lines defaults to 80", dflt["review"]["large_min_lines"] == 80)
+        check("review.rereview_downgrade defaults to true",
+              dflt["review"]["rereview_downgrade"] is True)
+        with open(f, "w") as fh:
+            fh.write('[review]\nrereview_downgrade = false\n')
+        check("review.rereview_downgrade false is kept",
+              load(f)["review"]["rereview_downgrade"] is False)
         with open(f, "w") as fh:
             fh.write('[models.claude.reviewer_small]\nmodel = " haiku "\neffort = "high"\n'
                      '[models.codex.session]\neffort = "xhigh"\n[review]\nlarge_min_lines = 40\n')
@@ -1156,7 +1168,9 @@ store = "/tmp/beta-store"
                 ('[models.claude]\nsession = "opus"\n', "models.claude.session"),
                 ('[review]\nlarge_min_lines = 0\n', "review.large_min_lines"),
                 ('[review]\nlarge_min_lines = -5\n', "review.large_min_lines"),
-                ('[review]\nlarge_min_lines = "80"\n', "review.large_min_lines")):
+                ('[review]\nlarge_min_lines = "80"\n', "review.large_min_lines"),
+                ('[review]\nrereview_downgrade = "no"\n', "review.rereview_downgrade"),
+                ('[review]\nrereview_downgrade = 1\n', "review.rereview_downgrade")):
             with open(f, "w") as fh:
                 fh.write(body)
             try:

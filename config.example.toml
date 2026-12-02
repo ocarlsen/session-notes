@@ -129,6 +129,9 @@ test_globs = []
 # A PR with this many changed code lines or more (or any risky path) gets the large reviewer tier;
 # review.py prepare picks the tier and prints its model and effort (see [models.*] below).
 large_min_lines = 80
+# A fix round of a large PR (the newest prior verdict of yours is CHANGES) drops to the small tier when
+# the code changed since that head is under large_min_lines and touches no risky path. false = off.
+rereview_downgrade = true
 # DEPRECATED (one release): a non-empty value overrides the model of models.claude.reviewer_large
 # (`model`) or models.codex.reviewer_large (`codex_model`). Set the model there instead.
 model = ""
