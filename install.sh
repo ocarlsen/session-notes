@@ -254,7 +254,11 @@ offer_global_store() {
     if ask "$q"; then go=1; fi
     if [ "$go" = 1 ]; then
       python3 "$REPO/bin/shared_store.py" enable-global || echo "Not switched (see above); the old stores are untouched."
+    elif [ "$GSTATE" = unmigrated ]; then
+      echo "Skipped. [global] shared is already on, so writes to the global store stay refused until the copy runs: python3 $(shq "$REPO/bin/shared_store.py") enable-global"
     else echo "Skipped; the global store stays per agent."; fi
+  elif [ "$GSTATE" = unmigrated ]; then
+    echo "The copy is still pending ([global] shared is already on). To finish it: python3 $(shq "$REPO/bin/shared_store.py") enable-global"
   else
     echo "Not enabled (the shared global store is opt-in). To turn it on: python3 $(shq "$REPO/bin/shared_store.py") enable-global"
   fi
