@@ -461,7 +461,7 @@ def unmigrated_findings():
         if s.get("shared_store") and shared_store.scope_state(_cfg(), s) == "unmigrated":
             out.append(f"SHARED STORE {s['name']}: unmigrated: the old per-agent stores hold content and the "
                        f"shared store has no completed migration, so writes to it are refused. "
-                       f"Run: {shared_store.migrate_command(s['name'])}")
+                       f"Run: {shared_store.migrate_command(s['name'], _cfg(), s, include_existing=shared_store.has_content(s['store']))}")
     return out
 
 

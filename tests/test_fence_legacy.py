@@ -462,6 +462,71 @@ def test_fence_hardlink_backstop(tmp):
               d.under(tg.snap(d.home).keys()))
 
 
+def test_fold_late_nits(tmp):
+    """Follow-ups to the fold-late review rounds: a hard link of a shared file is not a late write, an
+    unmatched --done is named, a copied-in file says it needs an index line, a late folder and an
+    OSError are PENDING lines (no traceback), and a same-second rerun never replaces a folded copy."""
+    import argparse
+    import contextlib
+    import io
+    import shared_store
+    b = dd.project_box(tmp, "fl-nits")
+    age(*[os.path.join(d, n) for d in (b.pold_claude, b.pold_codex) for n in os.listdir(d)], secs=14400)
+    rc, out, err = b.run(SS, "migrate", "--scope", "pilot")
+    check("fold nits: fixture migrates", rc == 0, out + err)
+    backdate_record(b.pshared)
+    # a hard link of the live shared RESUME sits in the old Claude store, beside one genuine late file
+    os.unlink(os.path.join(b.pold_claude, "RESUME.md"))
+    late(os.path.join(b.pshared, "RESUME.md"), "# RESUME\n\n- written since the switch\n")
+    os.link(os.path.join(b.pshared, "RESUME.md"), os.path.join(b.pold_claude, "RESUME.md"))
+    late(os.path.join(b.pold_claude, "genuine.md"), "---\nname: genuine\n---\ngenuine\n")
+    os.makedirs(os.path.join(b.pold_codex, "dir.md"))
+    rc, out, err = b.run(BB, "--agent", "claude", "check")
+    check("hard link: the shared file's link is not named as a late write, the genuine file is",
+          "genuine.md" in out and "RESUME.md" not in out.split("fold-late")[0], out)
+    rc, out, err = b.run(SS, "fold-late", "--scope", "pilot", "--done", "nope.md")
+    check("hard link: fold-late folds the genuine file instead of refusing the whole fold",
+          "refusing to fold" not in err and os.path.isfile(os.path.join(b.pshared, "genuine.md")), (rc, out, err))
+    check("--done naming no late file is said, not ignored silently", "--done nope.md matches no late file" in out, out)
+    check("a copied-in file is told it needs an index line", "genuine.md copied in without an index line" in out, out)
+    check("a late folder named like a memory file is a PENDING line saying to move it out",
+          "PENDING" in out and "dir.md" in out and "move it out of the old store by hand" in out and rc == 1, (rc, out))
+    check("the hard link itself is untouched", os.path.isfile(os.path.join(b.pold_claude, "RESUME.md")))
+    shutil.rmtree(os.path.join(b.pold_codex, "dir.md"))
+    # same-second reruns: the second folded copy of one name must not replace the first
+    os.environ["SESSION_NOTES_CONFIG"] = b.cfg
+    saved_home, os.environ["HOME"] = os.environ.get("HOME"), b.home
+    real_strftime = shared_store.time.strftime
+    shared_store.time.strftime = lambda *a: "20260101-000000"
+    try:
+        for text in ("one\n", "two\n"):
+            late(os.path.join(b.pold_claude, "again.md"), text)
+            w(os.path.join(b.pshared, "again.md"), text)       # identical to the shared copy: just folded
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                shared_store.cmd_fold_late(argparse.Namespace(scope="pilot", done=[]))
+    finally:
+        shared_store.time.strftime = real_strftime
+        if saved_home is not None:
+            os.environ["HOME"] = saved_home
+    keep = os.path.join(b.pold_claude, ".folded", "20260101-000000")
+    got = sorted(os.listdir(keep)) if os.path.isdir(keep) else []
+    check("a same-second rerun keeps both folded copies", got == ["again.md", "again.md.2"]
+          and {r(os.path.join(keep, n)) for n in got} == {"one\n", "two\n"}, got)
+    # an OSError while moving is a PENDING line, not a traceback (skipped where mode bits do not bind: root)
+    late(os.path.join(b.pold_codex, "locked.md"), "---\nname: locked\n---\nlocked\n")
+    os.chmod(b.pold_codex, 0o555)
+    try:
+        if os.access(b.pold_codex, os.W_OK):
+            print("skipped: the unwritable old store case (this user bypasses mode bits)")
+        else:
+            rc, out, err = b.run(SS, "fold-late", "--scope", "pilot")
+            check("an unwritable old store: PENDING line and exit 1, not a traceback",
+                  rc == 1 and "Traceback" not in err and "PENDING" in out and "locked.md" in out, (rc, out, err))
+    finally:
+        os.chmod(b.pold_codex, 0o755)
+    check("fold nits: everything written sits under the sandbox", b.under(tg.snap(b.home).keys()))
+
+
 def test_nightly_counts():
     import nightly_check
     text = "SHARED STORE a: x\nGLOBAL STORE: y\nFILE z\n"
@@ -476,7 +541,7 @@ def main():
         test_nightly_counts()
         for fn in (test_global_write_fence, test_late_write_global, test_late_write_scope,
                    test_fold_late_hard_cases, test_fence_edges, test_fence_identity,
-                   test_fence_hardlink_backstop):
+                   test_fence_hardlink_backstop, test_fold_late_nits):
             fn(tmp)
     finally:
         if real_home is not None:

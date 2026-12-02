@@ -381,13 +381,85 @@ def test_pasteable_command(tmp):
     b.run(RL, "release", "--scope", "pilot", agent="claude")
 
 
+def test_recovery_nits(tmp):
+    """Follow-up nits on the recovery path: the boot_budget command, the stand-in record, a record-only
+    destination, two recoveries in one second, an old store file that is not UTF-8."""
+    import shared_store
+    # N7: boot_budget prints the SAME pasteable command as the refusal (forked store, Codex store absent)
+    b = project_box(tmp, "n7")
+    shutil.rmtree(b.pold_codex)
+    w(os.path.join(b.pshared, "solo.md"), "---\nname: solo\n---\nonly in the shared store\n")
+    rc, out, err = b.run(BB, "--agent", "claude", "check")
+    line = next((ln for ln in out.splitlines() if "unmigrated" in ln), "")
+    check("N7: boot_budget names --codex-store and --include-existing like the refusal does",
+          "--codex-store" in line and "--include-existing" in line, out + err)
+    # N8: the pasted stand-in folder is not recorded as an old store
+    standin = os.path.join(tmp, "n7-empty-standin")
+    os.makedirs(standin)
+    rc, out, err = b.run(SS, "migrate", "--scope", "pilot", "--codex-store", standin, "--include-existing")
+    rec = r(os.path.join(b.pshared, "MIGRATED-FROM.txt")) if os.path.isfile(os.path.join(b.pshared, "MIGRATED-FROM.txt")) else ""
+    check("N8: migrate with an empty stand-in succeeds", rc == 0, out + err)
+    check("N8: the record does not name the stand-in folder as an old store",
+          "n7-empty-standin" not in rec and "(none: an empty stand-in was used)" in rec, rec)
+    # N9: a destination that holds only its record, then a file appears in an old store
+    f = project_box(tmp, "n9", scope="fresh", seed=False)
+    os.makedirs(f.pold_codex)
+    rc, out, err = f.run(RL, "acquire", "--scope", "fresh", agent="claude")
+    f.run(RL, "release", "--scope", "fresh", agent="claude")
+    w(os.path.join(f.pold_claude, "later.md"), "---\nname: later\n---\nlater\n")
+    rc, out, err = f.run(SS, "migrate", "--scope", "fresh", "--include-existing")
+    check("N9: --include-existing on a record-only store migrates (no second refusal)",
+          rc == 0 and os.path.isfile(os.path.join(f.pshared, "later.md")), (rc, out, err))
+    # N10: two recoveries in the same second do not collide on the kept folder
+    g = project_box(tmp, "n10")
+    saved = {k: os.environ.get(k) for k in ("HOME", "SESSION_NOTES_CONFIG", "SESSION_NOTES_AGENT")}
+    os.environ.update(HOME=g.home, SESSION_NOTES_CONFIG=g.cfg)
+    os.environ.pop("SESSION_NOTES_AGENT", None)
+    real_time = shared_store.time.time
+    try:
+        shared_store.time.time = lambda: 1700000000.0
+        ns = type("A", (), {"scope": "pilot", "label": None, "claude_store": None, "codex_store": None,
+                            "include_existing": True})()
+        rcs = []
+        for i in (1, 2):
+            w(os.path.join(g.pshared, "solo%d.md" % i), "---\nname: solo%d\n---\nx\n" % i)
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                try:
+                    rcs.append(shared_store.cmd_migrate(ns, "retry"))
+                except Exception as exc:  # noqa: BLE001  (the unfixed code raises OSError here)
+                    rcs.append(repr(exc))
+    finally:
+        shared_store.time.time = real_time
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    kept = sorted(n for n in os.listdir(os.path.dirname(g.pshared)) if n.startswith(".before-migrate-"))
+    check("N10: two same-second recoveries both succeed and keep two folders", rcs == [0, 0] and len(kept) == 2,
+          (rcs, kept))
+    # N12: a non-UTF-8 .md in an old store refuses with text, never a traceback
+    h = project_box(tmp, "n12")
+    with open(os.path.join(h.pold_claude, "bad.md"), "wb") as fh:
+        fh.write(b"\xff\xfe not utf-8\n")
+    rc, out, err = h.run(RL, "acquire", "--scope", "pilot", agent="claude")
+    check("N12: acquire refuses (rc 4) without a traceback", rc == 4 and "Traceback" not in out + err, (rc, out, err))
+    rc, out, err = h.run(SS, "migrate", "--scope", "pilot")
+    check("N12: migrate says which file is not valid UTF-8, no traceback",
+          rc != 0 and "bad.md" in err and "not valid UTF-8" in err and "Traceback" not in err, (rc, out, err))
+    rc, out, err = h.run(BB, "--agent", "claude", "check")
+    check("N12: boot_budget check reports the store, no traceback", "Traceback" not in out + err and rc != 2, (rc, out, err))
+    check("N-recovery: everything written sits under the sandbox",
+          all(x.under(tg.snap(x.home).keys()) for x in (b, f, g, h)))
+
+
 def main():
     tmp = os.path.realpath(tempfile.mkdtemp(prefix="sn-default-deny-"))
     real_home = os.environ.get("HOME")
     try:
         for fn in (test_codex_commit_refuses, test_reflect_lock_refuses, test_global_denied, test_boot_hooks,
                    test_boot_budget, test_migration_locks, test_manifest_only_store,
-                   test_fresh_record, test_forked_recovery, test_pasteable_command):
+                   test_fresh_record, test_forked_recovery, test_pasteable_command, test_recovery_nits):
             fn(tmp)
     finally:
         if real_home is not None:
