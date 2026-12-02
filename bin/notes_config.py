@@ -314,14 +314,19 @@ def _parse_mini(text):
     root, cur = {}, None
     cur = root
     defined = set()   # table headers written so far: tomllib refuses a repeat, so does this
+    arrays = set()    # keys created by a [[x]] header: only those may take another [[x]]
     for n, raw in enumerate(text.splitlines(), 1):
         line = _strip_comment(raw)
         if not line:
             continue
         m = _ARRAY_TABLE_RE.match(line)
         if m:
+            name = m.group(1)
+            if name in root and name not in arrays:
+                raise ConfigError("line %d: [[%s]] clashes with an existing value" % (n, name))
+            arrays.add(name)
             cur = {}
-            root.setdefault(m.group(1), []).append(cur)
+            root.setdefault(name, []).append(cur)
             continue
         m = _TABLE_RE.match(line)
         if m:
@@ -1181,13 +1186,23 @@ store = "/tmp/beta-store"
         except ConfigError as exc:
             check("mini parser: duplicate refused %r" % bad,
                   "twice" in str(exc) or "clashes" in str(exc) or "defined" in str(exc), exc)
+    for bad in ('scopes = []\n[[scopes]]\nx = 1\n', '[scopes]\nx = 1\n[[scopes]]\ny = 2\n'):
+        try:
+            _parse_mini(bad)
+            check("mini parser: [[x]] over an existing value refused %r" % bad, False)
+        except ConfigError as exc:
+            check("mini parser: [[x]] over an existing value refused %r" % bad,
+                  "[[scopes]]" in str(exc) and "line" in str(exc), exc)
+    check("mini parser: a repeated [[x]] still appends",
+          _parse_mini('[[s]]\na = 1\n[[s]]\na = 2\n') == {"s": [{"a": 1}, {"a": 2}]})
     if _tomllib is not None:
         for good in ('[a.b.c]\nx = 1\n[a.b]\ny = "z"\n[a.d]\nw = true\n',
                      '[a.b]\nx = 1\n[a]\ny = 2\n'):
             check("mini parser agrees with tomllib on %r" % good,
                   _parse_mini(good) == _tomllib.loads(good))
         for bad in ('[a]\nx = 1\n[a]\ny = 2\n', '[a.b]\nx = 1\n[a.b]\ny = 2\n',
-                    '[a]\nx = 1\nx = 2\n', '[a.b]\nx = 1\n[a]\nb = 2\n'):
+                    '[a]\nx = 1\nx = 2\n', '[a.b]\nx = 1\n[a]\nb = 2\n',
+                    'scopes = []\n[[scopes]]\nx = 1\n'):
             try:
                 _tomllib.loads(bad)
                 check("tomllib refuses %r (premise of the parity cases)" % bad, False)

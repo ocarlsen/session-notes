@@ -180,11 +180,13 @@ def risky_reason(path):
 # Prose that agents FOLLOW is behaviour, not documentation: it tiers like code.
 INSTRUCTION_PREFIXES = ("skills/", "templates/")
 INSTRUCTION_NAMES = ("skill.md", "adapter.md")
+INSTRUCTION_SUFFIXES = (".snippet.md",)   # AGENTS/CLAUDE.snippet.md are installed into agent rules
 
 
 def is_prose(path):
     p = _norm(path)
-    if p.startswith(INSTRUCTION_PREFIXES) or posixpath.basename(p) in INSTRUCTION_NAMES:
+    if (p.startswith(INSTRUCTION_PREFIXES + ("rules/",)) or p.endswith(INSTRUCTION_SUFFIXES)
+            or posixpath.basename(p) in INSTRUCTION_NAMES):
         return False
     return p.endswith(PROSE_EXT) or (p.startswith("docs/") and p.endswith(DOCS_MEDIA_EXT))
 
@@ -223,10 +225,11 @@ def pick_tier(files, diff, large_min):
             return "large", "risky path: " + why
     if {_norm(x) for x in hdr_new} != {_norm(x) for x in paths}:
         return "large", "unmeasurable: the diff's files do not match the PR's file list"
-    renamed = sorted(x for x in hdr_old if not is_prose(x))
+    kept = {_norm(y) for y in paths}
+    renamed = sorted(x for x in hdr_old if not is_prose(x) and _norm(x) not in kept)
+    if renamed and any(is_prose(x) for x in paths):
+        return "large", "code renamed to a prose name: %s" % renamed[0]
     if all(is_prose(x) for x in paths):
-        if renamed:
-            return "large", "code renamed to a prose name: %s" % renamed[0]
         return "docs", "all %d changed file(s) are prose or docs media" % len(paths)
     if odd:
         return "large", "unmeasurable: %s has no changed lines (binary or rename-only)" % odd
@@ -1095,6 +1098,14 @@ def selftest():
         check("tier: 100% rename of code to a .md name is large",
               tier_of(F("bin/live.md", 0, 0), diff="diff --git a/bin/live.py b/bin/live.md\n"
                       "similarity index 100%\n")[0] == "large")
+        check("tier: code renamed to prose inside a mixed PR is large",
+              tier_of(F("docs/tool.md", 0, 0), F("bin/helper.py", 1, 0),
+                      diff="diff --git a/bin/tool.py b/docs/tool.md\nsimilarity index 100%\n"
+                      "diff --git a/bin/helper.py b/bin/helper.py\n")[0] == "large")
+        for snip in ("AGENTS.snippet.md", "CLAUDE.snippet.md"):
+            check("tier: %s is agent instructions, small not docs" % snip,
+                  tier_of(F(snip, 3, 1))[0] == "small")
+            check("tier: a big %s is large" % snip, tier_of(F(snip, 70, 20))[0] == "large")
         check("tier: a rename between prose files is still docs",
               tier_of(F("docs/b.md", 1, 0), diff="diff --git a/docs/a.md b/docs/b.md\n")[0] == "docs")
         for instr in ("skills/reflect/SKILL.md", "skills/codex/ADAPTER.md", "templates/environment.md",
