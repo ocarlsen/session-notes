@@ -313,6 +313,7 @@ def _parse_mini(text):
     """The subset parser (always used below Python 3.11; selftests call it directly)."""
     root, cur = {}, None
     cur = root
+    defined = set()   # table headers written so far: tomllib refuses a repeat, so does this
     for n, raw in enumerate(text.splitlines(), 1):
         line = _strip_comment(raw)
         if not line:
@@ -324,6 +325,9 @@ def _parse_mini(text):
             continue
         m = _TABLE_RE.match(line)
         if m:
+            if m.group(1) in defined:
+                raise ConfigError("line %d: table [%s] is defined twice" % (n, m.group(1)))
+            defined.add(m.group(1))
             cur = root
             for part in m.group(1).split("."):
                 cur = cur.setdefault(part, {})
@@ -332,6 +336,8 @@ def _parse_mini(text):
             continue
         m = _PAIR_RE.match(line)
         if m:
+            if m.group(1) in cur:
+                raise ConfigError("line %d: key %r is defined twice" % (n, m.group(1)))
             cur[m.group(1)] = _scalar(m.group(2), n)
             continue
         raise ConfigError("line %d: cannot parse %r" % (n, raw))
@@ -1162,6 +1168,31 @@ store = "/tmp/beta-store"
         check("mini parser: a dotted header over a plain value refused", False)
     except ConfigError as exc:
         check("mini parser: a dotted header over a plain value refused", "a.b" in str(exc))
+    # tomllib parity: a repeated table header or key is refused; an implicit parent may be
+    # written later, once.
+    check("mini parser: a parent table after its child is accepted",
+          _parse_mini('[a.b]\nx = 1\n[a]\ny = 2\n') == {"a": {"b": {"x": 1}, "y": 2}})
+    for bad in ('[a]\nx = 1\n[a]\ny = 2\n', '[a.b]\nx = 1\n[a.b]\ny = 2\n',
+                '[review]\nm = 1\n[models.c.d]\ny = 2\n[review]\nl = 3\n',
+                '[a]\nx = 1\nx = 2\n', '[a.b]\nx = 1\n[a]\nb = 2\n'):
+        try:
+            _parse_mini(bad)
+            check("mini parser: duplicate refused %r" % bad, False)
+        except ConfigError as exc:
+            check("mini parser: duplicate refused %r" % bad,
+                  "twice" in str(exc) or "clashes" in str(exc) or "defined" in str(exc), exc)
+    if _tomllib is not None:
+        for good in ('[a.b.c]\nx = 1\n[a.b]\ny = "z"\n[a.d]\nw = true\n',
+                     '[a.b]\nx = 1\n[a]\ny = 2\n'):
+            check("mini parser agrees with tomllib on %r" % good,
+                  _parse_mini(good) == _tomllib.loads(good))
+        for bad in ('[a]\nx = 1\n[a]\ny = 2\n', '[a.b]\nx = 1\n[a.b]\ny = 2\n',
+                    '[a]\nx = 1\nx = 2\n', '[a.b]\nx = 1\n[a]\nb = 2\n'):
+            try:
+                _tomllib.loads(bad)
+                check("tomllib refuses %r (premise of the parity cases)" % bad, False)
+            except _tomllib.TOMLDecodeError:
+                check("tomllib refuses %r (premise of the parity cases)" % bad, True)
     for bad in ('[a..b]\n', '[.a]\n', '[a.]\n'):
         try:
             _parse_mini(bad)

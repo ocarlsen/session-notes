@@ -63,7 +63,7 @@ CONTRACT = os.path.join(os.path.dirname(HERE), "rules", "review-contract.md")
 BINDIR = HERE                # where on_verdict_posted looks for live.py
 DIFF_INLINE_CAP = 200 * 1024
 LIST_CAP = 100               # gh returns at most this many files; a full list may be truncated
-FIX_ROUND_LIMIT = 2         # the contract allows at most this many fix rounds
+FIX_ROUND_LIMIT = 2          # the contract allows at most this many fix rounds
 _BODY_VERDICT = re.compile(r"^VERDICT: (%s|%s)$" % (wt.APPROVE, wt.CHANGES))
 
 INSTRUCTIONS = """\
@@ -177,8 +177,15 @@ def risky_reason(path):
     return None
 
 
+# Prose that agents FOLLOW is behaviour, not documentation: it tiers like code.
+INSTRUCTION_PREFIXES = ("skills/", "templates/")
+INSTRUCTION_NAMES = ("skill.md", "adapter.md")
+
+
 def is_prose(path):
     p = _norm(path)
+    if p.startswith(INSTRUCTION_PREFIXES) or posixpath.basename(p) in INSTRUCTION_NAMES:
+        return False
     return p.endswith(PROSE_EXT) or (p.startswith("docs/") and p.endswith(DOCS_MEDIA_EXT))
 
 
@@ -216,7 +223,10 @@ def pick_tier(files, diff, large_min):
             return "large", "risky path: " + why
     if {_norm(x) for x in hdr_new} != {_norm(x) for x in paths}:
         return "large", "unmeasurable: the diff's files do not match the PR's file list"
+    renamed = sorted(x for x in hdr_old if not is_prose(x))
     if all(is_prose(x) for x in paths):
+        if renamed:
+            return "large", "code renamed to a prose name: %s" % renamed[0]
         return "docs", "all %d changed file(s) are prose or docs media" % len(paths)
     if odd:
         return "large", "unmeasurable: %s has no changed lines (binary or rename-only)" % odd
@@ -1079,6 +1089,22 @@ def selftest():
                 ("a list that disagrees with the diff", tier_of(
                     F("README.md", 1, 0), diff=D(F("README.md"), F("bin/live.py"))))):
             check("tier: unmeasurable or odd (%s) is large" % name, got[0] == "large", got)
+        check("tier: partial rename of code to a prose name is large",
+              tier_of(F("docs/x.md", 3, 1), diff="diff --git a/bin/live.py b/docs/x.md\n"
+                      "similarity index 60%\n")[0] == "large")
+        check("tier: 100% rename of code to a .md name is large",
+              tier_of(F("bin/live.md", 0, 0), diff="diff --git a/bin/live.py b/bin/live.md\n"
+                      "similarity index 100%\n")[0] == "large")
+        check("tier: a rename between prose files is still docs",
+              tier_of(F("docs/b.md", 1, 0), diff="diff --git a/docs/a.md b/docs/b.md\n")[0] == "docs")
+        for instr in ("skills/reflect/SKILL.md", "skills/codex/ADAPTER.md", "templates/environment.md",
+                      "docs/ADAPTER.md", "x/SKILL.md"):
+            check("tier: agent-instruction prose %s is not docs" % instr,
+                  tier_of(F(instr, 3, 1))[0] == "small")
+        check("tier: a big skills/ edit is large",
+              tier_of(F("skills/reflect/SKILL.md", 70, 20))[0] == "large")
+        check("tier: skills/review stays risky",
+              tier_of(F("skills/codex/review/SKILL.md", 1, 0))[0] == "large")
         check("tier: a docs PR's file list wins over diff text that merely mentions code",
               tier_of(F("README.md", 1, 0),
                       diff=D(F("README.md")) + "+ see hooks/x.py and install.sh\n")[0] == "docs")
@@ -1103,7 +1129,7 @@ def selftest():
                         os.environ.pop(k, None)
                     else:
                         os.environ[k] = v
-            return rc, out.splitlines(), err
+            return rc, (out.splitlines() or ["(no output, rc=%s) %s" % (rc, err)]), err
 
         md = [F("README.md", 4, 1)]
         rc, lines, err = prepare_line(md, D(*md))
@@ -1138,8 +1164,8 @@ def selftest():
         # ---- reviewer tiers: config overrides take effect
         base_cfg = open(cfgfile).read()
         with open(cfgfile, "w") as fh:
-            fh.write(base_cfg + '[review]\nlarge_min_lines = 10\n'
-                     '[models.claude.reviewer_small]\nmodel = "haiku"\neffort = "high"\n')
+            fh.write(base_cfg.replace('[review]\n', '[review]\nlarge_min_lines = 10\n')
+                     + '[models.claude.reviewer_small]\nmodel = "haiku"\neffort = "high"\n')
         rc, lines, err = prepare_line([F("bin/live.py", 9, 0)], D(F("bin/live.py")))
         check("override: [models] table and effort used",
               lines[0] == "reviewer: tier=small model=haiku effort=high (agent=claude)", (lines, err))
