@@ -189,7 +189,9 @@ def ask_hint(number, orp):
 
 def consent_refusal(number, orp):
     return ("no user consent for PR #%s: ask the user `merge #%s?` and wait for their yes (or for "
-            "them to type `merge #%s`). A yes counts for 30 minutes, for that one PR, once. Do not "
+            "them to type `merge #%s`). A yes counts for 30 minutes, for that one PR, once. If they "
+            "already did and this still fires, the reply before it may have named another repo or "
+            "PR URL, which grants nothing: ask again naming the repo. Do not "
             "run `wt merge` again until they answer. %s"
             % (number, number, number, ask_hint(number, orp)))
 
@@ -1810,6 +1812,8 @@ def selftest():
         rc, out, err = wt(cw, "merge")
         check("consent: APPROVE but no grant is refused with the ask text (7), nothing merged",
               rc == 7 and "ask the user `merge #12?` and wait for their yes" in err and not merges(), (rc, err))
+        check("consent (#134): the refusal says a reply that named another repo grants nothing",
+              "the reply before it may have named another repo or PR URL, which grants nothing" in err, err)
         check("consent (#120): the refusal tells a session outside the PR's repo to name it",
               "If this session's folder is not a checkout of example/proj, ask `merge #12 in example/proj?` instead." in err, err)
         import re as _re

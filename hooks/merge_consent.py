@@ -25,6 +25,8 @@ Grant rules:
     The prompt must be an affirmative, and no human prompt may sit between that reply and now.
     A yes to a sentence naming two PRs, none, or asking something else grants nothing.
   * Either harness: the prompt exactly `merge #N` (one N) grants #N, even with no prior question.
+    The reply's last paragraph still gates it: a PR URL, or (from a scope root) an owner/repo
+    token, naming a repo other than the grant's refuses it (see resolve_repo).
   * Codex: the UserPromptSubmit input carries `transcript_path` too (a rollout JSONL). The
     question is the newest `event_msg` / `task_complete` `last_agent_message`, falling back to
     the newest assistant `response_item` message. Same rules as Claude Code.
@@ -33,7 +35,9 @@ Grant rules:
 
 The grant records the repo, resolved in this order: the repo the ask names (`merge #N in
 owner/repo?`) when its N matches the grant's N, even when it differs from the cwd's (two repos
-named, a PR URL for another repo, or a different N, grant nothing); else owner/repo of the session cwd's `origin`; else the
+named, a PR URL for another repo, or a different N, grant nothing); else owner/repo of the session cwd's `origin`;
+else, for a Claude Code yes to a bare ask, the `origin` of the cwd the session had when it wrote the ask
+(the transcript entry's `cwd`, #117); else the
 one `owner/repo` or github PR URL the reply's final paragraph names; else the one git checkout
 child of a configured scope root that the cwd is (its `origin` on github). A typed `merge #N`
 uses the reply's repo hints only when the reply asks about that same N. When none resolves the repo is
@@ -217,10 +221,21 @@ def _blocks_text(content, kinds):
     return ""
 
 
+# `origin.kind` values Claude Code writes on user entries it injects itself (a background task's
+# notification, a message from another session). A match is an ALLOWLIST on a structured field the
+# harness writes, never on the entry's text: any other kind, a missing origin or a non-dict origin
+# still counts as a human prompt (and so still voids an earlier question, #107).
+_INJECTED_KINDS = ("task-notification", "peer")
+
+
 def _human_claude(e):
     """The text of a Claude Code transcript entry that is a human prompt, else None (tool
-    results, injected meta entries and non-message entries are not)."""
+    results, injected meta entries, task notifications, peer messages and non-message entries
+    are not)."""
     if e.get("type") != "user" or e.get("isMeta") or e.get("isSidechain"):
+        return None
+    origin = e.get("origin")
+    if isinstance(origin, dict) and origin.get("kind") in _INJECTED_KINDS:
         return None
     c = (e.get("message") or {}).get("content")
     if isinstance(c, str):
@@ -231,18 +246,25 @@ def _human_claude(e):
 
 
 def last_assistant_text(path, prompt=None):
-    """The previous assistant reply of a Claude Code transcript or Codex rollout, or None. None
+    """The text of last_assistant(): the previous reply, or None."""
+    return last_assistant(path, prompt)[0]
+
+
+def last_assistant(path, prompt=None):
+    """(text, cwd): the previous assistant reply of a Claude Code transcript or Codex rollout, or None. None
     too when a human prompt (or a second Codex turn start) sits between that reply and now: the
     yes then answers something else. `prompt` is the current prompt, skipped when the harness
     already wrote it to the transcript. Position decides, newest first: a Codex task_complete
-    and an assistant response_item are the same reply, whichever is newer is taken."""
+    and an assistant response_item are the same reply, whichever is newer is taken. `cwd` is the
+    working directory the Claude Code entry carries (where the session was when it wrote the reply),
+    else None (a Codex rollout)."""
     try:
         size = os.path.getsize(path)
         with open(path, "rb") as fh:
             fh.seek(max(0, size - TRANSCRIPT_TAIL))
             raw = fh.read().decode("utf-8", "replace")
     except OSError:
-        return None
+        return None, None
     lines = raw.splitlines()
     if size > TRANSCRIPT_TAIL:
         lines = lines[1:]
@@ -260,23 +282,23 @@ def last_assistant_text(path, prompt=None):
         if h is not None:
             if h.strip() == cur:
                 continue
-            return None
+            return None, None
         if kind == "assistant" and not e.get("isSidechain"):
             msg = e.get("message")
             text = _blocks_text(msg.get("content") if isinstance(msg, dict) else None, ("text",))
             if text.strip():
-                return text
+                return text, (e["cwd"] if isinstance(e.get("cwd"), str) else None)
         if not isinstance(pl, dict):
             continue
         ptype = pl.get("type")
         if kind == "event_msg" and ptype == "task_complete":
             text = pl.get("last_agent_message")
             if isinstance(text, str) and text.strip():
-                return text
+                return text, None
         elif kind == "event_msg" and ptype == "task_started":
             started += 1
             if started > 1:
-                return None
+                return None, None
         elif (kind == "event_msg" and ptype == "user_message") or (
                 kind == "response_item" and ptype == "message" and pl.get("role") == "user"):
             text = pl.get("message") if ptype == "user_message" else _blocks_text(
@@ -284,12 +306,12 @@ def last_assistant_text(path, prompt=None):
             text = (text or "").strip()
             if text == cur or text.startswith("<") or not text:
                 continue  # the current prompt, or injected context
-            return None
+            return None, None
         elif kind == "response_item" and ptype == "message" and pl.get("role") == "assistant":
             text = _blocks_text(pl.get("content"), ("output_text", "text"))
             if text.strip():
-                return text
-    return None
+                return text, None
+    return None, None
 
 
 def final_question(text):
@@ -335,19 +357,50 @@ _PR_URL = re.compile(r"github\.com/([\w.-]+)/([\w.-]+)/pull/\d+", re.I)
 _OWNER_REPO = re.compile(r"(?<![\w/.:-])([\w-]+)/([\w][\w.-]*)(?![\w/-])")
 
 
+def _body(text):
+    """The reply without trailing closing marks and blank space, so a paragraph of only `**` or a
+    code fence after the ask is not taken for the last paragraph (as final_question does)."""
+    return (text or "").strip().rstrip(_CLOSERS + " \t\r\n")
+
+
 def _final_para(text):
-    return re.split(r"\n\s*\n", (text or "").strip())[-1] if final_question(text) else ""
+    return re.split(r"\n\s*\n", _body(text))[-1] if final_question(text) else ""
 
 
 def _last_para(text):
     """The last paragraph of the reply, whether or not it ends in a question."""
-    return re.split(r"\n\s*\n", (text or "").strip())[-1]
+    return re.split(r"\n\s*\n", _body(text))[-1]
+
+
+# Tokens shaped like owner/repo that cannot be one: a date or fraction (`11/28`), a stock phrase
+# (`and/or`), a file path (`bin/wt.py`). `.js`, `.ts`, `.io`, `.dev` and the like are NOT here: a
+# real repo can end that way (next.js), and treating such a token as a repo fails safe (it refuses).
+_NOT_REPOS = {"and/or", "either/or", "yes/no", "on/off", "n/a", "w/o", "he/she", "s/he"}
+_FILE_EXTS = {"py", "sh", "bash", "zsh", "md", "txt", "json", "toml", "yaml", "yml", "html", "htm",
+              "css", "c", "h", "cc", "cpp", "hpp", "go", "rb", "java", "kt", "swift", "rs", "pl",
+              "php", "lua", "sql", "csv", "xml", "ini", "cfg", "conf", "lock", "log", "tsx", "jsx",
+              "mjs", "cjs", "pdf", "png", "jpg", "jpeg", "gif", "svg"}
+
+
+def _could_be_repo(owner, name):
+    if "%s/%s" % (owner, name) in _NOT_REPOS:
+        return False
+    if re.fullmatch(r"[\d.]+", owner) or re.fullmatch(r"[\d.]+", name):
+        return False
+    ext = name.rsplit(".", 1)[1] if "." in name else ""
+    return ext not in _FILE_EXTS
 
 
 def _bare_repos(para):
-    """The lowercase bare owner/repo mentions in `para`, PR URLs removed."""
+    """The lowercase bare owner/repo mentions in `para`, PR URLs removed, and tokens that cannot
+    be a repo (dates, `and/or`, file paths) dropped."""
     para = _PR_URL.sub(" ", para)
-    return {("%s/%s" % m).lower().rstrip(".") for m in _OWNER_REPO.findall(para)}
+    out = set()
+    for o, n in _OWNER_REPO.findall(para):
+        o, n = o.lower(), n.lower().rstrip(".")
+        if _could_be_repo(o, n):
+            out.add("%s/%s" % (o, n))
+    return out
 
 
 def explicit_repo(text):
@@ -390,7 +443,7 @@ def _reply_urls(reply):
     return {("%s/%s" % m).lower() for m in _PR_URL.findall(_last_para(reply))}
 
 
-def resolve_repo(cwd, reply, cfg, n=None):
+def resolve_repo(cwd, reply, cfg, n=None, ask_cwd=None):
     """(repo, ok, named) for a grant on PR `n`. ok False means no grant; named is True when the
     repo came from an ask that named it. The one place the rules live.
 
@@ -399,13 +452,16 @@ def resolve_repo(cwd, reply, cfg, n=None):
       * the ask's repo and the PR URLs in the final paragraph must be ONE repo, else nothing;
       * otherwise the grant's repo is the ask's repo, even when the cwd's origin differs.
     When the ask names no repo (bare `merge #N?`): the cwd's origin wins; any PR URL naming another
-    repo grants nothing; with no git cwd, two PR URLs naming different repos grant nothing, else the
+    repo grants nothing; with no git cwd, the origin of `ask_cwd` (the cwd the session had when it
+    wrote the ask, #117) stands in for it, and PR URLs naming another repo conflict the same way;
+    with neither, two PR URLs naming different repos grant nothing, else the
     one owner/repo or PR URL in the reply, then the scope root's one child; none resolves to repo
     null (`wt merge` refuses it). A URL never beats the cwd.
     A typed `merge #N` when the reply has no ask, or asks about a different PR (bare), ignores the
     reply's bare owner/repo hints from a repo cwd: the repo is the cwd's origin, else the scope
     root's child, else null; but a PR URL in the reply's last paragraph (question or not) naming any
-    other repo grants nothing, and from a scope root so does one bare owner/repo naming another."""
+    other repo grants nothing, and from a scope root so does any bare owner/repo token naming
+    another (tokens that cannot be a repo, like dates and file paths, are ignored)."""
     here = repo_identity(cwd)
     urls = _reply_urls(reply)
     ask = parse_ask(reply) if reply else None
@@ -417,14 +473,16 @@ def resolve_repo(cwd, reply, cfg, n=None):
             return None, False, False
         if cand and not here:  # scope-root cwd: one bare owner/repo naming another repo conflicts too
             bare = _bare_repos(_last_para(reply)) if reply else set()
-            if len(bare) == 1 and bare != {cand}:
+            if bare - {cand}:
                 return None, False, False
         return cand, True, False
     if ask[1]:
         if len({ask[1]} | urls) > 1:
             return None, False, False
         return ask[1], True, True
-    if (urls - {here}) if here else len(urls) > 1:
+    if not here and ask_cwd and os.path.isdir(ask_cwd):
+        here = repo_identity(ask_cwd)  # the session's folder when it asked, not where it drifted to
+    if ((urls - {here}) if here else len(urls) > 1):
         return None, False, False
     return here or repo_from_reply(reply) or repo_from_scope(cwd, cfg), True, False
 
@@ -488,13 +546,13 @@ def decide(payload, now, cfg=None, env=None, out=None):
     if str(env.get("CLAUDE_CODE_ENTRYPOINT", "")).startswith("sdk"):
         return None
     kind, n = classify(prompt)
-    reply = (last_assistant_text(payload["transcript_path"], prompt)
-             if payload.get("transcript_path") else None)
+    reply, ask_cwd = (last_assistant(payload["transcript_path"], prompt)
+                      if payload.get("transcript_path") else (None, None))
     if kind == "affirm":
         n = asked_pr(reply) if reply else None
     if not n:
         return None
-    repo, ok, named = resolve_repo(payload.get("cwd") or os.getcwd(), reply, cfg, n)
+    repo, ok, named = resolve_repo(payload.get("cwd") or os.getcwd(), reply, cfg, n, ask_cwd)
     if not ok:
         return None
     if out is not None:
@@ -868,13 +926,17 @@ def selftest():
         envm = {k: v for k, v in os.environ.items() if k != "CLAUDE_CODE_ENTRYPOINT"}
         envm["SESSION_NOTES_CONFIG"] = cfgf
         envm["CLAUDE_CODE_ENTRYPOINT"] = "cli"
+        main_runs = []
         for ptxt in ("hello", "yes"):
             pl = {"prompt": ptxt, "session_id": "m1", "cwd": repo, "transcript_path": tp}
-            subprocess.run([sys.executable, "-c",
+            main_runs.append(subprocess.run([sys.executable, "-c",
                             "import sys; sys.path.insert(0, %r); import merge_consent as m; "
                             "m.GRANTS_PATH_OVERRIDE = %r; sys.exit(m.main() or 0)"
                             % (os.path.dirname(os.path.realpath(__file__)), gm)],
-                           input=json.dumps(pl), env=envm, capture_output=True, text=True)
+                           input=json.dumps(pl), env=envm, capture_output=True, text=True))
+        check("main(): both subprocess runs exit 0 with empty stderr",
+              all(r_.returncode == 0 and r_.stderr == "" for r_ in main_runs),
+              [(r_.returncode, r_.stderr) for r_ in main_runs])
         check("main(): a named yes drops the session's same-PR grant for the cwd repo and records the named one",
               find_grant("example/proj", 12) is None and find_grant(OB, 12) is not None,
               (find_grant("example/proj", 12), find_grant(OB, 12)))
@@ -917,6 +979,126 @@ def selftest():
             elif got is not None and got["pr"] != (7 if pk == "typed-7" else 12):
                 bad.append((ck, pk, rk, "pr", got["pr"]))
         check("#120: decision table (%d cases: cwd x prompt x reply)" % len(table), not bad, bad)
+
+        # #107: an injected entry (task notification, peer message) between the ask and the yes
+        def claude_tp(*entries):
+            with open(tp, "w") as fh:
+                for e_ in entries:
+                    fh.write(json.dumps(e_) + "\n")
+
+        def asst_at(text, cwd_=None):
+            e_ = {"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}}
+            if cwd_:
+                e_["cwd"] = cwd_
+            return e_
+
+        def user_(text, kind=None, **extra):
+            e_ = {"type": "user", "message": {"content": text}}
+            if kind is not None:
+                e_["origin"] = kind if not isinstance(kind, str) or kind == "bad-shape" else {"kind": kind}
+            e_.update(extra)
+            return e_
+
+        ASK12 = "Approved. merge #12?"
+        NOTIF = "<task-notification>\n<task-id>abc</task-id>\n<status>completed</status>\n</task-notification>"
+        PEER = "Another Claude session sent this message: build finished."
+        claude_tp(asst_at(ASK12), user_(NOTIF, "task-notification"))
+        check("#107: a yes after the ask with a task notification in between grants",
+              (prompt("yes", session="n107a") or {}).get("pr") == 12)
+        claude_tp(asst_at(ASK12), user_(PEER, "peer"), user_(NOTIF, "task-notification"), user_("yes", "human"))
+        check("#107: a peer message plus a notification, and the current prompt already in the transcript, still grant",
+              (prompt("yes", session="n107b") or {}).get("pr") == 12)
+        claude_tp(asst_at(ASK12), user_("no, rebase first", "human"), user_(NOTIF, "task-notification"))
+        check("#107: a real human 'no' before a notification still voids the yes",
+              prompt("yes", session="n107c") is None)
+        claude_tp(asst_at(ASK12), user_(NOTIF, "task-notification"), user_("no, rebase first", "human"))
+        check("#107: a real human 'no' after a notification still voids the yes",
+              prompt("yes", session="n107d") is None)
+        claude_tp(asst_at(ASK12), user_("no, rebase first"), user_(NOTIF, "task-notification"))
+        check("#107: a human entry with no origin field counts as human and voids",
+              prompt("yes", session="n107e") is None)
+        # adversarial: injected-LOOKING text from a human never counts as injected; only the structured origin does
+        claude_tp(asst_at(ASK12), user_(NOTIF))
+        check("#107 adversarial: notification-shaped text with no origin voids (a human may have typed it)",
+              prompt("yes", session="n107f") is None)
+        claude_tp(asst_at(ASK12), user_(NOTIF, "human"))
+        check("#107 adversarial: notification-shaped text with origin human voids",
+              prompt("yes", session="n107g") is None)
+        for bad_, nm_ in (("system", "an unknown origin kind"), ("bad-shape", "a non-dict origin"),
+                          ("Task-Notification", "a different-case kind")):
+            claude_tp(asst_at(ASK12), user_(NOTIF, bad_))
+            check("#107 adversarial: %s voids" % nm_, prompt("yes", session="n107h" + nm_[:4]) is None)
+        claude_tp(asst_at(ASK12), user_("hold on", None, origin={"kind": ["task-notification"]}))
+        check("#107 adversarial: an unhashable origin kind voids and does not crash",
+              prompt("yes", session="n107i") is None)
+        # an injected entry is never itself a yes, and never undoes a human 'no'
+        claude_tp(asst_at(ASK12), user_("no, rebase first", "human"), user_("yes", "task-notification"),
+                  user_("yes", "peer"))
+        check("#107 adversarial: injected entries reading 'yes' do not undo a human 'no'",
+              prompt("go", session="n107j") is None)
+        check("#107 adversarial: a peer message or notification text as the prompt itself grants nothing",
+              prompt(PEER + " merge #12", session="n107k") is None and prompt(NOTIF, session="n107l") is None)
+        claude_tp(asst_at(ASK12), user_("yes", "peer"))
+        check("#107 adversarial: a prompt that is not a plain affirmative grants nothing even after injected 'yes' entries",
+              prompt("merge #12 and #13", session="n107m") is None)
+
+        # #117: the cwd the session had when it asked stands in when the cwd at the yes is no checkout
+        claude_tp(asst_at("Ready: merge #12?", repo))
+        check("#117: ask written in a checkout, yes typed from a non-git folder: the ask's repo is recorded",
+              (at(plain, "", "n117a") or {}).get("repo") == "example/proj")
+        claude_tp(asst_at("Ready: merge #12?", plain))
+        check("#117 (control): the ask was not in a checkout either: repo null",
+              (at(plain, "", "n117b") or {}).get("repo", "x") is None)
+        claude_tp(asst_at("Ready: merge #12?", kid))
+        check("#117: the cwd at the yes wins over the ask's cwd when it is a checkout",
+              (prompt("yes", session="n117c") or {}).get("repo") == "example/proj")
+        claude_tp(asst_at("See https://github.com/Third/Repo/pull/12. merge #12?", repo))
+        check("#117: a PR URL for another repo against the ask's cwd repo grants nothing",
+              at(plain, "", "n117d") is None)
+        claude_tp(asst_at("Ready: merge #12 in other-owner/other-repo?", repo))
+        check("#117: a repo named in the ask wins over the ask's cwd",
+              (at(plain, "", "n117e") or {}).get("repo") == "other-owner/other-repo")
+        claude_tp(asst_at("Ready: merge #12?", os.path.join(T, "gone")))
+        check("#117: an ask cwd that no longer exists adds nothing: repo null",
+              (at(plain, "", "n117f") or {}).get("repo", "x") is None)
+        claude_tp(asst_at("Ready: merge #5?", repo))
+        g117 = go(plain, "merge #7", "n117g")
+        check("#117: a typed `merge #7` after an ask about #5 does not borrow the ask's cwd",
+              g117 is not None and g117["repo"] is None, g117)
+        claude_tp(asst_at("Ready: merge #12?", repo))
+        check("#117: a typed `merge #12` after the ask for #12 uses the ask's cwd from a non-git folder",
+              (go(plain, "merge #12", "n117h") or {}).get("repo") == "example/proj")
+
+        # #134: bare owner/repo gate from a scope root; tokens that cannot be a repo are ignored
+        check("#134: _bare_repos drops a date, and/or and a file path, keeps a real repo",
+              _bare_repos("On 11/28 see bin/wt.py and/or src/x.json and Acme/Widget.") == {"acme/widget"}
+              and _bare_repos("vercel/next.js") == {"vercel/next.js"}, _bare_repos("On 11/28 see bin/wt.py"))
+        for i_, line_ in enumerate(("Fixed on 11/28. Want it merged?", "See bin/wt.py. Want it merged?",
+                                    "Either this and/or that. Want it merged?",
+                                    "Fixed on 11/28 in bin/wt.py and/or hooks/x.py. Want it merged?")):
+            transcript(line_)
+            check("#134: from a scope root %r does not block a typed `merge #12`" % line_.split(".")[0],
+                  (go(solo, "merge #12", "n134a%d" % i_) or {}).get("repo") == "example/solo")
+        transcript("Done on 11/28 and see %s. Want it merged?" % OB)
+        check("#134: a date beside one other repo still refuses from a scope root", go(solo, "merge #12", "n134b") is None)
+        transcript("See %s and bin/wt.py. Want it merged?" % OB)
+        check("#134: another repo plus a path refuses (it skipped the gate when two tokens counted)",
+              go(solo, "merge #12", "n134c") is None)
+        transcript("See %s and third/repo. Want it merged?" % OB)
+        check("#134: two other repos refuse from a scope root", go(solo, "merge #12", "n134d") is None)
+        transcript("See example/solo and %s. Want it merged?" % OB)
+        check("#134: the scope child plus another repo refuses", go(solo, "merge #12", "n134e") is None)
+        transcript("See vercel/next.js. Want it merged?")
+        check("#134: a repo whose name ends in .js is still a repo (fails safe)", go(solo, "merge #12", "n134f") is None)
+        transcript("See https://github.com/Third/Repo/pull/12. merge #12?\n\n**")
+        check("#134: a closers-only paragraph after the ask does not hide the ask's PR URL (repo cwd)",
+              go(repo, "yes", "n134g") is None)
+        transcript("See https://github.com/Third/Repo/pull/12 and https://github.com/Fourth/Repo/pull/12. merge #12?")
+        check("#134: a bare ask with two PR URLs to other repos grants nothing with no git cwd",
+              go(plain, "yes", "n134h") is None)
+        transcript("Fixed in bin/wt.py. merge #12?")
+        check("#134: a date and a path in a bare ask do not become the repo (no git cwd: null)",
+              (go(plain, "yes", "n134i") or {}).get("repo", "x") is None)
 
         # B2: the grant file never moves with $HOME or SESSION_NOTES_CONFIG
         saved_override, GRANTS_PATH_OVERRIDE = GRANTS_PATH_OVERRIDE, None
