@@ -1,6 +1,6 @@
 ---
 name: reflect
-description: "End-of-session reflection skill that FIRST checks for uncommitted changes and offers to commit them, then reviews the conversation, extracts learnings, and updates memory files and CLAUDE.md at both project and global scope. Deduplicates memories across scopes: if the same pattern appears in multiple projects, it gets promoted to global. Use explicitly with /reflect, or /reflect consolidate for a deep cross-file pass. Claude should proactively offer to run /reflect when a session seems to be wrapping up (user says 'thanks', 'done for now', 'that's all', 'bye', 'good enough', 'let's stop here', or similar). Say: 'Before we wrap up, want me to run /reflect to capture anything worth remembering from this session?' Do not offer more than once per session."
+description: "End-of-session reflection skill that reviews the conversation, extracts learnings, and updates memory files and CLAUDE.md at both project and global scope (with the workflow pack on, it first offers to commit uncommitted changes). Deduplicates memories across scopes: if the same pattern appears in multiple projects, it gets promoted to global. Use explicitly with /reflect, or /reflect consolidate for a deep cross-file pass. Claude should proactively offer to run /reflect when a session seems to be wrapping up (user says 'thanks', 'done for now', 'that's all', 'bye', 'good enough', 'let's stop here', or similar). Say: 'Before we wrap up, want me to run /reflect to capture anything worth remembering from this session?' Do not offer more than once per session."
 ---
 
 # /reflect: session reflection and memory maintenance
@@ -31,9 +31,10 @@ to print the resolved config as JSON: `paths.global_store` (the global memory st
 
 **Workflow pack switch.** The same JSON carries `workflow.enabled` (default false). Three steps
 below are author-workflow policy, not memory reflection: Step 0 (commit offer), Step 0b (filed-items
-triage) and Step 8's exit-readiness line. Run them only when `workflow.enabled` is true; when it
-is false, skip them silently (the core reflection, Steps 1 to 7, and the lock release in Step 8
-always run).
+triage) and Step 8's exit-readiness line. Run them only when `workflow.enabled` is true; otherwise
+skip them silently (the core reflection, Steps 1 to 7, and the lock release in Step 8 always run;
+Step 2b's skill-feedback capture is memory capture, not workflow policy, so it stays on). If the
+config command fails or `$SESSION_NOTES` is unset, treat the pack as off and say so once.
 
 ---
 
@@ -407,7 +408,7 @@ push without the user's ask.** Not a git repo: skip silently.
 **First, release the reflect lock** (`python3 $SESSION_NOTES/bin/reflect_lock.py release`)
 before the closing line, never after or skipped.
 
-When `workflow.enabled` is false, stop here: no exit-readiness line. Otherwise:
+Unless `workflow.enabled` is true, stop here: no exit-readiness line. If it is true:
 
 Users often ask "ok to exit?" after a reflect; answer it pre-emptively, in one line, as the last
 thing `/reflect` says. Default is **`✅ Safe to exit`**. Flag only when exiting would actually

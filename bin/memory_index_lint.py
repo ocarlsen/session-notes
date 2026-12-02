@@ -11,7 +11,8 @@ across every new/changed line) for a broader pass:
 
   - An index is a MEMORY.md made of `- [Title](file.md) - hook` lines (an em dash in
     place of the hyphen separator is accepted too). The hook is the text after it.
-  - CAP: 110 chars for a `feedback_*.md` target, 80 chars for anything else.
+  - CAP: max hook chars, `[memory] index_feedback_cap` (default 110) for a `feedback_*.md`
+    target, `index_other_cap` (default 80) for anything else.
   - Only a NEW or CHANGED line is checked. `lint_hooks()`/`lint()` need a BASELINE (the
     pre-write snapshot) to know which lines are pre-existing: pass `--baseline <path>`
     explicitly, or let it default to `git show HEAD:<path>` when the index lives inside
@@ -41,10 +42,6 @@ BIN = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, BIN)
 import boot_budget  # noqa: E402
 import notes_config  # noqa: E402
-
-# Defaults; [memory] index_feedback_cap / index_other_cap override them (notes_config.py).
-FEEDBACK_CAP = 110
-OTHER_CAP = 80
 
 # `- [Title](file.md) - hook text`. Same `](...)` anchor as memory_hygiene_canary's
 # INDEX_LINK_RE (prose parentheticals like "(see foo.md)" never match), plus the
@@ -299,8 +296,13 @@ def selftest():
             ok = False
         print(f"  [{status}] {msg}")
 
+    saved_cfg_env = os.environ.get("SESSION_NOTES_CONFIG")
     with tempfile.TemporaryDirectory() as d:
         d = Path(d)
+        # Hermetic: pin the process config to an empty file, so the default caps apply
+        # whatever the caller's own config says.
+        (d / "pinned-empty.toml").write_text("")
+        os.environ["SESSION_NOTES_CONFIG"] = str(d / "pinned-empty.toml")
 
         # --- Cap classification: feedback_ (110) vs other (80), via check_line() ---
         short_feedback_hook = "x" * 110
@@ -519,6 +521,10 @@ def selftest():
                 os.environ["SESSION_NOTES_CONFIG"] = saved_env
         check(outcome == "exit", "a bad config is a clean sys.exit(message), not a traceback")
 
+    if saved_cfg_env is None:
+        os.environ.pop("SESSION_NOTES_CONFIG", None)
+    else:
+        os.environ["SESSION_NOTES_CONFIG"] = saved_cfg_env
     print("\nSELFTEST:", "PASS" if ok else "FAIL")
     return 0 if ok else 1
 

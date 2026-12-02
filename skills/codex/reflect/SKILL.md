@@ -1,6 +1,6 @@
 ---
 name: reflect
-description: "End-of-session reflection for Codex: checks for uncommitted work, reviews the session, and writes durable learnings to the session-notes Codex memory store (~/.codex/session-notes) and its RESUME note, never to ~/.claude. Use when the user says $reflect, 'reflect', 'save what we learned', or '$reflect consolidate' for a deep pass. Offer it once when a session is wrapping up ('thanks', 'done for now', 'that's all')."
+description: "End-of-session reflection for Codex: reviews the session (with the workflow pack on, it first checks for uncommitted work), and writes durable learnings to the session-notes Codex memory store (~/.codex/session-notes) and its RESUME note, never to ~/.claude. Use when the user says $reflect, 'reflect', 'save what we learned', or '$reflect consolidate' for a deep pass. Offer it once when a session is wrapping up ('thanks', 'done for now', 'that's all')."
 ---
 
 # $reflect (Codex)

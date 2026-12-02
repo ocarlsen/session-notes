@@ -106,8 +106,9 @@ leak_terms = "~/.config/session-notes/leak-terms.txt"
 pre_commit = false
 
 [memory]
-# bin/memory_index_lint.py: line caps for a MEMORY.md index. Positive integers.
-# Index lines allowed for feedback entries, and for every other entry kind.
+# bin/memory_index_lint.py: caps on a MEMORY.md index line. Positive integers, in characters:
+# the longest allowed hook (the text after the separator) for a feedback_*.md entry, and for
+# every other entry.
 index_feedback_cap = 110
 index_other_cap = 80
 

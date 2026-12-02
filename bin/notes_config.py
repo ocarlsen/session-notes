@@ -158,9 +158,10 @@ DEFAULTS = {
         # default; `wt.py install-hooks` installs it explicitly either way.
         "pre_commit": False,
     },
-    # bin/memory_index_lint.py: line caps for a MEMORY.md index.
+    # bin/memory_index_lint.py: caps on a MEMORY.md index line.
     "memory": {
-        # Max index lines for a feedback entry file's section / for every other entry.
+        # Max characters in an index line's hook (the text after the separator): for a
+        # feedback_*.md entry / for every other entry.
         "index_feedback_cap": 110,
         "index_other_cap": 80,
     },

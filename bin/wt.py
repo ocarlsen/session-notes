@@ -554,8 +554,13 @@ def cmd_new(args, cfg):
                 print("warning: pre-commit hook not installed: %s" % getattr(exc, "msg", exc),
                       file=sys.stderr)
         else:
-            print("pre-commit hook not installed (set [wt] pre_commit = true in the config, "
-                  "or run wt.py install-hooks)", file=sys.stderr)
+            hp = git(main, "config", "--get", "core.hooksPath", check=False)
+            if hp.returncode == 0 and hp.stdout.strip():
+                print("%s manages its own hooks via core.hooksPath=%s; the session-notes "
+                      "pre-commit was not installed" % (main, hp.stdout.strip()), file=sys.stderr)
+            else:
+                print("pre-commit hook not installed (set [wt] pre_commit = true in the config, "
+                      "or run wt.py install-hooks)", file=sys.stderr)
     print("worktree %s on branch %s (from origin/%s)" % (path, name, default), file=sys.stderr)
     print(path)
     return 0
@@ -1655,6 +1660,12 @@ def selftest():
         rc, out, err = wt(T, "install-hooks", R14)
         check("new: install-hooks still installs the hook explicitly when pre_commit is false",
               rc == 0 and hook_present(os.path.join(R14, ".git")), (rc, out, err))
+        R16 = mkrepo("newhookspath")
+        g(R16, "config", "core.hooksPath", "myhooks")
+        rc, out, err = wt(R16, "new", "w7")
+        check("new: a core.hooksPath repo gets the accurate hooksPath line, not the enable hint",
+              rc == 0 and "core.hooksPath=myhooks" in err and "pre_commit = true" not in err
+              and not hook_present(os.path.join(R16, ".git")), (rc, out, err))
         rc, out, err = wt(R14, "new", "w5")
         check("new: nothing printed about the hook once it is present",
               rc == 0 and "pre_commit" not in err, (rc, out, err))
