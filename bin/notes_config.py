@@ -1202,7 +1202,8 @@ store = "/tmp/beta-store"
                   _parse_mini(good) == _tomllib.loads(good))
         for bad in ('[a]\nx = 1\n[a]\ny = 2\n', '[a.b]\nx = 1\n[a.b]\ny = 2\n',
                     '[a]\nx = 1\nx = 2\n', '[a.b]\nx = 1\n[a]\nb = 2\n',
-                    'scopes = []\n[[scopes]]\nx = 1\n'):
+                    'scopes = []\n[[scopes]]\nx = 1\n',
+                    '[scopes]\nx = 1\n[[scopes]]\ny = 2\n'):
             try:
                 _tomllib.loads(bad)
                 check("tomllib refuses %r (premise of the parity cases)" % bad, False)

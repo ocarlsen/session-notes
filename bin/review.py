@@ -215,10 +215,11 @@ def pick_tier(files, diff, large_min):
                 odd = f["path"]
     if len(files) >= LIST_CAP:
         return "large", "unmeasurable: %d files, the list may be truncated" % len(files)
-    hdr_old, hdr_new = set(), set()
+    hdr_old, hdr_new, pairs = set(), set(), []
     for m in _DIFF_HDR.finditer(diff or ""):
         hdr_old.add(m.group(1))
         hdr_new.add(m.group(2))
+        pairs.append((m.group(1), m.group(2)))
     for path in paths + sorted(hdr_old):
         why = risky_reason(path)
         if why:
@@ -226,8 +227,9 @@ def pick_tier(files, diff, large_min):
     if {_norm(x) for x in hdr_new} != {_norm(x) for x in paths}:
         return "large", "unmeasurable: the diff's files do not match the PR's file list"
     kept = {_norm(y) for y in paths}
-    renamed = sorted(x for x in hdr_old if not is_prose(x) and _norm(x) not in kept)
-    if renamed and any(is_prose(x) for x in paths):
+    renamed = sorted(o for o, n in pairs
+                     if not is_prose(o) and is_prose(n) and _norm(o) not in kept)
+    if renamed:
         return "large", "code renamed to a prose name: %s" % renamed[0]
     if all(is_prose(x) for x in paths):
         return "docs", "all %d changed file(s) are prose or docs media" % len(paths)
@@ -1106,6 +1108,11 @@ def selftest():
             check("tier: %s is agent instructions, small not docs" % snip,
                   tier_of(F(snip, 3, 1))[0] == "small")
             check("tier: a big %s is large" % snip, tier_of(F(snip, 70, 20))[0] == "large")
+        check("tier: a code-to-code rename plus a docs edit is small, not a prose rename",
+              (lambda r: r[0] == "small" and "prose name" not in r[1])(tier_of(
+                  F("bin/b.py", 3, 1), F("docs/tools.md", 2, 2),
+                  diff="diff --git a/bin/a.py b/bin/b.py\nsimilarity index 80%\n"
+                  "diff --git a/docs/tools.md b/docs/tools.md\n")))
         check("tier: a rename between prose files is still docs",
               tier_of(F("docs/b.md", 1, 0), diff="diff --git a/docs/a.md b/docs/b.md\n")[0] == "docs")
         for instr in ("skills/reflect/SKILL.md", "skills/codex/ADAPTER.md", "templates/environment.md",
