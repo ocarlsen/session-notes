@@ -115,13 +115,29 @@ working tree.
 
 | Command | What it does |
 | --- | --- |
-| `wt.py new <name>` | Fetch, then `git worktree add <path> -b <name> origin/<default>`; prints the path. With `[wt] pre_commit = true` it also installs the pre-commit hook on a repo's first use (below); by default (false) it installs nothing and prints how to enable it. |
+| `wt.py new <name> [--base feat/<x>]` | Fetch, then `git worktree add <path> -b <name> origin/<default>` (or `origin/feat/<x>` with `--base`, which also records the base as `branch.<name>.wt-base` in the repo config); prints the path. With `[wt] pre_commit = true` it also installs the pre-commit hook on a repo's first use (below); by default (false) it installs nothing and prints how to enable it. |
+| `wt.py feature <name> [--dry-run]` | Creates `feat/<name>` on origin at the up-to-date default branch tip and pushes it. No worktree and no local branch: it is only a base. Refuses if it already exists. |
+| `wt.py feature-pr <name> [--title T] [--dry-run]` | Opens the final PR `feat/<name>` into the default branch. For each sub-PR merged into the feature branch whose merge commit is on it now, it runs the same verdict check `wt merge` uses (newest verdict by the configured account is APPROVE at the PR's head sha). The body lists the passing ones as "approved at <sha>", and everything else under "NOT verified: review as new code": sub-PRs that fail the check (merged outside `wt`, no verdict, CHANGES, a stale sha) and first-parent commits no verified sub-PR produced (conflict fixes, merges of the default branch). It also carries the combined `git diff --stat` and the feature branch tip it describes. Run it again after the branch moves: an existing open final PR gets its body refreshed with `gh pr edit`. The PR goes through the normal verdict, CI and consent gates. |
 | `wt.py pr [--title T] [--body B] [--dry-run]` | From a worktree on a non-default branch: refuses a dirty tree (exit 4) and a branch that already has a MERGED PR (exit 5), then pushes and opens the PR. `--dry-run` prints the push and create commands and runs nothing. wt never auto-commits. |
 | `wt.py merge [name] [--dry-run]` | Refuses a dirty or unpushed worktree (4), runs the verdict gate (6), the CI gate (8) and the user-consent gate (7), then squash-merges (pinned to the gated head with `--match-head-commit`, so a later push cannot slip in), removes the worktree and its local branch (kept, with a note, if it gained work since the gate), and fast-forwards the main checkout if it is on the default branch (uncommitted changes there are fine unless the merge would overwrite or delete a local file, ignored files included; git then refuses and the output names the files; autostash is off). |
 | `wt.py list` | The repo's worktrees: dirty, commits ahead of origin, PR state (`?` offline). A worktree whose directory was deleted by hand shows as its own `missing` row; if it is really gone, `wt.py rm <name> --force` removes just that one record (without `--force` it is refused, exit 4). |
 | `wt.py rm <name> [--force]` | Removes a worktree and branch; refuses dirty work, or commits reachable from HEAD that are on no remote branch (a detached HEAD included), without `--force`. |
 | `wt.py gc [--yes]` | Lists worktrees whose PR is merged or closed, or whose remote branch is gone. Skips, and says why, any that is dirty or holds commits on no remote branch. Asks y/N per item on a terminal; `--yes` removes all listed; without a terminal and without `--yes` it only lists. A worktree whose directory is gone is only listed (never removed, even with `--yes`): it may sit on an unmounted volume. Run it by hand, never from a scheduled job. |
 | `wt.py install-hooks [repo] [--dry-run]` | Installs or repairs the pre-commit (below); `--dry-run` writes nothing (`sh install.sh --dry-run --git-hooks <repo>` does the same). |
+
+**Feature branches.** One high-level change that will take several PRs (a first build, fix rounds,
+nit follow-ups) gets a long-lived branch `feat/<name>` cut from the default branch (`wt feature <name>`).
+Each of those PRs is cut with `wt new <n> --base feat/<name>`, opened by `wt pr` against that base
+(the recorded base, else the default branch), reviewed with its own verdict and merged by `wt merge`
+into the PR's actual base, with the same verdict, CI and consent gates as any other PR. When the
+feature is done, `wt feature-pr <name>` opens one final PR from `feat/<name>` into the default
+branch, and `wt merge feat/<name>` merges it (there is no worktree for that branch, so it is named).
+A one-off small fix with no follow-ups still goes straight to the default branch.
+`wt merge` deletes the PR's head branch on GitHub only when no other open PR targets it (deleting a
+branch that other PRs are based on closes them), and never a `feat/*` branch except as the head
+of the final PR into the default branch. The main checkout is fast-forwarded only after a merge into
+the default branch. `wt merge` refuses when the PR's base differs from the base recorded by `wt new --base` (a retarget after review), naming both. `wt feature` and `wt new --base` fetch with `--prune`, and `wt feature` pushes with `--force-with-lease=refs/heads/feat/<name>:` so an existing remote branch is never overwritten. `wt list` shows each worktree's base. The consent hook keys a grant on the repo
+and PR number only, so it needs no change for any base.
 
 Exit codes: 1 usage or fatal, 2 not in a worktree, 3 token command failed, 4 dirty or unpushed,
 5 branch already merged, 6 verdict gate refused, 7 no user consent, 8 CI gate refused.

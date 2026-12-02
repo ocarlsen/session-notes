@@ -44,6 +44,18 @@ them.
 - Small non-blocking nits on the session's own change get a follow-up PR in the same session,
   not a note in a ledger.
 
+## The final feature PR
+A feature branch `feat/<name>` collects PRs that were each reviewed and approved. The final PR
+that merges it into the default branch is reviewed like any other (verdict at the head sha, CI,
+the user's yes), but the reviewer's question is narrower: is the combined diff exactly the
+already-approved sub-PRs plus any conflict fixes? `wt feature-pr` checks each sub-PR's verdict with
+the same gate `wt merge` uses and puts the ones that pass (with their approved head shas) in the PR
+body. Everything else is listed under "NOT verified": sub-PRs that fail the check (merged outside
+`wt`, no verdict, CHANGES, a stale sha) and commits no verified sub-PR produced. The reviewer
+checks the lists against the diff and reviews every NOT verified item as new code. A feature branch
+that absorbed unreviewed commits is a CHANGES. The body describes the branch tip named in it; if
+the branch moves, rerun `wt feature-pr` to refresh it.
+
 ## Merging
 Rebase onto the default branch and run the checks BEFORE asking for review, so the approved sha is
 the one that merges. On that APPROVE the session ends its

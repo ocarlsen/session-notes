@@ -141,7 +141,9 @@ only the one-rule core loads unless you set `[workflow] enabled = true` ([#159](
 message bus for scripts, a clock hook, and an example guard hook), described in
 [docs/tools.md](docs/tools.md).
 `bin/wt.py` gives any git repo a worktree per change and a PR that merges only on a recorded
-review verdict, green CI and the user's own yes (also in docs/tools.md).
+review verdict, green CI and the user's own yes (also in docs/tools.md). A change with follow-up
+PRs gets a long-lived `feat/<name>` branch (`wt feature`, `wt new --base`, `wt feature-pr`): see
+"Feature branches" in docs/tools.md.
 
 ## Codex only
 
