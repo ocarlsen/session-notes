@@ -784,7 +784,17 @@ def test_codex_save(tmp):
         fh.write('[agent]\ncodex_home = "%s"\n' % b.codex)
     thread = "sn-test-%d" % os.getpid()
     env = {"CODEX_THREAD_ID": thread}
-    queue = os.path.join("/tmp", "session-notes-%d" % os.getuid(), thread)
+    sys.path.insert(0, os.path.join(ROOT, "bin"))
+    import codex_save
+    _h = os.environ.get("HOME")
+    os.environ["HOME"] = b.home
+    try:
+        queue = os.path.join(codex_save.queue_root(), thread)  # the queue the subprocesses use under the Box HOME
+    finally:
+        if _h is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = _h
     try:
         r = subprocess.run([sys.executable, os.path.join(ROOT, "bin", "codex_save.py"), "stage", "--store", "global",
                             "--file", "user_x.md", "--base", "absent"], cwd=work, env=dict(b.env, **env), capture_output=True, text=True,
@@ -815,6 +825,8 @@ def test_codex_save(tmp):
               r.stdout.strip() == os.path.join(b.sh, "codex", "reflect.lock"), r.stdout + r.stderr)
     finally:
         shutil.rmtree(queue, ignore_errors=True)
+        if os.path.basename(os.path.dirname(queue)).startswith("home-"):
+            shutil.rmtree(os.path.dirname(queue), ignore_errors=True)
 
 
 def test_lock_wait(tmp):

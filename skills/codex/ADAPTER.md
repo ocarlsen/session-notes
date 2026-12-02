@@ -60,8 +60,13 @@ asking for approval on every write.
    memory file or RESUME changed since you read it, or a write failed). Commit then stops: that change
    and everything staged after it are kept, not deleted, in a `held-*` folder whose paths it prints,
    and it exits nonzero. Recover: re-read the file as it is now, merge your change into it, re-hash,
-   stage again with the new `--base`, and commit again. A later commit never applies held changes by
-   itself.
+   then restage EVERY kept change in the order the commit listed them: files and RESUME with the new
+   `--base`, index lines as they were (the `line` field of the kept JSON, with `--pin` if `pin` is
+   true; held index items have no `content`). Restaging only the failed file would leave a note with
+   no index line. Then commit again. A later commit never applies held changes by itself.
+   Staging the same `--file` again before you commit replaces the queued copy in place (same position,
+   so its index line still follows it): to revise a note you have not committed yet, restage it with
+   the same `--base` and commit once. After a commit you must re-hash first.
 
 ## Reporting a refresh
 
