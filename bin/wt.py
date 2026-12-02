@@ -2275,6 +2275,10 @@ def selftest():
         check("feature-pr: an open PR from a fork with the same branch name is skipped, never edited",
               rc == 0 and any(c[:3] == ["pr", "edit", "9"] for c in calls)
               and not any(c[:3] == ["pr", "edit", "12"] for c in calls), (rc, out, err, calls))
+        lists = [c for c in calls if c[:3] == ["pr", "list", "--head"] and c[3:4] == ["feat/x"]]
+        check("feature-pr: the open-PR lookup asks gh for isCrossRepository (the stub serves canned JSON whatever --json says)",
+              len(lists) == 1 and "--json" in lists[0]
+              and "isCrossRepository" in lists[0][lists[0].index("--json") + 1].split(","), lists)
         canned("pr_list_open.json", [{"number": 12, "baseRefName": "main", "isCrossRepository": True}])
         n0 = len(log())
         rc, out, err = wt(RF, "feature-pr", "x")

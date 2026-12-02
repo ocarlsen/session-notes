@@ -133,6 +133,10 @@ into the PR's actual base, with the same verdict, CI and consent gates as any ot
 feature is done, `wt feature-pr <name>` opens one final PR from `feat/<name>` into the default
 branch, and `wt merge feat/<name>` merges it (there is no worktree for that branch, so it is named).
 A one-off small fix with no follow-ups still goes straight to the default branch.
+Prefer squash merges for sub-PRs (`wt merge` always squashes). A sub-PR merged some other way, such as a
+rebase merge on github.com, has ONE `mergeCommit` however many commits it had, so `wt feature-pr` can
+tie only that one commit to the PR's verdict; its other commits are listed under "NOT verified" and get
+reviewed as new code. That is the safe direction (extra review, never a skipped one), but it costs work.
 `wt merge` deletes the PR's head branch on GitHub only when no other open PR targets it (deleting a
 branch that other PRs are based on closes them), and never a `feat/*` branch except as the head
 of the final PR into the default branch. The main checkout is fast-forwarded only after a merge into
