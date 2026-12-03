@@ -509,6 +509,7 @@ def _resolve(cfg, base=None, env=None):
                        "live": live,
                        "live_file": _abs(lf, root) if lf.strip() else "",
                        "store_derived": shared or kind == "codex" or not s.get("store"),
+                       "custom_claude_store": claude_store,   # the `store` key as written, in either agent's mode
                        "manifest": _abs(manifest, root) if manifest.strip() else ""})
     cfg["scopes"] = scopes
     seen = {}

@@ -72,6 +72,11 @@ if out=$(python3 "$ROOT/tests/test_fence_legacy.py" 2>&1); then
 else
   echo "FAIL tests/test_fence_legacy.py"; echo "$out" | grep -v '^ok' | sed 's/^/    /'; fail=1
 fi
+if out=$(python3 "$ROOT/tests/test_custom_store_memo.py" 2>&1); then
+  echo "PASS tests/test_custom_store_memo.py"
+else
+  echo "FAIL tests/test_custom_store_memo.py"; echo "$out" | grep -v '^ok' | sed 's/^/    /'; fail=1
+fi
 if out=$(python3 "$ROOT/tests/test_codex_save_hardening.py" 2>&1); then
   echo "PASS tests/test_codex_save_hardening.py"
 else
