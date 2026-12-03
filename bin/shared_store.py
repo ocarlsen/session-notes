@@ -182,14 +182,19 @@ def _skip_names(scope, store):
 def has_memory_files(scope, store):
     """THE definition of "this old per-agent store holds content for `scope`": at least one file
     build() would merge (the scope manifest, dot entries and writer locks are not memory).
-    build(), verify() and scope_state() all count through here."""
-    return bool(_entries(store, _skip_names(scope, store))[0])
+    build(), scope_state() and record_fresh_store() count through here. A .md file that is not
+    valid UTF-8 counts too (it cannot be read, so it can never be shown absent: fail closed)."""
+    files, problems = _entries(store, _skip_names(scope, store))
+    return bool(files) or any(NOT_UTF8 in p for p in problems)
 
 
 def _is_memory_name(name, skip=()):
     """THE test for "a top-level entry of an old store that migration cares about": not a dot
     entry, not a skipped (structural) name, not a writer's `<name>.md.lock`."""
     return not (name.startswith(".") or name in skip or name.endswith(".md.lock"))
+
+
+NOT_UTF8 = "not valid UTF-8"
 
 
 def _entries(store, skip=(), refuse_links=False):
@@ -210,8 +215,11 @@ def _entries(store, skip=(), refuse_links=False):
         if os.path.isdir(p) or not name.endswith(".md"):
             problems.append("%s: not a top-level .md file (NOT MIGRATED; move it by hand)" % p)
             continue
-        with open(p, encoding="utf-8") as fh:
-            files[name] = fh.read()
+        try:
+            with open(p, encoding="utf-8") as fh:
+                files[name] = fh.read()
+        except UnicodeDecodeError:
+            problems.append("%s: %s (NOT MIGRATED; fix its encoding or move it out by hand)" % (p, NOT_UTF8))
     return files, problems
 
 
@@ -592,9 +600,14 @@ def _do_migrate(cfg, scope, labels, over, budget_cfg=None, retry=None, include_e
             print("RED: an original entry did not land exactly once; nothing was moved into place.", file=sys.stderr)
             return 1
         os.makedirs(os.path.dirname(dest), exist_ok=True)
-        if existing and os.path.isdir(dest):
-            # the shared store's files are in the staged copy: keep the old folder, never delete it
+        if include_existing and has_content(dest):
+            # the shared store's files (or only its record) are in the staged copy: keep the old
+            # folder, never delete it; a second recovery in the same second gets its own suffix
             aside = os.path.join(root, ".before-migrate-%s-%d" % (os.path.basename(dest), int(time.time())))
+            n = 1
+            while os.path.lexists(aside + ("" if n == 1 else "-%d" % n)):
+                n += 1
+            aside += "" if n == 1 else "-%d" % n
             os.rename(dest, aside)
             print("kept the shared store's previous folder as %s (nothing deleted)" % aside)
         if os.path.isdir(dest):
@@ -643,7 +656,13 @@ def _migration_manifest(cfg, scope, over):
             for agent, store in stores.items()
         ]
     else:
-        sources = ["claude: " + stores["claude"], "codex:  " + stores["codex"]]
+        sources = []
+        for agent in HARNESSES:
+            # an empty stand-in folder (`--<agent>-store "$(mktemp -d)"`) is not a store: do not
+            # record a temp path the OS will purge as if it were an old store
+            standin = bool((over or {}).get(agent)) and not has_memory_files(scope, stores[agent])
+            sources.append("%s:%s%s" % (agent, " " * (7 - len(agent)), "(none: an empty stand-in was used)" if standin
+                                        else stores[agent]))
     version = GLOBAL_MIGRATION_VERSION + "\n" if scope.get("is_global") else ""
     return ("%s\n  %s\n  %s\n%s"
             "Those stores were left untouched; delete them when you are satisfied.\n"
@@ -863,6 +882,8 @@ def late_writes(cfg, scope, over=None):
             try:
                 if os.path.islink(p) and notes_config._under(os.path.realpath(p), shared):
                     continue
+                if _same_existing_file(p, os.path.join(scope["store"], name)):
+                    continue    # a hard link or case-variant link of the shared file: not a write
                 if os.lstat(p).st_mtime > record:
                     out.append(p)
             except OSError:
@@ -913,9 +934,16 @@ def cmd_fold_late(args):
             return 2
         stamp = time.strftime("%Y%m%d-%H%M%S")
         pending = 0
+        copied = []
+        for unused in sorted(done - {os.path.basename(o) for o in late}):
+            print("NOTE --done %s matches no late file; ignored" % unused)
         for old in late:
             name = os.path.basename(old)
             target = os.path.join(dest, name)
+            if os.path.isdir(old):
+                print("PENDING %s: a folder named like a memory file; move it out of the old store by hand" % old)
+                pending += 1
+                continue
             try:
                 with open(old, encoding="utf-8") as fh:
                     text = fh.read()
@@ -925,9 +953,15 @@ def cmd_fold_late(args):
                 continue
             action = None
             if not os.path.lexists(target):
-                with open(target, "x", encoding="utf-8") as fh:
-                    fh.write(text)
+                try:
+                    with open(target, "x", encoding="utf-8") as fh:
+                        fh.write(text)
+                except OSError as exc:
+                    print("PENDING %s: cannot copy it into %s (%s); copy it by hand" % (old, target, exc))
+                    pending += 1
+                    continue
                 action = "copied into %s" % target
+                copied.append(name)
             else:
                 try:
                     with open(target, encoding="utf-8") as fh:
@@ -948,9 +982,23 @@ def cmd_fold_late(args):
                     sys.stdout.write("".join(diff))
                     continue
             keep = os.path.join(os.path.dirname(old), ".folded", stamp)
-            os.makedirs(keep, exist_ok=True)
-            os.rename(old, os.path.join(keep, name))
+            try:
+                os.makedirs(keep, exist_ok=True)
+                moved = os.path.join(keep, name)
+                n = 1
+                while os.path.lexists(moved):   # a same-second rerun never replaces an earlier folded copy
+                    n += 1
+                    moved = os.path.join(keep, "%s.%d" % (name, n))
+                os.rename(old, moved)
+            except OSError as exc:
+                print("PENDING %s: %s, but the old copy could not be moved (%s); move it out by hand"
+                      % (old, action, exc))
+                pending += 1
+                continue
             print("folded %s: %s; the old copy moved to %s" % (name, action, keep))
+        if copied:
+            print("NOTE %s copied in without an index line: add a line for %s to the shared MEMORY.md."
+                  % (", ".join(copied), "it" if len(copied) == 1 else "each"))
         if not late:
             print("nothing to fold: no old-store file is newer than the migration record.")
         return 1 if pending or errors else 0

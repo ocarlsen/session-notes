@@ -206,6 +206,63 @@ def main():
               r6.returncode == 0 and st6 == "unmigrated" and st6b == "shared",
               "%s -> %s\n%s" % (st6, st6b, (r6.stdout + r6.stderr)[-400:]))
 
+        # N1r: flag on, copy pending, no terminal, no --yes: the text must not say "Not enabled ... opt-in"
+        # (the flag IS on); it names the pending copy and the command that finishes it.
+        home7 = os.path.join(tmp, "home7")
+        os.makedirs(os.path.join(home7, ".claude"))
+        os.makedirs(os.path.join(home7, ".codex", "session-notes", "global"))
+        with open(os.path.join(home7, ".codex", "session-notes", "global", "fact.md"), "w") as fh:
+            fh.write("an old fact\n")
+        cfg7 = os.path.join(tmp, "config7.toml")
+        with open(cfg7, "w") as fh:
+            fh.write(shared_store.config_block())
+        e7 = dict(env, HOME=home7, SESSION_NOTES_CONFIG=cfg7)
+        r7 = subprocess.run(["sh", "install.sh", "--codex", "--bin-dir", os.path.join(tmp, "bin7")],
+                            cwd=repo, env=e7, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+        check("flag on, copy pending, no terminal: says the copy is pending, not 'Not enabled'",
+              r7.returncode == 0 and "copy is still pending" in r7.stdout and "enable-global" in r7.stdout
+              and "Not enabled" not in r7.stdout, r7.stdout[-500:])
+
+        # N2 (round 2 of the global-store review): the [y/N] default on a REAL terminal. Everything above
+        # runs without one, so the prompt was never reached; a pty answers every question with Enter.
+        import pty
+        import select
+        import time
+        home8 = os.path.join(tmp, "home8")
+        os.makedirs(os.path.join(home8, ".claude"))
+        os.makedirs(os.path.join(home8, ".codex"))      # both agents installed: the question is asked
+        cfg8 = os.path.join(tmp, "config8.toml")
+        open(cfg8, "w").close()
+        e8 = dict(env, HOME=home8, SESSION_NOTES_CONFIG=cfg8)
+        mfd, sfd = pty.openpty()
+        proc = subprocess.Popen(["sh", "install.sh", "--codex", "--bin-dir", os.path.join(tmp, "bin8")],
+                                cwd=repo, env=e8, stdin=sfd, stdout=sfd, stderr=sfd, close_fds=True)
+        os.close(sfd)
+        seen, deadline, last = b"", time.time() + 90, 0
+        while proc.poll() is None and time.time() < deadline:
+            ready, _w, _x = select.select([mfd], [], [], 0.5)
+            if ready:
+                try:
+                    chunk = os.read(mfd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                seen += chunk
+            if seen.count(b"[y/N]") > last:     # answer each question with a bare Enter
+                last = seen.count(b"[y/N]")
+                os.write(mfd, b"\n")
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+        os.close(mfd)
+        text8 = seen.decode("utf-8", "replace")
+        check("a real terminal: the global-store question is asked with [y/N]",
+              "Use ONE global store shared by your installed agents" in text8 and "[y/N]" in text8, text8[-500:])
+        check("a real terminal, bare Enter: the global store is NOT enabled (default no)",
+              proc.returncode == 0 and open(cfg8).read() == "" and "Skipped; the global store stays per agent" in text8,
+              str((proc.returncode, open(cfg8).read(), text8[-700:])))
+
         # Reinstall over a #144 copy, then simulate a normal reflect editing the shared copy.
         import notes_config
         slug = notes_config.encode_project_dir(home3)

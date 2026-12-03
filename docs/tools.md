@@ -389,7 +389,10 @@ home, and outside the state dir, which holds no memory.
   the merge (heading, then the lines Claude lacks, one blank line between sections).
 - **Unmigrated stores refuse writes.** `scope_state` / `global_state` call a shared store
   `unmigrated` when it has no completed-migration record (`MIGRATED-FROM.txt`) while an old
-  per-agent store for it still holds content. In that state `codex_save.py commit` (queue kept,
+  per-agent store for it still holds content. Limit: this check looks at the default old store
+  paths only; a scope that had a custom `store` (the one case `--claude-store PATH` exists for) is
+  not seen, so it reads `shared`, and a write before `migrate --claude-store PATH` forks the store
+  (recover it with `--include-existing`). In that state `codex_save.py commit` (queue kept,
   exit 2) and `reflect_lock.py acquire` / `wait` (exit 4) refuse, naming the exact
   `shared_store.py migrate --scope NAME` command, so a write can never create the shared store
   ahead of its migration (which `migrate` would then refuse forever). The Claude boot hook
@@ -403,7 +406,9 @@ home, and outside the state dir, which holds no memory.
   merge. A store written before its migration (it has files, no record) is recovered with
   `migrate --scope NAME --include-existing`: the shared store's files are kept byte for byte, a
   same-name file that differs is NOT overwritten (the command lists those names and what to do),
-  and the previous folder is kept as `.before-migrate-*` beside it. The command printed by the
+  and the previous folder is kept as `.before-migrate-*` beside it (a dot folder under the shared
+  stores root that nothing boots, indexes or scans; dot entries of the old shared folder, such as a
+  `.backups` folder, stay in it, and a backup of that root will include it). The command printed by the
   refusal is pasteable: it adds `--<agent>-store "$(mktemp -d)"` for an agent that never had a
   store folder, and `--include-existing` when the shared store already has files.
 - **Migration takes locks.** `migrate` (a scope or global) holds both agents' state locks until its
@@ -428,7 +433,7 @@ home, and outside the state dir, which holds no memory.
 copy for a user who already turned the flag on). Turn it on with
 `python3 bin/shared_store.py enable-global`.
 
-**Turning it off.** (1) Delete the marked `[global]` block from the config; with `shared` off, Codex
+**Turning it off.** (1) Delete the marked `[global]` block from the config (if you wrote `[global] shared = true` by hand, set `shared = false` or remove the key); with `shared` off, Codex
 reads its own store again with no rerun. (2) For Claude, run
 `python3 bin/rules_block.py global-import --file ~/.claude/CLAUDE.md`: it rewrites the marked
 `@import` block in CLAUDE.md to point at the per-agent (old) global store, or removes the block if
