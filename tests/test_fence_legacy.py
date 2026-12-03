@@ -549,7 +549,7 @@ def test_dest_problem_warning(tmp):
         fh.write(b"\xff\xfe not utf-8\n")
     rc, out, err = b.run(SS, "migrate", "--scope", "pilot")
     check("dest warning: a non-UTF-8 file in the shared store is named on stderr",
-          "WARNING" in err and "bad.md" in err and "Traceback" not in err, (rc, out, err))
+          rc == 0 and "WARNING" in err and "bad.md" in err and "Traceback" not in err, (rc, out, err))
     check("dest warning: everything written sits under the sandbox", b.under(tg.snap(b.home).keys()))
 
 

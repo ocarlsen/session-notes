@@ -165,9 +165,8 @@ def test_two_recorded_paths(tmp):
     empty = os.path.join(b.home, "empty2")
     os.makedirs(empty)
     rc, out, err = b.run(SS, "migrate", "--scope", "pilot", "--claude-store", other, "--codex-store", empty)
-    check("migrating one of them consumes only that one",
-          rc == 0 and [e["consumed"] for e in ledger(b)[os.path.realpath(b.project)] if e["path"] == other] == [True]
-          and [e["consumed"] for e in ledger(b)[os.path.realpath(b.project)] if e["path"] == b.custom] == [False],
+    check("migrating one of two recorded folders is refused (merge them first) and consumes neither",
+          rc != 0 and [e["consumed"] for e in ledger(b)[os.path.realpath(b.project)]] == [False, False],
           (rc, out, err))
 
 
@@ -189,12 +188,120 @@ def test_never_recorded_is_quiet(tmp):
     check("still no ledger", not os.path.exists(f.ledger))
 
 
+def migrate_refused(tmp, name="refuse"):
+    """The custom-store box, recorded and switched, nothing migrated yet."""
+    b = custom_box(tmp, name)
+    session(b)
+    switch(b)
+    return b
+
+
+def test_migrate_refuses_left_behind_folder(tmp):
+    b = migrate_refused(tmp)
+    want = '--claude-store "%s"' % b.custom
+    before = tg.snap(b.home)
+    rc, out, err = b.run(SS, "migrate", "--scope", "pilot")
+    check("migrate without --claude-store refuses, names the folder and the exact command",
+          rc != 0 and b.custom in err and want in err, (rc, out, err))
+    rc2, out2, err2 = b.run(SS, "migrate", "--scope", "pilot", "--include-existing")
+    check("... --include-existing too", rc2 != 0 and want in err2 and "--include-existing" in err2, (rc2, out2, err2))
+    check("a refused migrate wrote no shared store", not os.path.exists(b.pshared))
+    other = os.path.join(b.home, "unrelated")
+    os.makedirs(other)
+    rc, out, err = b.run(SS, "migrate", "--scope", "pilot", "--claude-store", other, "--codex-store", other)
+    check("migrate with a DIFFERENT --claude-store refuses and names the recorded folder",
+          rc != 0 and want in err and not os.path.exists(b.pshared), (rc, out, err))
+    rc, out, err = b.run(SS, "plan", "--scope", "pilot")
+    check("plan prints the same finding as RED and writes nothing",
+          rc == 1 and "PROBLEM" in out and want in out and "RED" in out and not os.path.exists(b.pshared),
+          (rc, out, err))
+    after = {k: v for k, v in tg.snap(b.home).items() if k not in before}
+    check("none of that wrote a file but the lock files", all("reflect.lock" in k or ".lock" in k for k in after), after)
+    empty = os.path.join(b.home, "empty")
+    os.makedirs(empty)
+    rc, out, err = b.run(SS, "migrate", "--scope", "pilot", "--claude-store", b.custom, "--codex-store", empty)
+    check("the named folder passed as --claude-store still migrates", rc == 0, (rc, out, err))
+
+
+def test_migrate_refuses_two_and_corrupt(tmp):
+    b = migrate_refused(tmp, "refuse-two")
+    second = os.path.join(b.home, "elsewhere", "second")
+    w(os.path.join(second, "RESUME.md"), "# RESUME\n\n- second\n")
+    w(b.cfg, b.cfg_old.replace(b.custom, second))
+    session(b)
+    switch(b)
+    rc, out, err = b.run(SS, "migrate", "--scope", "pilot", "--claude-store", second)
+    check("two recorded folders: even passing one refuses, lists both, says merge first",
+          rc != 0 and b.custom in err and second in err and "merge" in err and not os.path.exists(b.pshared),
+          (rc, out, err))
+    rc, out, err = b.run(SS, "plan", "--scope", "pilot")
+    check("two recorded folders: plan is RED too", rc == 1 and b.custom in out and second in out, (rc, out, err))
+    c = migrate_refused(tmp, "refuse-corrupt")
+    w(c.ledger, "{not json")
+    rc, out, err = c.run(SS, "migrate", "--scope", "pilot", "--claude-store", c.custom)
+    check("a corrupt ledger refuses migrate, naming the file",
+          rc != 0 and "custom-stores.json" in err and not os.path.exists(c.pshared), (rc, out, err))
+
+
+def test_dest_wording_and_once(tmp):
+    b = migrate_refused(tmp, "dest")
+    empty = os.path.join(b.home, "empty")
+    os.makedirs(empty)
+    rc, out, err = b.run(SS, "migrate", "--scope", "pilot", "--claude-store", b.custom, "--codex-store", empty)
+    with open(os.path.join(b.pshared, "bad.md"), "wb") as fh:
+        fh.write(b"\xff\xfe not utf-8\n")
+    os.makedirs(os.path.join(b.pshared, "subdir"))
+    rc, out, err = b.run(SS, "migrate", "--scope", "pilot", "--claude-store", b.custom, "--codex-store", empty)
+    check("N1: a bad file in the shared store is described as not read, not as NOT MIGRATED",
+          rc == 0 and "bad.md" in err and "not read" in err and "NOT MIGRATED" not in err, (rc, out, err))
+    check("N1: each destination warning prints once", err.count("bad.md") == 1 and err.count("subdir") == 1, err)
+
+
+def test_collision_wording(tmp):
+    import notes_config
+    b = Box(tmp, "coll")
+    os.environ["HOME"] = b.home
+    slug = notes_config.encode_project_dir("/q/2")
+    shared_b = os.path.join(b.home, ".local", "share", "session-notes", "stores", slug)
+    body = ('[[scopes]]\nname = "A"\nroot = "/q/1"\nstore = "%s"\n'
+            '[[scopes]]\nname = "B"\nroot = "/q/2"\nshared_store = true\n' % shared_b)
+    try:
+        notes_config.load(text=body, env=dict(os.environ, SESSION_NOTES_CONFIG=b.cfg))
+        got = "loaded"
+    except notes_config.ConfigError as exc:
+        got = str(exc)
+    check("N3: a `store` on a shared_store scope's store says `store`, not `default store`",
+          "scope A's `store` points at scope B's store;" in got and "default store" not in got, got)
+
+
+def test_stage_survives_dir_removal(tmp):
+    b = custom_box(tmp, "stage")
+    with Commit(b, b.project) as c:
+        import codex_save
+        real, state = os.listdir, {"n": 0}
+
+        def racing(path="."):
+            if state["n"] == 0 and os.path.basename(str(path)) == os.path.basename(codex_save.queue_dir()):
+                state["n"] += 1
+                shutil.rmtree(path)   # a concurrent commit removes the empty queue dir after makedirs
+            return real(path)
+        os.listdir = racing
+        try:
+            rc, out, err = c.run(["stage", "--store", "project", "--file", "x.md", "--base", "absent"], BODY)
+        finally:
+            os.listdir = real
+        check("N4: a queue dir removed between makedirs and the write is recreated, stage succeeds",
+              rc == 0 and state["n"] == 1 and "staged" in out, (rc, out, err, state))
+
+
 def main():
     tmp = os.path.realpath(tempfile.mkdtemp(prefix="sn-custom-store-"))
     real_home = os.environ.get("HOME")
     try:
         for fn in (test_record_refuse_migrate, test_empty_or_missing_does_not_block,
-                   test_corrupt_ledger_fails_closed, test_two_recorded_paths, test_never_recorded_is_quiet):
+                   test_corrupt_ledger_fails_closed, test_two_recorded_paths, test_never_recorded_is_quiet,
+                   test_migrate_refuses_left_behind_folder, test_migrate_refuses_two_and_corrupt,
+                   test_dest_wording_and_once, test_collision_wording, test_stage_survives_dir_removal):
             fn(tmp)
     finally:
         if real_home is not None:

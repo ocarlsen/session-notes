@@ -245,32 +245,33 @@ def stage(args, content):
         raise SaveError("stage needs one of --file, --index-line, --resume")
     d = queue_dir()
     for attempt in range(3):
+        # A concurrent commit can remove the (empty) queue dir or its per-HOME parent between any two of
+        # these steps, so the whole create-then-list-then-write runs again, at most three times.
         try:
             os.makedirs(d, mode=0o700, exist_ok=True)
+            name = "%017.6f-%d.json" % (time.time(), os.getpid())
+            if item["kind"] in ("file", "resume"):
+                # Restaging the same note (or the same store's RESUME) before commit replaces the queued one IN
+                # PLACE (keeping its position, so its index line still follows it); otherwise the first copy lands
+                # and the correction is held.
+                for old in sorted(n for n in os.listdir(d) if n.endswith(".json") and not n.startswith(".")):
+                    try:
+                        with open(os.path.join(d, old), encoding="utf-8") as fh:
+                            prev = json.load(fh)
+                    except (OSError, ValueError):
+                        continue
+                    if isinstance(prev, dict) and prev.get("kind") == item["kind"] \
+                            and prev.get("store") == item["store"] and prev.get("name") == item.get("name"):
+                        name = old
+                        break
+            tmp = os.path.join(d, "." + name)
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(item, fh)
+            os.replace(tmp, os.path.join(d, name))
             break
         except FileNotFoundError:
-            # a concurrent commit removed the empty per-HOME parent between makedirs' checks; try again
             if attempt == 2:
                 raise
-    name = "%017.6f-%d.json" % (time.time(), os.getpid())
-    if item["kind"] in ("file", "resume"):
-        # Restaging the same note (or the same store's RESUME) before commit replaces the queued one IN
-        # PLACE (keeping its position, so its index line still follows it); otherwise the first copy lands
-        # and the correction is held.
-        for old in sorted(n for n in os.listdir(d) if n.endswith(".json") and not n.startswith(".")):
-            try:
-                with open(os.path.join(d, old), encoding="utf-8") as fh:
-                    prev = json.load(fh)
-            except (OSError, ValueError):
-                continue
-            if isinstance(prev, dict) and prev.get("kind") == item["kind"] and prev.get("store") == item["store"] \
-                    and prev.get("name") == item.get("name"):
-                name = old
-                break
-    tmp = os.path.join(d, "." + name)
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(item, fh)
-    os.replace(tmp, os.path.join(d, name))
     print("staged %s for %s (run: codex_save.py commit)" % (item["kind"], store))
 
 
