@@ -28,7 +28,11 @@ Grant rules:
     short lead-in ending in `:` or followed by ` in owner/repo`, no other `#N`, no negation.
     The prompt must be an affirmative, and no human prompt may sit between that reply and now.
     A yes to a sentence naming two PRs, none, or asking something else grants nothing.
-  * The affirmative is the prompt's FIRST word(s) (word boundary, case-insensitive); anything may
+  * A yes the user queued while the session was still working, before the assistant entry holding the
+    ask was written, answers nothing (`typed_before_ask`; needs the transcript's queue entry and both
+    timestamps, else nothing is refused for it).
+  * The affirmative is the prompt's FIRST word(s) (word boundary, case-insensitive; `yes?` and `ok?` with
+    the `?` glued on are questions and refused, `yes ?` is not); anything may
     follow on the same line or later lines ("yes, and update the docs"). The grant stores the whole
     reply (capped at 500 characters, newlines kept) and `wt merge` prints it. When the reply has text
     after the yes, the hook prints one JSON line with additionalContext telling the session to do what
@@ -216,11 +220,13 @@ def newest_grant(pr, repo=None):
     return max(hits, key=lambda g: g.get("ts") or 0) if hits else None
 
 
-def newest_reason(pr, now=None, repo=None, session=None):
+def newest_reason(pr, now=None, repo=None, session=None, prless_session=None):
     """The newest unexpired (TTL) refusal reason for `pr`, else the newest one recorded with no PR
     (the refusal happened before a PR was known), else None. A reason older than the newest grant
     for that PR (and `repo`, when given) described an earlier yes and is dropped; with a `session`,
-    reasons of other sessions are dropped."""
+    reasons of other sessions are dropped. `prless_session` narrows only the PR-less fallback to that
+    session (a caller that knows its own session but has no live grant to take one from), so another
+    session's "ok thanks" cannot explain this PR's refusal."""
     now = time.time() if now is None else now
     live = [r for r in _read(reasons_path(), "reasons") if now - float(r.get("ts") or 0) <= TTL]
     if session:
@@ -228,7 +234,8 @@ def newest_reason(pr, now=None, repo=None, session=None):
     g = newest_grant(pr, repo)
     if g:
         live = [r for r in live if float(r.get("ts") or 0) >= float(g.get("ts") or 0)]
-    hit = [r for r in live if r.get("pr") == pr] or [r for r in live if r.get("pr") is None]
+    hit = [r for r in live if r.get("pr") == pr] or [
+        r for r in live if r.get("pr") is None and (not prless_session or r.get("session") == prless_session)]
     return max(hit, key=lambda r: r.get("ts") or 0) if hit else None
 
 
@@ -384,6 +391,64 @@ def scan_reply(path, prompt=None, ignore_human=False):
             if text.strip():
                 return text, None, None
     return None, None, None
+
+
+def _iso(ts):
+    """Epoch seconds of a transcript ISO-8601 timestamp, or None when it is missing or unreadable."""
+    if not isinstance(ts, str):
+        return None
+    try:
+        return datetime.fromisoformat(ts.strip().replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def typed_before_ask(path, prompt):
+    """True when the current prompt was queued (typed while the session was still working) BEFORE the
+    assistant entry that holds the ask was written: the user cannot have been answering that ask.
+    Claude Code records a prompt typed during a turn as a `queue-operation` `enqueue` entry with its
+    own timestamp; it is compared with the ask entry's timestamp. False when the transcript has no
+    such entry or either timestamp is missing or unreadable (no timestamp is ever invented)."""
+    cur = (prompt or "").strip()
+    if not path or not cur:
+        return False
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as fh:
+            fh.seek(max(0, size - TRANSCRIPT_TAIL))
+            raw = fh.read().decode("utf-8", "replace")
+    except OSError:
+        return False
+    lines = raw.splitlines()
+    if size > TRANSCRIPT_TAIL:
+        lines = lines[1:]
+    ask_ts = None
+    for line in reversed(lines):
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(e, dict):
+            continue
+        h = _human_claude(e)
+        if h is not None:
+            if ask_ts is None and h.strip() == cur:
+                continue  # the harness already wrote the current prompt
+            return False  # the turn's own start: nothing queued earlier belongs to this ask
+        if ask_ts is None:
+            if e.get("type") == "assistant" and not e.get("isSidechain"):
+                msg = e.get("message")
+                if _blocks_text(msg.get("content") if isinstance(msg, dict) else None, ("text",)).strip():
+                    ask_ts = _iso(e.get("timestamp"))
+                    if ask_ts is None:
+                        return False
+            continue
+        if e.get("type") == "queue-operation" and e.get("operation") == "enqueue" \
+                and isinstance(e.get("content"), str) and e["content"].strip() == cur:
+            t = _iso(e.get("timestamp"))
+            if t is not None and t < ask_ts:
+                return True
+    return False
 
 
 def final_question(text):
@@ -601,6 +666,17 @@ def affirm_rest(prompt):
     return p[m.end():].strip(" \t\r\n.!,;:") if m else None
 
 
+def public_reply(prompt):
+    """The part of a stored reply that is safe to post as a public PR comment: the leading
+    affirmative word(s) alone ("yes", "Merge it"), or the typed `merge #N ...` line itself. Whatever
+    followed the affirmative stays local. "" when the prompt is neither."""
+    p = (prompt or "").strip()
+    m = _AFFIRM_RE.match(p)
+    if m:
+        return m.group(0).strip()
+    return p[:REPLY_CAP] if classify(p)[0] == "explicit" else ""
+
+
 def classify(prompt):
     """('affirm', None, None) | ('explicit', N, repo or None) | (None, None, None). An explicit
     prompt is `merge #N` or `merge #N in owner/repo` (case-insensitive, backticks and trailing
@@ -652,6 +728,8 @@ REASON_TEXT = {
     "first_prompt": "it was the first prompt this hook saw in the session; ask again after the user's next prompt",
     "no_reply": "no previous assistant reply could be read, so there was no ask to answer",
     "human_between": "a human prompt came between the ask and the yes, so the yes answers something else",
+    "typed_before_ask": "the prompt was typed while the session was still working, before the ask was "
+                        "written, so it does not answer the ask",
     "ask_not_single": "the reply's final sentence was not an ask naming exactly one PR (it named two or none, "
                       "or the ask was not the last sentence)",
     "repo_conflict": "the repo conflicts: the ask, a PR URL in the reply or the typed repo name different repos "
@@ -710,6 +788,8 @@ def decide(payload, now, cfg=None, env=None, out=None):
         n = asked_pr(reply)
         if not n:
             return refuse("ask_not_single")
+        if payload.get("transcript_path") and typed_before_ask(payload["transcript_path"], prompt):
+            return refuse("typed_before_ask")
     repo, ok, named = resolve_repo(payload.get("cwd") or os.getcwd(), reply, cfg, n, ask_cwd, typed)
     if not ok:
         return refuse("repo_conflict", n)
@@ -724,9 +804,11 @@ def decide(payload, now, cfg=None, env=None, out=None):
 
 def more_context(grant):
     """The hook output (a JSON line) telling the session a yes carried more text, else ''."""
-    text = ("Merge consent for #%s in %s recorded from your reply. The reply has more after the yes: "
+    text = ("Merge consent for #%s in %s recorded from the user's reply. The user's reply has more after the yes: "
             "do what it asks and honor any condition before running wt merge; if it takes the yes back "
-            "or names a different PR, do not merge." % (grant["pr"], grant.get("repo") or "an unresolved repo"))
+            "or names a different PR, do not merge; if it is a question, or does not answer the merge "
+            "question, answer it and ask the merge question again instead of merging."
+            % (grant["pr"], grant.get("repo") or "an unresolved repo"))
     return json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": text}})
 
 
@@ -750,7 +832,7 @@ def main():
         if g:
             add_grant(g, now, bool(info.get("named")))
         record_refusal(info, payload, now)
-        if g and info.get("more"):
+        if g and info.get("more") and g.get("repo"):
             sys.stdout.write(more_context(g) + "\n")
     except Exception as exc:  # a crashing prompt hook disrupts the user
         sys.stderr.write("merge_consent: %s: %s\n" % (type(exc).__name__, exc))
@@ -1396,9 +1478,58 @@ def selftest():
         ctx_ = json.loads(more_context({"pr": 12, "repo": "example/proj"}))["hookSpecificOutput"]
         check("reply: the context text and shape",
               ctx_["hookEventName"] == "UserPromptSubmit" and ctx_["additionalContext"] == (
-                  "Merge consent for #12 in example/proj recorded from your reply. The reply has more after the yes: "
+                  "Merge consent for #12 in example/proj recorded from the user's reply. The user's reply has more after the yes: "
                   "do what it asks and honor any condition before running wt merge; if it takes the yes back "
-                  "or names a different PR, do not merge."), ctx_)
+                  "or names a different PR, do not merge; if it is a question, or does not answer the merge "
+                  "question, answer it and ask the merge question again instead of merging."), ctx_)
+        check("N1: the context names the question case and says the USER's reply, never `your reply`",
+              "if it is a question, or does not answer the merge question, answer it and ask the merge "
+              "question again instead of merging" in ctx_["additionalContext"]
+              and "your reply" not in ctx_["additionalContext"], ctx_)
+        # N2 (#183 round 3): a prompt queued before the ask was written is not an answer to it
+        def tsd(entry, ts):
+            entry = dict(entry)
+            if ts:
+                entry["timestamp"] = ts
+            return entry
+
+        def enq(text, ts):
+            e_ = {"type": "queue-operation", "operation": "enqueue", "content": text}
+            if ts:
+                e_["timestamp"] = ts
+            return e_
+
+        T1, T2, T3 = "2026-12-01T10:00:00.000Z", "2026-12-01T10:00:05.000Z", "2026-12-01T10:00:09.000Z"
+        ask_ = "Approved. merge #12?"
+        claude_tp(user_("hi"), tsd(asst_at("working"), T1), enq("ok now also update the docs", T1),
+                  tsd(asst_at(ask_), T2))
+        inf = {}
+        g_ = pd("ok now also update the docs", "q1", info=inf)
+        check("N2: a prompt queued before the ask entry is refused as typed_before_ask",
+              g_ is None and (inf.get("refused") or {}).get("code") == "typed_before_ask", (g_, inf))
+        check("N2: typed_before_ask has a reason text", "typed while the session was still working"
+              in REASON_TEXT["typed_before_ask"])
+        claude_tp(user_("hi"), tsd(asst_at("working"), T1), tsd(asst_at(ask_), T2), enq("ok go", T3))
+        check("N2 control: a prompt queued AFTER the ask entry still grants",
+              (pd("ok go", "q2") or {}).get("pr") == 12)
+        claude_tp(user_("hi"), tsd(asst_at(ask_), T2))
+        check("N2 control: no queue entry: grants", (pd("ok go", "q3") or {}).get("pr") == 12)
+        claude_tp(user_("hi"), tsd(asst_at("working"), T1), enq("ok go", T1), tsd(asst_at(ask_), None))
+        check("N2: the ask entry has no timestamp: nothing is invented, the yes grants",
+              (pd("ok go", "q4") or {}).get("pr") == 12)
+        claude_tp(user_("hi"), tsd(asst_at("working"), T1), enq("ok go", None), tsd(asst_at(ask_), T2))
+        check("N2: the queue entry has no timestamp: the yes grants", (pd("ok go", "q5") or {}).get("pr") == 12)
+        claude_tp(user_("hi"), enq("ok go", T1), user_("ok go"), tsd(asst_at("done"), T1), user_("next"),
+                  tsd(asst_at(ask_), T2))
+        check("N2: an older queued copy of the same words from an earlier turn does not refuse",
+              (pd("ok go", "q6") or {}).get("pr") == 12)
+        check("N2: a typed `merge #12` is never refused for queue entries",
+              (pd("merge #12", "q7") or {}).get("pr") == 12)
+        claude_tp(user_("hi"), tsd(asst_at("working"), T1), enq("merge #12", T1), tsd(asst_at(ask_), T2))
+        check("N2: a typed `merge #12` queued before the ask still grants (it names the PR itself)",
+              (pd("merge #12", "q8") or {}).get("pr") == 12)
+        transcript("Approved. merge #12?")
+
         for i_, txt in enumerate(("yesterday it merged", "no", "not yet", "nope, hold", "maybe", "y'all go", "yes-man",
                                   "yes?", "ok?", "okay then", "goat", "yeses", "nope yes", "so yes", "  \n",
                                   "yes <task-notification>x</task-notification>",
@@ -1426,10 +1557,10 @@ def selftest():
               reply("yes, and run the docs build first", "rcx2", env_=cx)[0] is None)
         transcript("Approved. merge #12 in %s?" % OB)
 
-        def run_main(texts, session, gpath):
+        def run_main(texts, session, gpath, cwd_=None):
             outs_ = []
             for ptxt in texts:
-                pl = {"prompt": ptxt, "session_id": session, "cwd": repo, "transcript_path": tp}
+                pl = {"prompt": ptxt, "session_id": session, "cwd": cwd_ or repo, "transcript_path": tp}
                 r_ = subprocess.run([sys.executable, "-c",
                                      "import sys; sys.path.insert(0, %r); import merge_consent as m; "
                                      "m.GRANTS_PATH_OVERRIDE = %r; sys.exit(m.main() or 0)"
@@ -1444,7 +1575,7 @@ def selftest():
         ctx3_ = json.loads(o2_.stdout)["hookSpecificOutput"]["additionalContext"] if o2_.stdout.strip() else ""
         check("main(): a yes with extra text prints exactly one additionalContext line naming the PR and repo",
               o1_.stdout == "" and o2_.returncode == 0 and o2_.stderr == "" and o2_.stdout.count("\n") == 1
-              and "Merge consent for #12 in %s recorded from your reply." % OB in ctx3_, (o2_.stdout, o2_.stderr))
+              and "Merge consent for #12 in %s recorded from the user's reply." % OB in ctx3_, (o2_.stdout, o2_.stderr))
         check("main(): the stored grant holds the full reply",
               any(g_["prompt"] == "yes, and bump the version first"
                                                      for g_ in _read(gm3)), _read(gm3))
@@ -1453,6 +1584,14 @@ def selftest():
         o1_, o2_ = run_main(["hello", "yes"], "m4", gm4)
         check("main(): a bare yes prints nothing", o2_.returncode == 0 and o2_.stdout == "" and o2_.stderr == ""
               and len(_read(gm4)) == 1, (o2_.stdout, o2_.stderr))
+        # N6: a grant with no resolved repo is refused by wt, so the hook must not tell the session it is recorded
+        transcript("Approved. merge #12?")
+        gm5 = os.path.join(T, "gm5", "grants.json")
+        os.makedirs(os.path.dirname(gm5))
+        o1_, o2_ = run_main(["hello", "yes, and bump the version first"], "m5", gm5, cwd_=plain)
+        check("N6: a null-repo grant is stored but no `recorded` context line is printed",
+              o2_.returncode == 0 and o2_.stdout == "" and o2_.stderr == ""
+              and [g_.get("repo") for g_ in _read(gm5)] == [None], (o2_.stdout, o2_.stderr, _read(gm5)))
 
         # 5. reasons
         T0 = 20000.0
@@ -1509,6 +1648,25 @@ def selftest():
               and newest_reason(77, 300.0, "example/proj", "sC") is None)
         check("F3: a grant for another repo does not drop the reason",
               (newest_reason(77, 300.0, "other/repo") or {}).get("code") == "no_reply")
+        # N5 (#183 round 3): a caller that knows its own session sees only its own PR-less reasons
+        add_reason(None, "ask_not_single", T0 + 20, "sX")
+        check("N5: prless_session: another session's PR-less reason is not shown",
+              newest_reason(556, T0 + 25, prless_session="sY") is None, newest_reason(556, T0 + 25, prless_session="sY"))
+        check("N5: prless_session: its own PR-less reason is shown",
+              (newest_reason(556, T0 + 25, prless_session="sX") or {}).get("code") == "ask_not_single")
+        check("N5 (control): without prless_session the newest PR-less reason still answers",
+              (newest_reason(556, T0 + 25) or {}).get("session") == "sX")
+        add_reason(556, "no_reply", T0 + 21, "sZ")
+        check("N5: a reason recorded for the PR itself is shown whatever prless_session says",
+              (newest_reason(556, T0 + 25, prless_session="sY") or {}).get("code") == "no_reply")
+        # N3: what goes on the public PR comment
+        for txt_, want_ in (("yes", "yes"), ("Yes, and also bump the version", "Yes"), ("ok go\nask Dana @someone #86", "ok"),
+                            ("Merge it.\nAnd tag the release.", "Merge it"), ("do it, then update docs", "do it"),
+                            ("merge #12", "merge #12"), ("`Merge #12 in a/b`.", "`Merge #12 in a/b`."),
+                            ("hello", ""), ("", "")):
+            check("N3: public_reply(%r) is %r" % (txt_[:30], want_), public_reply(txt_) == want_, public_reply(txt_))
+        check("N3: public_reply never carries the text after the yes",
+              "Dana" not in public_reply("yes\nask Dana @someone #86") and "#86" not in public_reply("yes\nonce #86 lands"))
         check("newest_reason: expires after the TTL", newest_reason(91, T0 + TTL + 100) is None)
         raw_ = open(reasons_path()).read()
         check("reasons never hold the prompt text", "rebase first" not in raw_ and "agent-message" not in raw_
