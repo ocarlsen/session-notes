@@ -488,30 +488,43 @@ def _budget_warn(scope, outputs, cfg=None):
 
 
 def recorded_conflict(cfg, scope, over, include_existing=False):
-    """None, or why `migrate` must refuse: the ledger holds an unconsumed recorded custom store with
-    content that is not the folder passed as --claude-store (migrating without it would leave that
-    folder behind and fork it), or the ledger cannot be read (fail closed). Global: never."""
+    """None, or why `migrate` must refuse: any old Claude store with content would be left behind
+    (an unconsumed recorded custom folder, or the default Claude store, other than the one
+    migrated: the --claude-store passed, else the default store), or the ledger cannot be read
+    while the scope has no migration record (fail closed; a migration record wins over a corrupt
+    ledger, with a warning). Global: never."""
     if scope.get("is_global"):
         return None
     found = _old_store_findings(cfg, scope)
     if found["ledger_error"]:
-        return ("the custom-store ledger %s is unreadable (%s), so a recorded custom `store` cannot be ruled "
-                "out. Fix or delete that file, then retry." % (ledger_path(cfg), found["ledger_error"]))
+        if _read_migration_manifest(scope["store"]) is None:
+            return ("the custom-store ledger %s is unreadable (%s), so a recorded custom `store` cannot be ruled "
+                    "out. Fix or delete that file, then retry." % (ledger_path(cfg), found["ledger_error"]))
+        print("WARN the custom-store ledger %s is unreadable (%s); this scope is already migrated, so it is "
+              "ignored. Fix or delete that file." % (ledger_path(cfg), found["ledger_error"]), file=sys.stderr)
     passed = (over or {}).get("claude")
     passed = os.path.expanduser(passed) if passed else None
-    others = [p for p in found["recorded"] if not (passed and _same_path(p, passed))]
-    if not others:
+    default = legacy_stores(cfg, scope)["claude"]
+    left = [p for p in found["recorded"] if not (passed and _same_path(p, passed))]
+    if found["default_claude"] and passed and not _same_path(default, passed) \
+            and not any(_same_path(default, q) for q in left):
+        left.append(default)
+    if not left:
         return None
-    if len(others) == 1 and len(found["recorded"]) == 1 and not (passed is None and found["default_claude"]):
+    name = scope["name"]
+    cmd = migrate_command(name, cfg, scope, include_existing=include_existing)
+    if len(left) == 1 and len(found["recorded"]) == 1 and not passed and not found["default_claude"]:
         return ("scope %s has a recorded custom Claude store with content that this migrate would leave behind: "
-                "%s. Run: %s" % (scope["name"], others[0],
-                                 migrate_command(scope["name"], cfg, scope, include_existing=include_existing)))
-    every = list(found["recorded"]) + ([legacy_stores(cfg, scope)["claude"]]
-                                       if passed is None and found["default_claude"] else [])
-    return ("scope %s has several old Claude stores with content: %s. migrate takes ONE --claude-store: merge "
-            "them into one folder first, then run: %s"
-            % (scope["name"], ", ".join('"%s"' % p for p in every),
-               migrate_command(scope["name"], cfg, scope, include_existing=include_existing)))
+                "%s. Run: %s" % (name, left[0], cmd))
+    if "--claude-store" not in cmd:
+        cmd += ' --claude-store "<the one folder you merged into>"'
+    every = list(found["recorded"]) + ([default] if found["default_claude"] else [])
+    if passed and not any(_same_path(passed, q) for q in every) and has_memory_files(scope, passed):
+        every.append(passed)
+    return ("scope %s has several old Claude stores with content: %s. This migrate would leave behind: %s. "
+            "migrate takes ONE --claude-store: merge them all into one folder and move the others away (so "
+            "they no longer hold memory files), then fill in that folder and run: %s"
+            % (name, ", ".join('"%s"' % p for p in every), ", ".join('"%s"' % p for p in left), cmd))
 
 
 def cmd_plan(args):
@@ -1072,8 +1085,8 @@ def migrate_command(name, cfg=None, scope=None, include_existing=False):
         found = _old_store_findings(cfg, scope)
         one = found["recorded"][0] if len(found["recorded"]) == 1 and not found["default_claude"] else None
         for a, st in legacy_stores(cfg, scope).items():
-            if a == "claude" and found["recorded"]:   # several: the placeholder is the user's merged folder
-                cmd += ' --claude-store "%s"' % (_dq(one) if one else "FOLDER")
+            if a == "claude" and found["recorded"]:   # several: a template the user fills in
+                cmd += ' --claude-store "%s"' % (_dq(one) if one else "<the one folder you merged into>")
             elif not os.path.isdir(st):
                 cmd += ' --%s-store "$(mktemp -d)"' % a
     if include_existing:
@@ -1223,9 +1236,11 @@ def _old_store_findings(cfg, scope, over=None):
     data, err = _read_ledger(cfg)
     found["ledger_error"] = err
     here = [legacy_stores(cfg, scope, over)[a] for a in notes_config.AGENTS] + [scope["store"]]
+    # a consumed folder is an old store again while the shared store has no completed-migration record
+    migrated = _read_migration_manifest(scope["store"]) is not None
     for e in data.get(os.path.realpath(scope["root"]), []):
         p = e["path"]
-        if (not e.get("consumed") and not any(_same_path(p, h) for h in here)
+        if ((not e.get("consumed") or not migrated) and not any(_same_path(p, h) for h in here)
                 and not any(_same_path(p, q) for q in found["recorded"]) and has_memory_files(scope, p)):
             found["recorded"].append(p)
     return found
@@ -1256,7 +1271,8 @@ def remedy_text(name, cfg=None, scope=None, include_existing=False):
     if found and (len(found["recorded"]) > 1 or (found["recorded"] and found["default_claude"])):
         paths = list(found["recorded"]) + ([legacy_stores(cfg, scope)["claude"]] if found["default_claude"] else [])
         return ("Several old Claude stores hold content: %s. migrate takes ONE --claude-store: merge them "
-                "into one folder (or pick one and set the rest aside), then run: %s"
+                "into one folder and move the others away (so they no longer hold memory files), then fill in "
+                "that folder and run: %s"
                 % (", ".join('"%s"' % p for p in paths),
                    migrate_command(name, cfg, scope, include_existing=include_existing)))
     return "Run: " + migrate_command(name, cfg, scope, include_existing=include_existing)

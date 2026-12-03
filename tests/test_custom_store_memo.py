@@ -294,6 +294,96 @@ def test_stage_survives_dir_removal(tmp):
               rc == 0 and state["n"] == 1 and "staged" in out, (rc, out, err, state))
 
 
+def default_store(b):
+    """The scope's default Claude store (what it used before a custom `store` key)."""
+    import notes_config
+    return os.path.join(b.claude, "projects", notes_config.encode_project_dir(b.project), "memory")
+
+
+def test_default_store_left_behind(tmp):
+    """F3: a recorded folder A plus a default Claude store with content: migrate never leaves one behind."""
+    b = migrate_refused(tmp, "f3")
+    dflt = default_store(b)
+    w(os.path.join(dflt, "native.md"), "---\nname: native\n---\nnative\n")
+    empty = os.path.join(b.home, "empty3")
+    os.makedirs(empty)
+    rc, out, err = b.run(SS, "migrate", "--scope", "pilot", "--claude-store", b.custom, "--codex-store", empty)
+    check("F3: migrate --claude-store A refuses naming the default store, writes nothing",
+          rc == 2 and dflt in err and not os.path.exists(b.pshared), (rc, out, err))
+    check("F2: no FOLDER placeholder, and the template says to fill it in",
+          "FOLDER" not in err and "<the one folder you merged into>" in err and "fill in" in err, err)
+    rc, out, err = b.run(SS, "migrate", "--scope", "pilot", "--claude-store", b.custom, "--include-existing")
+    check("F3: --include-existing refuses too", rc == 2 and dflt in err and not os.path.exists(b.pshared), (rc, out, err))
+    rc, out, err = b.run(SS, "migrate", "--scope", "pilot", "--codex-store", empty)
+    check("F3: migrate with no --claude-store refuses naming the recorded folder A",
+          rc == 2 and b.custom in err and "FOLDER" not in err and not os.path.exists(b.pshared), (rc, out, err))
+    rc, out, err = b.run(SS, "plan", "--scope", "pilot", "--claude-store", b.custom)
+    check("F3: plan is RED naming the default store", rc == 1 and dflt in out and "FOLDER" not in out, (rc, out, err))
+    # F1: merge the default store into A, move it away: the migrate now succeeds
+    shutil.copy(os.path.join(dflt, "native.md"), os.path.join(b.custom, "native.md"))
+    shutil.move(dflt, dflt + ".moved")
+    rc, out, err = b.run(SS, "migrate", "--scope", "pilot", "--claude-store", b.custom, "--codex-store", empty)
+    check("F1: after merging into A and moving the other away, migrate --claude-store A succeeds",
+          rc == 0 and os.path.isfile(os.path.join(b.pshared, "native.md")), (rc, out, err))
+    check("everything written sits under the sandbox", b.under(tg.snap(b.home).keys()))
+
+
+def test_consumed_recounts_without_record(tmp):
+    """F4: a consumed folder is an old store again once the shared store has no migration record."""
+    b = migrate_refused(tmp, "f4")
+    empty = os.path.join(b.home, "empty4")
+    os.makedirs(empty)
+    rc, out, err = b.run(SS, "migrate", "--scope", "pilot", "--claude-store", b.custom, "--codex-store", empty)
+    check("F4: the first migrate succeeds", rc == 0, (rc, out, err))
+    shutil.rmtree(b.pshared)
+    claude_store = '--claude-store "%s"' % b.custom
+    rc, out, err = b.run(RL, "acquire", "--scope", "pilot", agent="claude")
+    check("F4: after deleting the shared store, reflect_lock acquire exits 4 naming A",
+          rc == 4 and claude_store in out + err, (rc, out, err))
+    b.run(RL, "release", "--scope", "pilot", agent="claude")   # a red run took the lock: free it, never hang
+    with Commit(b, b.project) as c:
+        c.run(["stage", "--store", "project", "--file", "x.md", "--base", "absent"], BODY)
+        rc, out, err = c.run(["commit"])
+        check("F4: codex_save commit exits 2 naming A", rc == 2 and claude_store in err, (rc, out, err))
+    rc, out, err = session(b)
+    check("F4: the boot line names A again", claude_store.replace('"', '\\"') in out, (out, err))
+    rc, out, err = b.run(SS, "migrate", "--scope", "pilot", "--claude-store", b.custom, "--codex-store", empty)
+    check("F4: migrating A again works", rc == 0 and os.path.isfile(os.path.join(b.pshared, "fact.md")), (rc, out, err))
+
+
+def test_two_folders_merge_and_move(tmp):
+    """F1: two recorded folders: merge B into A, move B away, then migrate --claude-store A works."""
+    b = migrate_refused(tmp, "f1")
+    second = os.path.join(b.home, "elsewhere", "second")
+    w(os.path.join(second, "extra.md"), "---\nname: extra\n---\nextra\n")
+    w(b.cfg, b.cfg_old.replace(b.custom, second))
+    session(b)
+    switch(b)
+    empty = os.path.join(b.home, "empty1")
+    os.makedirs(empty)
+    rc, out, err = b.run(SS, "migrate", "--scope", "pilot", "--claude-store", b.custom, "--codex-store", empty)
+    check("F1: the refusal says to move the others away and has no FOLDER literal",
+          rc == 2 and "move the others away" in err and "FOLDER" not in err, (rc, out, err))
+    shutil.copy(os.path.join(second, "extra.md"), os.path.join(b.custom, "extra.md"))
+    shutil.move(second, second + ".moved")
+    rc, out, err = b.run(SS, "migrate", "--scope", "pilot", "--claude-store", b.custom, "--codex-store", empty)
+    check("F1: after the merge and the move, migrate --claude-store A succeeds",
+          rc == 0 and os.path.isfile(os.path.join(b.pshared, "extra.md")), (rc, out, err))
+
+
+def test_migrated_scope_corrupt_ledger(tmp):
+    """F5b: a migration record wins over a corrupt ledger: no refusal, a warning."""
+    b = migrate_refused(tmp, "f5b")
+    empty = os.path.join(b.home, "empty5")
+    os.makedirs(empty)
+    rc, out, err = b.run(SS, "migrate", "--scope", "pilot", "--claude-store", b.custom, "--codex-store", empty)
+    check("F5b: setup migrate succeeds", rc == 0, (rc, out, err))
+    w(b.ledger, "{not json")
+    rc, out, err = b.run(SS, "migrate", "--scope", "pilot", "--claude-store", b.custom, "--codex-store", empty)
+    check("F5b: migrate on a migrated scope with a corrupt ledger exits 0 with a warning naming the file",
+          rc == 0 and "custom-stores.json" in err and "WARN" in err, (rc, out, err))
+
+
 def main():
     tmp = os.path.realpath(tempfile.mkdtemp(prefix="sn-custom-store-"))
     real_home = os.environ.get("HOME")
@@ -301,7 +391,9 @@ def main():
         for fn in (test_record_refuse_migrate, test_empty_or_missing_does_not_block,
                    test_corrupt_ledger_fails_closed, test_two_recorded_paths, test_never_recorded_is_quiet,
                    test_migrate_refuses_left_behind_folder, test_migrate_refuses_two_and_corrupt,
-                   test_dest_wording_and_once, test_collision_wording, test_stage_survives_dir_removal):
+                   test_dest_wording_and_once, test_collision_wording, test_stage_survives_dir_removal, test_default_store_left_behind,
+                   test_consumed_recounts_without_record, test_two_folders_merge_and_move,
+                   test_migrated_scope_corrupt_ledger):
             fn(tmp)
     finally:
         if real_home is not None:
