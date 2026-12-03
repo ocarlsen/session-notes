@@ -66,6 +66,8 @@ what does not apply, it hides nothing (Claude's native load cannot filter).
 """
 import argparse
 import collections
+import fcntl
+import json
 import os
 import re
 import shlex
@@ -197,7 +199,7 @@ def _is_memory_name(name, skip=()):
 NOT_UTF8 = "not valid UTF-8"
 
 
-def _entries(store, skip=(), refuse_links=False):
+def _entries(store, skip=(), refuse_links=False, dest=False):
     """({name: text}, [problem]) for a store's top-level files; a missing store is empty (the
     callers that need it to exist say so). A `<name>.md.lock` file is a writer's lock, never a
     memory file: skipped. With refuse_links (the global switch) a symlinked entry is a problem."""
@@ -213,13 +215,15 @@ def _entries(store, skip=(), refuse_links=False):
                             "with the file, then retry)" % p)
             continue
         if os.path.isdir(p) or not name.endswith(".md"):
-            problems.append("%s: not a top-level .md file (NOT MIGRATED; move it by hand)" % p)
+            problems.append("%s: not a top-level .md file (%s)" % (p, "not read; move it out of the shared store"
+                                                                   if dest else "NOT MIGRATED; move it by hand"))
             continue
         try:
             with open(p, encoding="utf-8") as fh:
                 files[name] = fh.read()
         except UnicodeDecodeError:
-            problems.append("%s: %s (NOT MIGRATED; fix its encoding or move it out by hand)" % (p, NOT_UTF8))
+            problems.append("%s: %s (%s)" % (p, NOT_UTF8, "not read; fix its encoding or move it out of the shared store"
+                                             if dest else "NOT MIGRATED; fix its encoding or move it out by hand"))
     return files, problems
 
 
@@ -394,6 +398,16 @@ def _expected_entries(name, c, x, relabel):
     return want
 
 
+_WARNED = set()   # destination warnings already printed in this run (one migrate prints each once)
+
+
+def _warn_dest(problems):
+    for pr in problems:
+        if pr not in _WARNED:
+            _WARNED.add(pr)
+            print("WARNING " + pr, file=sys.stderr)
+
+
 def verify(cfg, scope, dest, labels=None, over=None, existing=None):
     """Re-read `dest` and the two legacy stores. Returns [finding] (empty = every original entry
     landed exactly once). Does not use build()'s output text: it checks the files on disk."""
@@ -401,9 +415,8 @@ def verify(cfg, scope, dest, labels=None, over=None, existing=None):
     stores = legacy_stores(cfg, scope, over)
     files = {a: _entries(stores[a], _skip_names(scope, stores[a]))[0] for a in HARNESSES}
     relabel = _relabel_map(files, labels)
-    got, dprob = _entries(dest, (MIGRATION_MANIFEST,))
-    for pr in dprob:    # an unreadable or non-memory file in the shared store is never silently ignored
-        print("WARNING " + pr, file=sys.stderr)
+    got, dprob = _entries(dest, (MIGRATION_MANIFEST,), dest=True)
+    _warn_dest(dprob)   # an unreadable or non-memory file in the shared store is never silently ignored
     got = {n: t for n, t in got.items()}
     bad, expected_names = [], set()
     for name in sorted(set(files["claude"]) | set(files["codex"])):
@@ -474,10 +487,43 @@ def _budget_warn(scope, outputs, cfg=None):
         print("  WARN merged RESUME.md is over its budget: " + msg)
 
 
+def recorded_conflict(cfg, scope, over, include_existing=False):
+    """None, or why `migrate` must refuse: the ledger holds an unconsumed recorded custom store with
+    content that is not the folder passed as --claude-store (migrating without it would leave that
+    folder behind and fork it), or the ledger cannot be read (fail closed). Global: never."""
+    if scope.get("is_global"):
+        return None
+    found = _old_store_findings(cfg, scope)
+    if found["ledger_error"]:
+        return ("the custom-store ledger %s is unreadable (%s), so a recorded custom `store` cannot be ruled "
+                "out. Fix or delete that file, then retry." % (ledger_path(cfg), found["ledger_error"]))
+    passed = (over or {}).get("claude")
+    passed = os.path.expanduser(passed) if passed else None
+    others = [p for p in found["recorded"] if not (passed and _same_path(p, passed))]
+    if not others:
+        return None
+    if len(others) == 1 and len(found["recorded"]) == 1 and not (passed is None and found["default_claude"]):
+        return ("scope %s has a recorded custom Claude store with content that this migrate would leave behind: "
+                "%s. Run: %s" % (scope["name"], others[0],
+                                 migrate_command(scope["name"], cfg, scope, include_existing=include_existing)))
+    every = list(found["recorded"]) + ([legacy_stores(cfg, scope)["claude"]]
+                                       if passed is None and found["default_claude"] else [])
+    return ("scope %s has several old Claude stores with content: %s. migrate takes ONE --claude-store: merge "
+            "them into one folder first, then run: %s"
+            % (scope["name"], ", ".join('"%s"' % p for p in every),
+               migrate_command(scope["name"], cfg, scope, include_existing=include_existing)))
+
+
 def cmd_plan(args):
     cfg, scope = _scope_args(name=args.scope)
     labels = _parse_labels(args.label)
     over = _over(args)
+    why = recorded_conflict(cfg, scope, over)
+    if why:
+        print("scope %s -> %s" % (scope["name"], scope["store"]))
+        print("  PROBLEM " + why)
+        print("RED: fix the PROBLEM lines first.")
+        return 1
     outputs, report, problems = build(cfg, scope, labels, over)
     print("scope %s -> %s" % (scope["name"], scope["store"]))
     if not scope.get("shared_store"):
@@ -513,8 +559,15 @@ def cmd_migrate(args, retry):
             print("shared_store: scope %s is not opted in any more; nothing migrated" % scope["name"],
                   file=sys.stderr)
             return 2
-        return _do_migrate(current, scope, labels, over, retry=None if is_global else retry,
-                           include_existing=include_existing)
+        why = recorded_conflict(current, scope, over, include_existing)
+        if why:
+            print("shared_store: refusing to migrate: " + why, file=sys.stderr)
+            return 2
+        rc = _do_migrate(current, scope, labels, over, retry=None if is_global else retry,
+                         include_existing=include_existing)
+        if rc == 0 and not is_global:
+            mark_consumed(current, scope, over.get("claude"))
+        return rc
 
 
 def _existing_files(scope, dest):
@@ -526,6 +579,7 @@ def _existing_files(scope, dest):
 def _do_migrate(cfg, scope, labels, over, budget_cfg=None, retry=None, include_existing=False):
     """Merge the old stores into scope["store"] (staged, verified, then renamed into place).
     0 = migrated or already identical; 1 = RED (nothing in place); 2 = refused."""
+    _WARNED.clear()
     outputs, report, problems = build(cfg, scope, labels, over)
     if problems:
         for ln in report[:2]:
@@ -564,9 +618,8 @@ def _do_migrate(cfg, scope, labels, over, budget_cfg=None, retry=None, include_e
                       % (", ".join(clash), dest, dest), file=sys.stderr)
             return 2
     elif has_content(dest):
-        dgot, dprob = _entries(dest, (MIGRATION_MANIFEST,))
-        for pr in dprob:
-            print("WARNING " + pr, file=sys.stderr)
+        dgot, dprob = _entries(dest, (MIGRATION_MANIFEST,), dest=True)
+        _warn_dest(dprob)
         if not scope.get("is_global") and dgot != outputs:
             print("shared_store: %s already has different content; refusing to overwrite it. If it was "
                   "written before the migration, fold it in with: %s (it never overwrites a file that "
@@ -1016,24 +1069,197 @@ def migrate_command(name, cfg=None, scope=None, include_existing=False):
     `--include-existing`."""
     cmd = "python3 %s migrate --scope %s" % (shlex.quote(os.path.realpath(__file__)), shlex.quote(name))
     if cfg is not None and scope is not None and not scope.get("is_global"):
+        found = _old_store_findings(cfg, scope)
+        one = found["recorded"][0] if len(found["recorded"]) == 1 and not found["default_claude"] else None
         for a, st in legacy_stores(cfg, scope).items():
-            if not os.path.isdir(st):
+            if a == "claude" and found["recorded"]:   # several: the placeholder is the user's merged folder
+                cmd += ' --claude-store "%s"' % (_dq(one) if one else "FOLDER")
+            elif not os.path.isdir(st):
                 cmd += ' --%s-store "$(mktemp -d)"' % a
     if include_existing:
         cmd += " --include-existing"
     return cmd
 
 
+LEDGER_NAME = "custom-stores.json"
+
+
+def _dq(path):
+    """`path` safe inside double quotes in a shell command."""
+    return re.sub(r'([\\"$`])', r"\\\1", path)
+
+
+def ledger_path(cfg):
+    return notes_config.shared_state_path(LEDGER_NAME, cfg=cfg)
+
+
+def _read_ledger(cfg):
+    """(ledger, error): {root realpath: [entry]}. A missing file is ({}, None). A file that cannot be
+    read, parsed or has the wrong shape is ({}, reason): never silently empty (scope_state fails closed)."""
+    path = ledger_path(cfg)
+    if not os.path.lexists(path):
+        return {}, None
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        ok = isinstance(data, dict) and all(
+            isinstance(v, list) and all(isinstance(e, dict) and isinstance(e.get("path"), str) and e["path"]
+                                        for e in v) for v in data.values())
+        if not ok:
+            return {}, "not a {root: [entry, ...]} object"
+        return data, None
+    except (OSError, ValueError, UnicodeDecodeError) as exc:
+        return {}, str(exc) or exc.__class__.__name__
+
+
+def _write_ledger(cfg, data):
+    path = ledger_path(cfg)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".custom-stores-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=1, sort_keys=True)
+            fh.write("\n")
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+@contextmanager
+def _ledger_lock(cfg):
+    lock = ledger_path(cfg) + ".lock"
+    os.makedirs(os.path.dirname(lock), exist_ok=True)
+    with open(lock, "a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def _now():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _same_path(a, b):
+    return os.path.realpath(a) == os.path.realpath(b)
+
+
+def _update_ledger(cfg, change):
+    """Read-modify-write the ledger under its lock; `change(data)` returns True when it edited.
+    A corrupt ledger is left in place (the evidence) and warned about on stderr."""
+    with _ledger_lock(cfg):
+        data, err = _read_ledger(cfg)
+        if err:
+            print("session-notes: the custom-store ledger %s is unreadable (%s); not updating it"
+                  % (ledger_path(cfg), err), file=sys.stderr)
+            return
+        if change(data):
+            _write_ledger(cfg, data)
+
+
+def record_custom_stores(cfg, cwd=None):
+    """Remember each custom Claude `store` a (not yet shared) scope runs with, keyed by the scope's
+    root: `scope_state` needs it after the scope drops the key to opt in. With `cwd`, only the scope
+    holding it. Never raises: a read-only state dir must not break a boot or a write."""
+    try:
+        scopes = [s for s in cfg["scopes"] if not s.get("shared_store") and s.get("custom_claude_store")]
+        if cwd is not None:
+            name = notes_config.stores_for(cwd, cfg).get("scope")
+            scopes = [s for s in scopes if s["name"] == name]
+        if not scopes:
+            return
+
+        def change(data):
+            edited = False
+            now = _now()
+            for s in scopes:
+                entries = data.setdefault(os.path.realpath(s["root"]), [])
+                hit = next((e for e in entries if _same_path(e["path"], s["custom_claude_store"])), None)
+                if hit is None:
+                    entries.append({"path": s["custom_claude_store"], "first_seen": now, "last_seen": now,
+                                    "consumed": False})
+                    edited = True
+                elif hit.get("last_seen", "")[:10] != now[:10]:
+                    hit["last_seen"] = now   # at most one rewrite a day
+                    edited = True
+            return edited
+        _update_ledger(cfg, change)
+    except Exception as exc:
+        print("session-notes: could not record the custom store (%s)" % exc, file=sys.stderr)
+
+
+def mark_consumed(cfg, scope, path):
+    """A successful `migrate --claude-store PATH` consumed that recorded path: it is never an old
+    store again."""
+    if not path or scope.get("is_global"):
+        return
+    path = os.path.expanduser(path)
+
+    def change(data):
+        edited = False
+        for e in data.get(os.path.realpath(scope["root"]), []):
+            if _same_path(e["path"], path) and not e.get("consumed"):
+                e["consumed"] = True
+                e["consumed_at"] = _now()
+                edited = True
+        return edited
+    _update_ledger(cfg, change)
+
+
+def _old_store_findings(cfg, scope, over=None):
+    """What makes an opted-in scope's old stores count: `default` (a default per-agent store holds
+    content), `default_claude` (the default CLAUDE one does), `recorded` (recorded, unconsumed custom
+    Claude stores that exist and hold content), `ledger_error` (the ledger is unreadable)."""
+    found = {"default": False, "default_claude": False, "recorded": [], "ledger_error": None}
+    for a, st in legacy_stores(cfg, scope, over).items():
+        if has_memory_files(scope, st):
+            found["default"] = True
+            found["default_claude"] = found["default_claude"] or a == "claude"
+    if scope.get("is_global"):
+        return found
+    data, err = _read_ledger(cfg)
+    found["ledger_error"] = err
+    here = [legacy_stores(cfg, scope, over)[a] for a in notes_config.AGENTS] + [scope["store"]]
+    for e in data.get(os.path.realpath(scope["root"]), []):
+        p = e["path"]
+        if (not e.get("consumed") and not any(_same_path(p, h) for h in here)
+                and not any(_same_path(p, q) for q in found["recorded"]) and has_memory_files(scope, p)):
+            found["recorded"].append(p)
+    return found
+
+
 def scope_state(cfg, scope, over=None):
     """"shared" | "unmigrated" for a scope that opted in. unmigrated = the shared store has no
-    completed-migration record (MIGRATED-FROM.txt) while an old per-agent store for the scope
-    still holds content: a write then would fork the store (migrate refuses a destination whose
-    content differs). A scope with no old content (a new user) is shared."""
+    completed-migration record (MIGRATED-FROM.txt) while an old store for the scope still holds
+    content: a default per-agent store, or a custom Claude `store` a session once ran with
+    (recorded in the custom-store ledger; the scope had to drop the key to opt in). A write then
+    would fork the store (migrate refuses a destination whose content differs). An unreadable
+    ledger also reads unmigrated (fail closed). A scope with no old content (a new user) is shared."""
     if _read_migration_manifest(scope["store"]) is not None:
         return "shared"
-    if any(has_memory_files(scope, s) for s in legacy_stores(cfg, scope, over).values()):
-        return "unmigrated"
-    return "shared"
+    f = _old_store_findings(cfg, scope, over)
+    return "unmigrated" if f["default"] or f["recorded"] or f["ledger_error"] else "shared"
+
+
+def remedy_text(name, cfg=None, scope=None, include_existing=False):
+    """The one place that says what to do about an unmigrated scope: the pasteable migrate command
+    (with `--claude-store "<recorded path>"` when a recorded custom store is the reason), or why
+    there is no single command (several custom stores; an unreadable ledger)."""
+    found = _old_store_findings(cfg, scope) if cfg is not None and scope and not scope.get("is_global") else None
+    if found and found["ledger_error"] and not (found["default"] or found["recorded"]):
+        return ("Cannot check for a custom store: the ledger %s is unreadable (%s). Fix or delete that file "
+                "(it only remembers which custom `store` paths this scope used), then retry."
+                % (ledger_path(cfg), found["ledger_error"]))
+    if found and (len(found["recorded"]) > 1 or (found["recorded"] and found["default_claude"])):
+        paths = list(found["recorded"]) + ([legacy_stores(cfg, scope)["claude"]] if found["default_claude"] else [])
+        return ("Several old Claude stores hold content: %s. migrate takes ONE --claude-store: merge them "
+                "into one folder (or pick one and set the rest aside), then run: %s"
+                % (", ".join('"%s"' % p for p in paths),
+                   migrate_command(name, cfg, scope, include_existing=include_existing)))
+    return "Run: " + migrate_command(name, cfg, scope, include_existing=include_existing)
 
 
 def unmigrated_line(name, cfg=None, scope=None):
@@ -1041,9 +1267,9 @@ def unmigrated_line(name, cfg=None, scope=None):
     extra = (" The shared store already holds files; this command keeps them (it refuses, naming "
              "them, if any differs from an old store's copy).") if forked else ""
     return ("session-notes: shared memory for %s is not migrated yet (the old per-agent stores still hold "
-            "content), so writes to it are refused. Run: %s%s"
+            "content), so writes to it are refused. %s%s"
             % ("the global store" if name == "global" else "scope " + name,
-               migrate_command(name, cfg, scope, include_existing=forked), extra))
+               remedy_text(name, cfg, scope, include_existing=forked), extra))
 
 
 def scope_boot_line(cfg, scope):
@@ -1064,6 +1290,7 @@ def boot_lines(cfg, cwd, which=("scope", "global")):
     """The unmigrated boot lines for a session started in `cwd`: the scope holding cwd (if it
     opted in and is unmigrated) and/or the global store. [] in every other state."""
     out = []
+    record_custom_stores(cfg, cwd)
     if "scope" in which:
         name = notes_config.stores_for(cwd, cfg).get("scope")
         scope = next((s for s in cfg["scopes"] if s["name"] == name), None) if name else None
@@ -1099,7 +1326,8 @@ def record_fresh_store(cfg, scope):
     per-agent path can never turn a working store into a refused one."""
     if _read_migration_manifest(scope["store"]) is not None:
         return
-    if any(has_memory_files(scope, s) for s in legacy_stores(cfg, scope).values()):
+    f = _old_store_findings(cfg, scope)
+    if f["default"] or f["recorded"] or f["ledger_error"]:
         return
     _write_record_once(scope["store"],
                        "%s\n  (nothing to copy: the shared store was created with no old per-agent content)\n"
@@ -1109,6 +1337,7 @@ def record_fresh_store(cfg, scope):
 def check_or_record(cfg, store):
     """For the writers (codex_save commit, reflect_lock acquire): the refusal text, or None after
     recording a fresh shared scope store. Default-deny: refuse only while an old store has content."""
+    record_custom_stores(cfg)
     text = store_refusal(cfg, store)
     if text:
         return text

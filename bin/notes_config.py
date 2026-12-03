@@ -509,6 +509,7 @@ def _resolve(cfg, base=None, env=None):
                        "live": live,
                        "live_file": _abs(lf, root) if lf.strip() else "",
                        "store_derived": shared or kind == "codex" or not s.get("store"),
+                       "custom_claude_store": claude_store,   # the `store` key as written, in either agent's mode
                        "manifest": _abs(manifest, root) if manifest.strip() else ""})
     cfg["scopes"] = scopes
     seen = {}
@@ -547,8 +548,10 @@ def _resolve(cfg, base=None, env=None):
                     why = ("the two `store` keys are equal; give one scope a distinct `store`")
                 elif agent == "claude" and (cs or hit[5]):
                     cust, other = (s["name"], hit[2]) if cs else (hit[2], s["name"])
-                    why = ("scope %s's `store` points at scope %s's default store; give %s a distinct "
-                           "`store`, or rename or move a root" % (cust, other, cust))
+                    other_shared = hit[4] if cs else s["shared_store"]
+                    why = ("scope %s's `store` points at scope %s's %s; give %s a distinct "
+                           "`store`, or rename or move a root"
+                           % (cust, other, "store" if other_shared else "default store", cust))
                 elif agent == "claude" and (s["shared_store"] or hit[4]):
                     why = ("Claude Code's folder encoding maps '/', '.' and '-' alike; rename or move a "
                            "root (a shared_store scope cannot take a distinct `store`)")
@@ -559,7 +562,7 @@ def _resolve(cfg, base=None, env=None):
                     why = "both roots map to one folder name; rename or move a root"
                 else:
                     why = ("both roots map to one folder name (a Codex store takes no `store` key); set "
-                           "`shared_store = true` on one scope after removing its `store`, or rename or move a root")
+                           "`shared_store = true` on one scope after removing its `store`, if it has one, or rename or move a root")
                 raise ConfigError(
                     "scopes (%s, root %s) and (%s, root %s) resolve to the same %s store %s: %s"
                     % (hit[2], hit[3], s["name"], s["root"], agent, path, why))
@@ -1242,7 +1245,7 @@ store = "/tmp/beta-store"
             # F2: the error text names the right cause and remedy per case
             check("collision text (codex): a per-agent codex collision points at shared_store, not a distinct store",
                   attempt(sc("A", "/a/b.c", 'store = "%s/own1"\n' % d) + sc("B", "/a/b-c", 'store = "%s/own2"\n' % d))
-                  .endswith("set `shared_store = true` on one scope after removing its `store`, or rename or move a root"))
+                  .endswith("set `shared_store = true` on one scope after removing its `store`, if it has one, or rename or move a root"))
             got2 = attempt(sc("A", "/q/1", 'store = "%s"\n' % os.path.join(d, "c", "projects", "-q-2", "memory"))
                            + sc("B", "/q/2"))
             check("collision text: a custom `store` on another scope's default store names both scopes",
