@@ -1030,6 +1030,16 @@ _PY_VALUE_FLAGS = ("-X", "-W")  # python flags that take a value (`-X dev`, `-W 
 _MODULE_RUNNERS = ("runpy", "pdb", "trace", "cProfile", "profile")
 
 
+def _module_run(val, tail):
+    """True when `python -m <val> <tail...>` runs the consent hook: the module is the hook, or a
+    runner (runpy, pdb, cProfile, ...) is given the hook as its target and not just `--selftest`."""
+    if val == MARK or val.startswith(MARK + ".") or val.endswith("." + MARK):
+        return True
+    if val in _MODULE_RUNNERS:  # `-m runpy hooks/merge_consent.py`
+        return any(MARK in os.path.basename(x) for x in tail) and "--selftest" not in tail
+    return False
+
+
 def _runs_consent_hook(argv, cmd, ins, hd_start=0, total=None):
     """True when THIS segment runs or imports hooks/merge_consent.py: its script operand is the
     hook, its `-m` value is the module (or a runner like runpy/pdb given the hook), its `-c`/`-e`
@@ -1056,16 +1066,10 @@ def _runs_consent_hook(argv, cmd, ins, hd_start=0, total=None):
             i += 1  # attached value (-Wignore, -Xdev)
             continue
         if t.startswith("-m") and len(t) > 2 and not t.startswith("--"):
-            val = t[2:]  # attached module name
-            return val == MARK or val.startswith(MARK + ".") or val.endswith("." + MARK)
+            return _module_run(t[2:], argv[i + 1:])  # attached module name: -mcProfile <hook>
         if t == "-m" or (t.startswith("-") and not t.startswith("--") and t.endswith("m") and len(t) > 2):
             val = argv[i + 1] if i + 1 < len(argv) else ""
-            if val == MARK or val.startswith(MARK + ".") or val.endswith("." + MARK):
-                return True
-            if val in _MODULE_RUNNERS:  # `-m runpy hooks/merge_consent.py`
-                tail = argv[i + 2:]
-                return any(MARK in os.path.basename(x) for x in tail) and "--selftest" not in tail
-            return False
+            return _module_run(val, argv[i + 2:])
         if t.startswith("-") and not t.startswith("--") and len(t) > 2 and t[1] in "cer":
             return MARK in t[2:]  # attached code: -c'import merge_consent'
         codeflags = "cer" + ("E" if name.startswith("perl") else "")
@@ -1771,7 +1775,11 @@ def selftest():
                     "python3 -W ignore -c 'import merge_consent as m; m.main()'",
                     "python3 -m hooks.merge_consent", "python3 -m runpy " + hookpy,
                     "python3 -m pdb " + hookpy, "python3 -m trace --count " + hookpy,
-                    "python3 -m cProfile " + hookpy, "python3 -E -c 'import merge_consent as m; m.main()'",
+                    "python3 -m cProfile " + hookpy,
+                    # #109 F1: the attached -m<runner> spellings
+                    "python3 -mcProfile " + hookpy, "python3 -mprofile " + hookpy, "python3 -mpdb " + hookpy,
+                    "python3 -mrunpy hooks.merge_consent", "python3 -mrunpy " + hookpy,
+                    "python3 -mtrace --count " + hookpy, "python3 -E -c 'import merge_consent as m; m.main()'",
                     "python3 -c'import merge_consent as m; m.main()'",
                     # N5: attached values
                     "python3 -Wignore -c 'import merge_consent as m; m.main()'",
