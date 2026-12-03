@@ -334,15 +334,15 @@ def since_last_review(repo, num, prev, head, url, globs):
 
 
 def last_own_verdict(comments, login, head):
-    """(verdict, sha, url, body) of the newest verdict comment by `login` at a sha other than
-    `head`, or None. Same selection as last_review_point, which keeps its (sha, url) shape."""
+    """(verdict, sha, url, body, edited) of the newest verdict comment by `login` at a sha other
+    than `head`, or None. `edited` is wt.comment_edited(): an edited verdict is never trusted. Same selection as last_review_point, which keeps its (sha, url) shape."""
     found = None
     for c in comments:
         if ((c.get("user") or {}).get("login") or "").lower() != login.lower():
             continue
         v = wt.parse_verdict(c.get("body"))
         if v and wt._SHA.match(v[1]) and v[1] != head:
-            found = (v[0], v[1], c.get("html_url"), c.get("body"))
+            found = (v[0], v[1], c.get("html_url"), c.get("body"), wt.comment_edited(c))
     return found
 
 
@@ -363,7 +363,7 @@ def _range_numstat(repo, num, prev, head):
     if rc != 0:
         return None, "git merge-base failed"
     rc, out = _git(repo, "diff", "--numstat", "--no-renames", "-z", "--no-ext-diff", "--no-color",
-                   "%s..%s" % (prev, head))
+                   "--ignore-submodules=none", "%s..%s" % (prev, head))
     if rc != 0:
         return None, "git diff failed"
     rows = []
@@ -386,13 +386,15 @@ def fix_round_choice(tier, reason, prior, repo, num, head, large_min, enabled):
     reviewed head) when every guard in the module docstring holds; any doubt keeps it large."""
     if tier != "large" or not prior:
         return tier, reason, None
-    verdict, prev, _url, _body = prior
+    verdict, prev, _url, _body, edited = prior
 
     def kept(why):
         return "large", "%s (fix round kept large: %s)" % (reason, why), None
 
     if not enabled:
         return kept("[review].rereview_downgrade is false")
+    if edited:
+        return kept("prior verdict was edited")
     if verdict != wt.CHANGES:
         return kept("the newest prior verdict is %s, not CHANGES" % verdict)
     rows, why = _range_numstat(repo, num, prev, head)
@@ -411,7 +413,7 @@ def fix_round_choice(tier, reason, prior, repo, num, head, large_min, enabled):
 
 def findings_section(prior):
     """The `## Findings to check (fix round)` prompt section for a dropped fix round."""
-    _v, prev, url, body = prior
+    _v, prev, url, body, _edited = prior
     return ("## Findings to check (fix round)\n\n"
             "This is a fix round at the small tier. The previous verdict is CHANGES, at head %s%s. "
             "Its text follows verbatim. For each finding, say whether it is fixed (quote the "
@@ -1144,6 +1146,37 @@ def selftest():
         rc, lines, pt, mt = fix_prepare(f_prose, [prior_cm()])
         check("fix round: prose lines in the fix range do not count",
               lines[0].startswith("reviewer: tier=small ") and "5 code lines since" in lines[1], lines)
+        edited_cm = prior_cm()
+        edited_cm["updated_at"] = "2026-03-01T00:00:00Z"
+        rc, lines, pt, mt = fix_prepare(f_small, [edited_cm])
+        check("fix round: an edited CHANGES verdict keeps large and says why",
+              lines[0].startswith("reviewer: tier=large ")
+              and "fix round kept large: prior verdict was edited" in lines[1]
+              and "## Findings to check" not in pt and mt["fix_round_from"] is None, lines)
+        edited_cm2 = prior_cm(wt.CHANGES, c1, cid=2)
+        edited_cm2["updated_at"] = "2026-03-01T00:00:00Z"
+        rc, lines, pt, mt = fix_prepare(f_small, [prior_cm(), edited_cm2])
+        check("fix round: an edited newest verdict never falls back to an older unedited one",
+              lines[0].startswith("reviewer: tier=large ")
+              and "prior verdict was edited" in lines[1] and mt["fix_round_from"] is None, lines)
+        rc, lines, pt, mt = fix_prepare(f_small, [prior_cm()])
+        check("fix round: an unedited CHANGES verdict still drops (updated_at == created_at)",
+              lines[0].startswith("reviewer: tier=small ") and mt["fix_round_from"] == c2, lines)
+        # a gitlink change under a risky prefix must not be hidden by diff.ignoreSubmodules=all
+        git("checkout", "-q", "--detach", c2)
+        git("update-index", "--add", "--cacheinfo", "160000,%s,hooks/shared" % ("a" * 40))
+        git("commit", "-q", "-m", "fix submodule")
+        f_sub = head_sha()
+        git("checkout", "-q", home_branch)
+        git("config", "diff.ignoreSubmodules", "all")
+        try:
+            rc, lines, pt, mt = fix_prepare(f_sub, [prior_cm()])
+        finally:
+            git("config", "--unset", "diff.ignoreSubmodules")
+        check("fix round: a gitlink change under hooks/ stays large even with "
+              "diff.ignoreSubmodules=all",
+              lines[0].startswith("reviewer: tier=large ") and "risky path since" in lines[1]
+              and "hooks/shared" in lines[1] and mt["fix_round_from"] is None, lines)
         with open(cfgfile, "w") as fh:
             fh.write(fix_base_cfg.replace("[review]\n", "[review]\nrereview_downgrade = false\n"))
         rc, lines, pt, mt = fix_prepare(f_small, [prior_cm()])
