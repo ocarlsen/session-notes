@@ -487,6 +487,9 @@ def _budget_warn(scope, outputs, cfg=None):
         print("  WARN merged RESUME.md is over its budget: " + msg)
 
 
+FILL_IN_FOLDER = "<the one folder you merged into>"   # template the user fills in (several old stores)
+
+
 def recorded_conflict(cfg, scope, over, include_existing=False):
     """None, or why `migrate` must refuse: any old Claude store with content would be left behind
     (an unconsumed recorded custom folder, or the default Claude store, other than the one
@@ -512,15 +515,18 @@ def recorded_conflict(cfg, scope, over, include_existing=False):
     if not left:
         return None
     name = scope["name"]
+    # A scope that already has a migration record (a re-run) needs --include-existing, or the
+    # printed command would hit the "already has different content" refusal.
+    include_existing = include_existing or _read_migration_manifest(scope["store"]) is not None
     cmd = migrate_command(name, cfg, scope, include_existing=include_existing)
-    if len(left) == 1 and len(found["recorded"]) == 1 and not passed and not found["default_claude"]:
-        return ("scope %s has a recorded custom Claude store with content that this migrate would leave behind: "
-                "%s. Run: %s" % (name, left[0], cmd))
-    if "--claude-store" not in cmd:
-        cmd += ' --claude-store "<the one folder you merged into>"'
     every = list(found["recorded"]) + ([default] if found["default_claude"] else [])
     if passed and not any(_same_path(passed, q) for q in every) and has_memory_files(scope, passed):
         every.append(passed)
+    if len(left) == 1 and len(found["recorded"]) == 1 and len(every) == 1:
+        return ("scope %s has a recorded custom Claude store with content that this migrate would leave behind: "
+                "%s. Run: %s" % (name, left[0], cmd))
+    if "--claude-store" not in cmd:
+        cmd += ' --claude-store "%s"' % FILL_IN_FOLDER
     return ("scope %s has several old Claude stores with content: %s. This migrate would leave behind: %s. "
             "migrate takes ONE --claude-store: merge them all into one folder and move the others away (so "
             "they no longer hold memory files), then fill in that folder and run: %s"
@@ -1086,7 +1092,7 @@ def migrate_command(name, cfg=None, scope=None, include_existing=False):
         one = found["recorded"][0] if len(found["recorded"]) == 1 and not found["default_claude"] else None
         for a, st in legacy_stores(cfg, scope).items():
             if a == "claude" and found["recorded"]:   # several: a template the user fills in
-                cmd += ' --claude-store "%s"' % (_dq(one) if one else "<the one folder you merged into>")
+                cmd += ' --claude-store "%s"' % (_dq(one) if one else FILL_IN_FOLDER)
             elif not os.path.isdir(st):
                 cmd += ' --%s-store "$(mktemp -d)"' % a
     if include_existing:
@@ -1205,8 +1211,8 @@ def record_custom_stores(cfg, cwd=None):
 
 
 def mark_consumed(cfg, scope, path):
-    """A successful `migrate --claude-store PATH` consumed that recorded path: it is never an old
-    store again."""
+    """A successful `migrate --claude-store PATH` consumed that recorded path: it stops being an old
+    store while the shared store has a migration record (without one it counts again)."""
     if not path or scope.get("is_global"):
         return
     path = os.path.expanduser(path)
@@ -1224,8 +1230,8 @@ def mark_consumed(cfg, scope, path):
 
 def _old_store_findings(cfg, scope, over=None):
     """What makes an opted-in scope's old stores count: `default` (a default per-agent store holds
-    content), `default_claude` (the default CLAUDE one does), `recorded` (recorded, unconsumed custom
-    Claude stores that exist and hold content), `ledger_error` (the ledger is unreadable)."""
+    content), `default_claude` (the default CLAUDE one does), `recorded` (recorded custom Claude
+    stores that exist and hold content, unconsumed or with no migration record in the shared store), `ledger_error` (the ledger is unreadable)."""
     found = {"default": False, "default_claude": False, "recorded": [], "ledger_error": None}
     for a, st in legacy_stores(cfg, scope, over).items():
         if has_memory_files(scope, st):

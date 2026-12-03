@@ -7,6 +7,7 @@ default path looks. A session that ran on the scope records the folder in the cu
 under a temp HOME with its own config, and written paths are asserted to sit under the sandbox."""
 import json
 import os
+import shlex
 import shutil
 import sys
 import tempfile
@@ -16,6 +17,7 @@ sys.path.insert(0, HERE)
 import test_global_store as tg  # noqa: E402
 from test_global_store import BIN, HOOKS, Box, check, r, w  # noqa: E402
 from test_default_deny import Commit, BODY  # noqa: E402
+from shared_store import FILL_IN_FOLDER  # noqa: E402
 
 SS = os.path.join(BIN, "shared_store.py")
 RL = os.path.join(BIN, "reflect_lock.py")
@@ -384,6 +386,43 @@ def test_migrated_scope_corrupt_ledger(tmp):
           rc == 0 and "custom-stores.json" in err and "WARN" in err, (rc, out, err))
 
 
+def test_single_folder_wording_with_wrong_store(tmp):
+    """N1: one recorded folder, nothing else with content, a wrong empty --claude-store: single-folder text."""
+    b = migrate_refused(tmp, "n1")
+    other = os.path.join(b.home, "empty-n1")
+    os.makedirs(other)
+    rc, out, err = b.run(SS, "migrate", "--scope", "pilot", "--claude-store", other, "--codex-store", other)
+    check("N1: a wrong empty --claude-store gets the single-folder text with the concrete command",
+          rc == 2 and "has a recorded custom Claude store with content that this migrate would leave behind: %s"
+          % b.custom in err and '--claude-store "%s"' % b.custom in err
+          and "several" not in err and "fill in" not in err and FILL_IN_FOLDER not in err, (rc, out, err))
+
+
+def test_rerun_remedy_includes_existing(tmp):
+    """N2: migrated from A, the default store gains content: the printed remedy command works verbatim."""
+    b = migrate_refused(tmp, "n2")
+    empty = os.path.join(b.home, "empty-n2")
+    os.makedirs(empty)
+    rc, out, err = b.run(SS, "migrate", "--scope", "pilot", "--claude-store", b.custom, "--codex-store", empty)
+    check("N2: setup migrate succeeds", rc == 0, (rc, out, err))
+    dflt = default_store(b)
+    w(os.path.join(dflt, "native.md"), "---\nname: native\n---\nnative\n")
+    rc, out, err = b.run(SS, "migrate", "--scope", "pilot", "--claude-store", b.custom, "--codex-store", empty)
+    check("N2: the rerun refuses naming the default store", rc == 2 and dflt in err and FILL_IN_FOLDER in err,
+          (rc, out, err))
+    shutil.copy(os.path.join(dflt, "native.md"), os.path.join(b.custom, "native.md"))
+    shutil.move(dflt, dflt + ".moved")
+    line = [ln for ln in err.splitlines() if "and run: " in ln][0]
+    printed = line.split("and run: ", 1)[1].replace(FILL_IN_FOLDER, b.custom)
+    check("N2: the printed command carries --include-existing", "--include-existing" in printed, printed)
+    argv = shlex.split(printed)[1:]   # drop python3; the script path is argv[0]
+    rc, out, err = b.run(*argv, "--codex-store", empty)
+    check("N2: the printed command, run verbatim, does not hit 'already has different content'",
+          "already has different content" not in err, (rc, out, err))
+    check("N2: ... and it succeeds and the merged file lands in the shared store",
+          rc == 0 and os.path.isfile(os.path.join(b.pshared, "native.md")), (rc, out, err))
+
+
 def main():
     tmp = os.path.realpath(tempfile.mkdtemp(prefix="sn-custom-store-"))
     real_home = os.environ.get("HOME")
@@ -393,7 +432,8 @@ def main():
                    test_migrate_refuses_left_behind_folder, test_migrate_refuses_two_and_corrupt,
                    test_dest_wording_and_once, test_collision_wording, test_stage_survives_dir_removal, test_default_store_left_behind,
                    test_consumed_recounts_without_record, test_two_folders_merge_and_move,
-                   test_migrated_scope_corrupt_ledger):
+                   test_migrated_scope_corrupt_ledger, test_single_folder_wording_with_wrong_store,
+                   test_rerun_remedy_includes_existing):
             fn(tmp)
     finally:
         if real_home is not None:
