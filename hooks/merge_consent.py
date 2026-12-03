@@ -804,9 +804,11 @@ def decide(payload, now, cfg=None, env=None, out=None):
 
 def more_context(grant):
     """The hook output (a JSON line) telling the session a yes carried more text, else ''."""
-    text = ("Merge consent for #%s in %s recorded from your reply. The reply has more after the yes: "
+    text = ("Merge consent for #%s in %s recorded from the user's reply. The user's reply has more after the yes: "
             "do what it asks and honor any condition before running wt merge; if it takes the yes back "
-            "or names a different PR, do not merge." % (grant["pr"], grant.get("repo") or "an unresolved repo"))
+            "or names a different PR, do not merge; if it is a question, or does not answer the merge "
+            "question, answer it and ask the merge question again instead of merging."
+            % (grant["pr"], grant.get("repo") or "an unresolved repo"))
     return json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": text}})
 
 
@@ -1476,9 +1478,14 @@ def selftest():
         ctx_ = json.loads(more_context({"pr": 12, "repo": "example/proj"}))["hookSpecificOutput"]
         check("reply: the context text and shape",
               ctx_["hookEventName"] == "UserPromptSubmit" and ctx_["additionalContext"] == (
-                  "Merge consent for #12 in example/proj recorded from your reply. The reply has more after the yes: "
+                  "Merge consent for #12 in example/proj recorded from the user's reply. The user's reply has more after the yes: "
                   "do what it asks and honor any condition before running wt merge; if it takes the yes back "
-                  "or names a different PR, do not merge."), ctx_)
+                  "or names a different PR, do not merge; if it is a question, or does not answer the merge "
+                  "question, answer it and ask the merge question again instead of merging."), ctx_)
+        check("N1: the context names the question case and says the USER's reply, never `your reply`",
+              "if it is a question, or does not answer the merge question, answer it and ask the merge "
+              "question again instead of merging" in ctx_["additionalContext"]
+              and "your reply" not in ctx_["additionalContext"], ctx_)
         # N2 (#183 round 3): a prompt queued before the ask was written is not an answer to it
         def tsd(entry, ts):
             entry = dict(entry)
@@ -1568,7 +1575,7 @@ def selftest():
         ctx3_ = json.loads(o2_.stdout)["hookSpecificOutput"]["additionalContext"] if o2_.stdout.strip() else ""
         check("main(): a yes with extra text prints exactly one additionalContext line naming the PR and repo",
               o1_.stdout == "" and o2_.returncode == 0 and o2_.stderr == "" and o2_.stdout.count("\n") == 1
-              and "Merge consent for #12 in %s recorded from your reply." % OB in ctx3_, (o2_.stdout, o2_.stderr))
+              and "Merge consent for #12 in %s recorded from the user's reply." % OB in ctx3_, (o2_.stdout, o2_.stderr))
         check("main(): the stored grant holds the full reply",
               any(g_["prompt"] == "yes, and bump the version first"
                                                      for g_ in _read(gm3)), _read(gm3))
