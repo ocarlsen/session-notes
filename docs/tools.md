@@ -399,8 +399,8 @@ home, and outside the state dir, which holds no memory.
   `--claude-store "<that folder>"`. With several such folders (or one plus the default Claude store)
   the text lists them all and asks you to merge them into ONE folder and move the others away (so
   they no longer hold memory files), then run the command with that folder filled in, since
-  `migrate` takes one `--claude-store`. `migrate` (and `plan`, which reads RED) of a scope refuses
-  with exit 2 and writes nothing whenever any old Claude store with content would be left behind:
+  `migrate` takes one `--claude-store`. `migrate` of a scope refuses
+  with exit 2 and writes nothing, and `plan` reads RED and exits 1, whenever any old Claude store with content would be left behind:
   every recorded folder and the default Claude store, except the one migrated (the
   `--claude-store` passed, else the default store); the message lists each one. A successful
   `migrate --claude-store PATH` marks the folder consumed, and a consumed folder is not an old
