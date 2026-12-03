@@ -752,6 +752,13 @@ def _pr_number(name):
     return int(m.group(1)) if m else None
 
 
+def _on_no_remote_branch(path):
+    """True when the worktree's HEAD is on no remote branch (it holds commits that are not pushed).
+    A tracking branch is not enough: a worktree pushed under another name tracks only its base."""
+    r = git(path, "branch", "-r", "--contains", "HEAD", check=False)
+    return r.returncode != 0 or not r.stdout.strip()
+
+
 def resolve_target(gh, main, name, allow_feature=True):
     """(path, branch, view). A worktree name or branch first, then a feat/ branch (merge only), then a
     PR number (`77` or `#77`): the PR's head branch and the worktree on it (same branch name, else same
@@ -797,9 +804,14 @@ def resolve_target(gh, main, name, allow_feature=True):
     ahead = [w for w in wts if oid and w.get("branch") and git(
         w["path"], "merge-base", "--is-ancestor", oid, "HEAD", check=False).returncode == 0]
     hint = ""
-    if ahead:
+    unpushed = [w for w in ahead if _on_no_remote_branch(w["path"])]
+    stacked = [w for w in ahead if w not in unpushed]
+    if unpushed:
         hint = (" A worktree holds commits on top of the PR's head that are not pushed (%s): push them, "
-                "or name the worktree instead of the PR number." % ", ".join(w["branch"] for w in ahead))
+                "or name the worktree instead of the PR number." % ", ".join(w["branch"] for w in unpushed))
+    elif stacked:
+        hint = (" A worktree is stacked on the PR's head (%s); it is not this PR's worktree."
+                % ", ".join(w["branch"] for w in stacked))
     raise Die(1, "PR #%s (head %s) has no worktree here (see: wt.py list).%s" % (num, ref or "?", hint))
 
 
@@ -2826,6 +2838,21 @@ def selftest():
         check("merge by number (#180 N2): a renamed-push worktree with unpushed commits says so, not just 'no worktree'",
               rc == 1 and "has no worktree here" in err and "not pushed" in err and "aheadn" in err
               and "name the worktree" in err, (rc, out, err))
+
+        # F2 (#192 review): a pushed worktree stacked on the PR head is not "unpushed"
+        sk = os.path.join(R, ".worktrees", "stackedn")
+        wt(R, "new", "stackedn")
+        commit(sk, "stackedn0.txt", "pr head\n")
+        sk_head = g(sk, "rev-parse", "HEAD")
+        commit(sk, "stackedn.txt", "stacked\n")
+        g(sk, "push", "-q", "origin", "HEAD:stackedn-remote")
+        sview2 = dict(view, number=85, headRefName="stackedn-base", headRefOid=sk_head,
+                      baseRefName="main", url="https://github.com/example/proj/pull/85")
+        merge_ready(sview2, sview2["headRefOid"])
+        rc, out, err = wt(R, "merge", "85", "--dry-run")
+        check("merge by number (#192 F2): a pushed worktree stacked on the PR head is not called unpushed",
+              rc == 1 and "has no worktree here" in err and "not pushed" not in err and "push them" not in err
+              and "stacked on the PR's head" in err and "stackedn" in err, (rc, out, err))
 
     print("%d failed" % len(fails) if fails else "all ok")
     return 1 if fails else 0

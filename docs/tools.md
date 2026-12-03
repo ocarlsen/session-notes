@@ -217,7 +217,7 @@ A yes to a named-repo ask drops that session's other live grants for the same PR
 `merge` then requires an unexpired (30 minutes), unused grant for that repo and PR, and a newest
 APPROVE verdict whose GitHub `created_at` is EARLIER than the yes (a push after the yes needs a
 new review, then a new ask). It spends the grant (recording the head sha), posts
-`Merge authorized by the user: "<prompt>" (<time>)` on the PR, and merges; with no live grant it
+`Merge authorized by the user: "<leading yes or typed merge #N>" (<time>)` on the PR, and merges; with no live grant it
 exits 7 telling the session to ask the user. `checkout_guard` refuses the ordinary ways an agent
 could write the grant directory (an edit, a redirect or `tee` naming the path, moving a parent
 directory, a hard link) and refuses the common spellings that run or import the hook (named, `-m`, `-c`/`-e`, a heredoc or herestring, the installed launcher; see the limits below) and a direct call of the merge API
