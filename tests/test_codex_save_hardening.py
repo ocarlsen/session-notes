@@ -253,7 +253,7 @@ def test_review_nits(tmp):
         os.environ["CODEX_THREAD_ID"] = "thr-hard"
 
         # N5: --base shape
-        for bad in ("ABSENT", "abc", "z" * 64):
+        for bad in ("ABSENT", "abc", "z" * 64, "a" * 64 + "\n"):
             rc, out, err = s.run(["stage", "--store", "global", "--file", "user_n5.md", "--base", bad], BODY)
             check("N5: --base %r is refused at stage" % bad[:8], rc == 2 and "--base" in err and not s.top_json(), (rc, err))
         rc, out, err = s.run(["stage", "--store", "global", "--resume", "--base", "nope"], "# r\n")
@@ -276,6 +276,22 @@ def test_review_nits(tmp):
         check("N3: commit lands v2, nothing held, index line applied",
               rc == 0 and "v2" in text and "v1" not in text and not s.held()
               and "user_a.md" in open(os.path.join(s.glob, "MEMORY.md")).read(), (rc, out, text))
+
+        # F4: restaging --resume before commit supersedes the queued one too
+        s.run(["stage", "--store", "global", "--resume", "--base", "absent"], "# r\nresume v1\n")
+        rc, out, err = s.run(["stage", "--store", "global", "--resume", "--base", "absent"], "# r\nresume v2\n")
+        resumes = []
+        for n in s.top_json():
+            with open(os.path.join(s.queue, "thr-hard", n)) as fh:
+                it = json.load(fh)
+            if it["kind"] == "resume":
+                resumes.append(it)
+        check("F4: restaging --resume replaces the queued copy (one resume item)",
+              rc == 0 and len(resumes) == 1 and "resume v2" in resumes[0]["content"], (rc, resumes))
+        rc, out, err = s.run(["commit"])
+        rtext = open(os.path.join(s.glob, "RESUME.md")).read()
+        check("F4: commit lands the second RESUME, nothing held",
+              rc == 0 and "resume v2" in rtext and "resume v1" not in rtext and not s.held(), (rc, out, rtext))
 
         # N4: recovery text covers index lines
         s.run(["stage", "--store", "global", "--file", "user_b.md", "--base", "absent"], BODY)
@@ -316,8 +332,22 @@ def test_review_nits(tmp):
         real = pwd.getpwuid(os.getuid()).pw_dir
         os.environ.pop("HOME", None)
         check("N7: HOME unset falls back to the passwd home",
-              codex_save.queue_root() == os.path.join("/tmp", "session-notes-%d" % os.getuid())
-              or os.path.realpath(real) != os.path.realpath(real))
+              codex_save.queue_root() == os.path.join("/tmp", "session-notes-%d" % os.getuid()))
+        # no passwd entry and no HOME: refused with a codex_save message, not a traceback
+        orig_getpwuid = pwd.getpwuid
+
+        def _no_passwd(uid):
+            raise KeyError(uid)
+        pwd.getpwuid = _no_passwd
+        try:
+            try:
+                codex_save.queue_root()
+                ok = False
+            except codex_save.SaveError as exc:
+                ok = "no passwd home" in str(exc)
+        finally:
+            pwd.getpwuid = orig_getpwuid
+        check("N7: HOME unset and no passwd entry is refused naming the passwd home", ok)
     finally:
         if saved is None:
             os.environ.pop("HOME", None)

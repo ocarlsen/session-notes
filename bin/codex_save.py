@@ -109,13 +109,13 @@ def queue_root():
     return os.path.join(base, "home-" + hashlib.sha256(home.encode("utf-8")).hexdigest()[:12])
 
 
-_BASE_RE = re.compile(r"^[0-9a-f]{64}$")
+_BASE_RE = re.compile(r"[0-9a-f]{64}")
 
 
 def check_base(base):
     """--base is `absent` or the 64 hex characters `codex_save.py hash` prints; refuse anything else
     now, while the model can fix it (a bad value would otherwise be held at commit as 'changed')."""
-    if base and base != "absent" and not _BASE_RE.match(base):
+    if base and base != "absent" and not _BASE_RE.fullmatch(base):
         raise SaveError("--base must be `absent` or the 64-character hash `codex_save.py hash` prints,"
                         " got %r" % base)
 
@@ -244,19 +244,27 @@ def stage(args, content):
     else:
         raise SaveError("stage needs one of --file, --index-line, --resume")
     d = queue_dir()
-    os.makedirs(d, mode=0o700, exist_ok=True)
+    for attempt in range(3):
+        try:
+            os.makedirs(d, mode=0o700, exist_ok=True)
+            break
+        except FileNotFoundError:
+            # a concurrent commit removed the empty per-HOME parent between makedirs' checks; try again
+            if attempt == 2:
+                raise
     name = "%017.6f-%d.json" % (time.time(), os.getpid())
-    if item["kind"] == "file":
-        # Restaging the same note before commit replaces the queued one IN PLACE (keeping its position,
-        # so its index line still follows it); otherwise the first copy lands and the correction is held.
+    if item["kind"] in ("file", "resume"):
+        # Restaging the same note (or the same store's RESUME) before commit replaces the queued one IN
+        # PLACE (keeping its position, so its index line still follows it); otherwise the first copy lands
+        # and the correction is held.
         for old in sorted(n for n in os.listdir(d) if n.endswith(".json") and not n.startswith(".")):
             try:
                 with open(os.path.join(d, old), encoding="utf-8") as fh:
                     prev = json.load(fh)
             except (OSError, ValueError):
                 continue
-            if isinstance(prev, dict) and prev.get("kind") == "file" and prev.get("store") == item["store"] \
-                    and prev.get("name") == item["name"]:
+            if isinstance(prev, dict) and prev.get("kind") == item["kind"] and prev.get("store") == item["store"] \
+                    and prev.get("name") == item.get("name"):
                 name = old
                 break
     tmp = os.path.join(d, "." + name)

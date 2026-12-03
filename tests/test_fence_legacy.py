@@ -494,22 +494,33 @@ def test_fold_late_nits(tmp):
     check("the hard link itself is untouched", os.path.isfile(os.path.join(b.pold_claude, "RESUME.md")))
     shutil.rmtree(os.path.join(b.pold_codex, "dir.md"))
     # same-second reruns: the second folded copy of one name must not replace the first
+    saved_cfg = os.environ.get("SESSION_NOTES_CONFIG")
     os.environ["SESSION_NOTES_CONFIG"] = b.cfg
     saved_home, os.environ["HOME"] = os.environ.get("HOME"), b.home
     real_strftime = shared_store.time.strftime
     shared_store.time.strftime = lambda *a: "20260101-000000"
     try:
+        folded_lines = []
         for text in ("one\n", "two\n"):
             late(os.path.join(b.pold_claude, "again.md"), text)
             w(os.path.join(b.pshared, "again.md"), text)       # identical to the shared copy: just folded
-            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
                 shared_store.cmd_fold_late(argparse.Namespace(scope="pilot", done=[]))
+            folded_lines += [ln for ln in buf.getvalue().splitlines() if ln.startswith("folded again.md")]
     finally:
         shared_store.time.strftime = real_strftime
         if saved_home is not None:
             os.environ["HOME"] = saved_home
+        if saved_cfg is None:
+            os.environ.pop("SESSION_NOTES_CONFIG", None)
+        else:
+            os.environ["SESSION_NOTES_CONFIG"] = saved_cfg
     keep = os.path.join(b.pold_claude, ".folded", "20260101-000000")
     got = sorted(os.listdir(keep)) if os.path.isdir(keep) else []
+    check("fold-late names the suffixed file it moved to, not just the folder",
+          len(folded_lines) == 2 and folded_lines[0].endswith(os.path.join(keep, "again.md"))
+          and folded_lines[1].endswith(os.path.join(keep, "again.md.2")), folded_lines)
     check("a same-second rerun keeps both folded copies", got == ["again.md", "again.md.2"]
           and {r(os.path.join(keep, n)) for n in got} == {"one\n", "two\n"}, got)
     # an OSError while moving is a PENDING line, not a traceback (skipped where mode bits do not bind: root)
@@ -527,6 +538,21 @@ def test_fold_late_nits(tmp):
     check("fold nits: everything written sits under the sandbox", b.under(tg.snap(b.home).keys()))
 
 
+def test_dest_problem_warning(tmp):
+    """A non-UTF-8 extra .md in the shared store is named as a WARNING on the already-migrated path,
+    not ignored silently."""
+    b = dd.project_box(tmp, "fl-warn")
+    age(*[os.path.join(d, n) for d in (b.pold_claude, b.pold_codex) for n in os.listdir(d)], secs=14400)
+    rc, out, err = b.run(SS, "migrate", "--scope", "pilot")
+    check("dest warning: fixture migrates", rc == 0, out + err)
+    with open(os.path.join(b.pshared, "bad.md"), "wb") as fh:
+        fh.write(b"\xff\xfe not utf-8\n")
+    rc, out, err = b.run(SS, "migrate", "--scope", "pilot")
+    check("dest warning: a non-UTF-8 file in the shared store is named on stderr",
+          "WARNING" in err and "bad.md" in err and "Traceback" not in err, (rc, out, err))
+    check("dest warning: everything written sits under the sandbox", b.under(tg.snap(b.home).keys()))
+
+
 def test_nightly_counts():
     import nightly_check
     text = "SHARED STORE a: x\nGLOBAL STORE: y\nFILE z\n"
@@ -541,7 +567,7 @@ def main():
         test_nightly_counts()
         for fn in (test_global_write_fence, test_late_write_global, test_late_write_scope,
                    test_fold_late_hard_cases, test_fence_edges, test_fence_identity,
-                   test_fence_hardlink_backstop, test_fold_late_nits):
+                   test_fence_hardlink_backstop, test_fold_late_nits, test_dest_problem_warning):
             fn(tmp)
     finally:
         if real_home is not None:

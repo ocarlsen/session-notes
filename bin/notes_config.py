@@ -545,6 +545,10 @@ def _resolve(cfg, base=None, env=None):
             if hit:
                 if agent == "claude" and cs and hit[5]:
                     why = ("the two `store` keys are equal; give one scope a distinct `store`")
+                elif agent == "claude" and (cs or hit[5]):
+                    cust, other = (s["name"], hit[2]) if cs else (hit[2], s["name"])
+                    why = ("scope %s's `store` points at scope %s's default store; give %s a distinct "
+                           "`store`, or rename or move a root" % (cust, other, cust))
                 elif agent == "claude" and (s["shared_store"] or hit[4]):
                     why = ("Claude Code's folder encoding maps '/', '.' and '-' alike; rename or move a "
                            "root (a shared_store scope cannot take a distinct `store`)")
@@ -555,7 +559,7 @@ def _resolve(cfg, base=None, env=None):
                     why = "both roots map to one folder name; rename or move a root"
                 else:
                     why = ("both roots map to one folder name (a Codex store takes no `store` key); set "
-                           "`shared_store = true` on one scope, or rename or move a root")
+                           "`shared_store = true` on one scope after removing its `store`, or rename or move a root")
                 raise ConfigError(
                     "scopes (%s, root %s) and (%s, root %s) resolve to the same %s store %s: %s"
                     % (hit[2], hit[3], s["name"], s["root"], agent, path, why))
@@ -572,6 +576,11 @@ def _resolve(cfg, base=None, env=None):
             if hit:
                 fix = ("give the scope a distinct `store` (not with shared_store), or rename or move its root"
                        if agent == "claude" else "rename or move its root")
+                if os.path.realpath(hit[3]) == os.path.realpath(os.path.expanduser("~")):
+                    raise ConfigError(
+                        "scope (%s, root %s) and the global store resolve to the same %s store %s: the "
+                        "scope's root is the home folder, so its store IS the global store; %s"
+                        % (hit[2], hit[3], agent, gpath, fix))
                 raise ConfigError(
                     "scope (%s, root %s) and the global store resolve to the same %s store %s: Claude "
                     "Code's folder encoding maps '/', '.' and '-' alike; %s"
@@ -1224,6 +1233,8 @@ store = "/tmp/beta-store"
             got = attempt(sc("H", d))
             check("collision: scope at home vs the global store refused (claude)",
                   "scope (H, root %s) and the global store resolve to the same claude store" % d in got, got)
+            check("collision text: a scope at home says its store IS the global store, not the encoding",
+                  "its store IS the global store" in got and "folder encoding" not in got, got)
             got = attempt(sc("H", d, "shared_store = true\n"), glob="[global]\nshared = true\n")
             check("collision: shared scope at home vs the shared global store refused",
                   "scope (H, root %s) and the global store resolve to the same" % d in got
@@ -1231,7 +1242,12 @@ store = "/tmp/beta-store"
             # F2: the error text names the right cause and remedy per case
             check("collision text (codex): a per-agent codex collision points at shared_store, not a distinct store",
                   attempt(sc("A", "/a/b.c", 'store = "%s/own1"\n' % d) + sc("B", "/a/b-c", 'store = "%s/own2"\n' % d))
-                  .endswith("set `shared_store = true` on one scope, or rename or move a root"))
+                  .endswith("set `shared_store = true` on one scope after removing its `store`, or rename or move a root"))
+            got2 = attempt(sc("A", "/q/1", 'store = "%s"\n' % os.path.join(d, "c", "projects", "-q-2", "memory"))
+                           + sc("B", "/q/2"))
+            check("collision text: a custom `store` on another scope's default store names both scopes",
+                  "scope A's `store` points at scope B's default store" in got2
+                  and "the two `store` keys are equal" not in got2 and "folder encoding" not in got2, got2)
             got = attempt(sc("A", "/q/1", 'store = "%s/own"\n' % d) + sc("B", "/q/2", 'store = "%s/own"\n' % d))
             check("collision text: two equal custom `store` keys are named as such, not blamed on the encoding",
                   "resolve to the same claude store" in got and "the two `store` keys are equal" in got
