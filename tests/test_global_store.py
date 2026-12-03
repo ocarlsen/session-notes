@@ -345,6 +345,9 @@ def test_boot_budget_and_lock(tmp):
     check("codex_save: stage + commit write the one shared global store",
           rc == 0 and rc2 == 0
           and r(os.path.join(b.shared, "shared_fact.md")).strip() == body.strip(), out + err + out2 + err2)
+    _qroot = codex_save.queue_root()  # HOME is the Box's here: a home-* folder; clear it if the commit left it
+    if os.path.basename(_qroot).startswith("home-"):
+        shutil.rmtree(_qroot, ignore_errors=True)
     check("codex_save: the lock is released and nothing leaked outside the sandbox",
           not os.path.exists(glock) and b.under(snap(b.home).keys()), out2 + err2)
     # the approval rule: install.sh's rule text names exactly this command line, which commit still takes

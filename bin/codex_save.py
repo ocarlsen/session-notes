@@ -96,16 +96,36 @@ def queue_root():
         real = os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir)
     except KeyError:
         real = None
-    home = os.path.realpath(os.environ.get("HOME") or os.path.expanduser("~"))
+    raw = os.environ.get("HOME")
+    if raw is None:
+        if real is None:
+            raise SaveError("HOME is not set and this user has no passwd home: set HOME to an absolute folder")
+        raw = real
+    if not raw or not os.path.isabs(raw):
+        raise SaveError("HOME must be an absolute folder, got %r: set HOME and run again" % raw)
+    home = os.path.realpath(raw)
     if real is not None and home == real:
         return base
     return os.path.join(base, "home-" + hashlib.sha256(home.encode("utf-8")).hexdigest()[:12])
+
+
+_BASE_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def check_base(base):
+    """--base is `absent` or the 64 hex characters `codex_save.py hash` prints; refuse anything else
+    now, while the model can fix it (a bad value would otherwise be held at commit as 'changed')."""
+    if base and base != "absent" and not _BASE_RE.match(base):
+        raise SaveError("--base must be `absent` or the 64-character hash `codex_save.py hash` prints,"
+                        " got %r" % base)
 
 
 def _thread():
     t = (os.environ.get("CODEX_THREAD_ID") or "").strip()
     if not t or "/" in t or t.startswith("."):
         raise SaveError("CODEX_THREAD_ID is not set: run this from a Codex session")
+    if t.startswith("home-"):
+        raise SaveError("CODEX_THREAD_ID may not start with `home-` (that prefix names per-HOME queue folders)")
     return t
 
 
@@ -196,6 +216,7 @@ def stage(args, content):
             labeled = shared_store.with_harness(content, harness)
         except ValueError as exc:
             raise SaveError("%s: %s" % (args.file, exc)) from None
+        check_base(args.base)
         if not args.base:
             raise SaveError("--file needs --base: the hash of %s as you read it, or `absent` for a new file"
                             " (run `codex_save.py hash --store %s --file %s` when you read it)"
@@ -213,6 +234,7 @@ def stage(args, content):
             raise SaveError(result["message"])
         item.update(kind="index", line=line, pin=bool(args.pin))
     elif args.resume:
+        check_base(args.base)
         if not args.base:
             raise SaveError("--resume needs --base (from `codex_save.py hash --store ...`)")
         if not content.strip():
@@ -224,6 +246,19 @@ def stage(args, content):
     d = queue_dir()
     os.makedirs(d, mode=0o700, exist_ok=True)
     name = "%017.6f-%d.json" % (time.time(), os.getpid())
+    if item["kind"] == "file":
+        # Restaging the same note before commit replaces the queued one IN PLACE (keeping its position,
+        # so its index line still follows it); otherwise the first copy lands and the correction is held.
+        for old in sorted(n for n in os.listdir(d) if n.endswith(".json") and not n.startswith(".")):
+            try:
+                with open(os.path.join(d, old), encoding="utf-8") as fh:
+                    prev = json.load(fh)
+            except (OSError, ValueError):
+                continue
+            if isinstance(prev, dict) and prev.get("kind") == "file" and prev.get("store") == item["store"] \
+                    and prev.get("name") == item["name"]:
+                name = old
+                break
     tmp = os.path.join(d, "." + name)
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(item, fh)
@@ -404,11 +439,14 @@ def commit(timeout=LOCK_TIMEOUT):
                 print("  kept: " + k)
             print("To recover: re-read the memory file(s) as they are now, merge the proposed content "
                   "(the \"content\" field in each kept JSON), re-hash with `codex_save.py hash --store ... "
-                  "[--file NAME.md]`, and restage with --base <that hash>, then commit again. "
-                  "Held changes are never applied automatically.")
+                  "[--file NAME.md]`, and restage EVERY kept change in the order listed above: files and "
+                  "RESUME with --base <that hash>, index lines as they are (the \"line\" field, plus \"pin\"), "
+                  "then commit again. Held changes are never applied automatically.")
             break
         try:
             os.rmdir(d)  # only succeeds when the queue is empty
+            if os.path.basename(os.path.dirname(d)).startswith("home-"):
+                os.rmdir(os.path.dirname(d))  # a per-HOME root, only when nothing else is in it
         except OSError:
             pass
     finally:
@@ -444,7 +482,11 @@ def main(argv=None):
             name = args.file or "RESUME.md"
             if not _NAME_RE.match(name) or name in ("MEMORY.md", "REFERENCE.md"):
                 raise SaveError("--file must be a plain NAME.md (not MEMORY.md or REFERENCE.md): %r" % name)
-            print(file_hash(os.path.join(resolve_store(args.store), name)))
+            target = os.path.join(resolve_store(args.store), name)
+            try:
+                print(file_hash(target))
+            except OSError as exc:
+                raise SaveError("cannot hash %s: %s" % (target, exc.strerror or exc)) from None
             return 0
         if args.cmd == "commit":
             return commit()

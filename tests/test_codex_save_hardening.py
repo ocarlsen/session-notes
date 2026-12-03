@@ -243,8 +243,90 @@ def test_queue_root_home(tmp):
                 shutil.rmtree(q, ignore_errors=True)
 
 
+def test_review_nits(tmp):
+    import codex_save
+    with Sandbox(tmp) as s:
+        # N2: a thread id shaped like a per-HOME folder is refused
+        os.environ["CODEX_THREAD_ID"] = "home-abcdef012345"
+        rc, out, err = s.run(["stage", "--store", "global", "--index-line", "- [Q](q.md) - probe"])
+        check("N2: a CODEX_THREAD_ID starting with home- is refused", rc == 2 and "home-" in err, (rc, err))
+        os.environ["CODEX_THREAD_ID"] = "thr-hard"
+
+        # N5: --base shape
+        for bad in ("ABSENT", "abc", "z" * 64):
+            rc, out, err = s.run(["stage", "--store", "global", "--file", "user_n5.md", "--base", bad], BODY)
+            check("N5: --base %r is refused at stage" % bad[:8], rc == 2 and "--base" in err and not s.top_json(), (rc, err))
+        rc, out, err = s.run(["stage", "--store", "global", "--resume", "--base", "nope"], "# r\n")
+        check("N5: a bad --base on --resume is refused too", rc == 2 and "--base" in err and not s.top_json(), (rc, err))
+
+        # N6: hash on a directory is a codex_save: line, not a traceback
+        os.makedirs(os.path.join(s.glob, "user_dir.md"))
+        rc, out, err = s.run(["hash", "--store", "global", "--file", "user_dir.md"])
+        check("N6: hash --file on a directory exits 2 with a codex_save: line",
+              rc == 2 and err.startswith("codex_save:") and "Traceback" not in err, (rc, err))
+
+        # N3: restaging the same note before commit supersedes it, index line stays after it
+        s.run(["stage", "--store", "global", "--file", "user_a.md", "--base", "absent"], BODY.replace("body", "v1"))
+        s.run(["stage", "--store", "global", "--index-line", "- [A](user_a.md) - the a note"])
+        rc, out, err = s.run(["stage", "--store", "global", "--file", "user_a.md", "--base", "absent"], BODY.replace("body", "v2"))
+        check("N3: restaging replaces the queued copy (one file item + one index item)",
+              rc == 0 and len(s.top_json()) == 2, (rc, s.top_json()))
+        rc, out, err = s.run(["commit"])
+        text = open(os.path.join(s.glob, "user_a.md")).read()
+        check("N3: commit lands v2, nothing held, index line applied",
+              rc == 0 and "v2" in text and "v1" not in text and not s.held()
+              and "user_a.md" in open(os.path.join(s.glob, "MEMORY.md")).read(), (rc, out, text))
+
+        # N4: recovery text covers index lines
+        s.run(["stage", "--store", "global", "--file", "user_b.md", "--base", "absent"], BODY)
+        s.run(["stage", "--store", "global", "--index-line", "- [B](user_b.md) - b"])
+        with open(os.path.join(s.glob, "user_b.md"), "w") as fh:
+            fh.write("x\n")
+        rc, out, err = s.run(["commit"])
+        check("N4: recovery text says restage every kept change in order, index lines from `line`",
+              rc == 1 and "EVERY kept change" in out and '"line"' in out, out)
+
+        # N1: an emptied queue takes its home-* parent with it
+        os.environ["HOME"] = s.home
+        codex_save.queue_root = s.real_queue_root
+        root = codex_save.queue_root()
+        check("N1: the sandbox queue root is a home-* folder", os.path.basename(root).startswith("home-"), root)
+        try:
+            s.run(["stage", "--store", "global", "--index-line", "- [C](user_c.md) - c"])
+            check("N1: staging made the home-* root", os.path.isdir(root), root)
+            s.run(["commit"])
+            check("N1: commit removed the empty thread folder and its empty home-* parent",
+                  not os.path.exists(root), root)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+            codex_save.queue_root = lambda: s.queue
+
+    # N7: HOME edge cases fail loudly
+    saved = os.environ.get("HOME")
+    try:
+        for val in ("", "relative/dir"):
+            os.environ["HOME"] = val
+            try:
+                codex_save.queue_root()
+                ok = False
+            except codex_save.SaveError as exc:
+                ok = "HOME" in str(exc)
+            check("N7: HOME=%r is refused naming HOME" % val, ok)
+        import pwd
+        real = pwd.getpwuid(os.getuid()).pw_dir
+        os.environ.pop("HOME", None)
+        check("N7: HOME unset falls back to the passwd home",
+              codex_save.queue_root() == os.path.join("/tmp", "session-notes-%d" % os.getuid())
+              or os.path.realpath(real) != os.path.realpath(real))
+    finally:
+        if saved is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = saved
+
+
 def main():
-    for fn in (test_file_base, test_hold_on_failure, test_queue_root_home):
+    for fn in (test_file_base, test_hold_on_failure, test_queue_root_home, test_review_nits):
         tmp = tempfile.mkdtemp(prefix="sn-hard-")
         try:
             if os.path.realpath(tmp).startswith(os.path.realpath(os.path.expanduser("~/.claude"))):
