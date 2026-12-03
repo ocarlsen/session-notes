@@ -186,13 +186,29 @@ def ask_text(number, orp):
     return "`merge #%s in %s?`" % (number, orp)
 
 
+def consent_note(grant, cfg):
+    """The PR comment that records a spent grant. It is public: only the leading yes (or the typed
+    `merge #N` line) goes in; the rest of the reply is printed locally and never posted."""
+    said = merge_consent.public_reply(str(grant.get("prompt") or ""))
+    return 'Merge authorized by the user: "%s" (%s)\n' % (
+        " ".join(said.split()) or "reply not posted", merge_consent.stamp(float(grant["ts"]), cfg))
+
+
+def _own_session():
+    """This session's id as the consent hook records it (Claude Code exports it), sanitized the same
+    way, or None when the environment does not say."""
+    sid = "".join(c for c in os.environ.get("CLAUDE_CODE_SESSION_ID", "") if c.isalnum() or c in "-_")[:64]
+    return sid or None
+
+
 def _why_refused(number, orp=None):
     """One sentence saying why the newest yes for this PR earned no grant (the hook records it), or ''."""
     try:
         g = merge_consent.newest_grant(number)  # the yes this refusal is about, when a LIVE one was recorded
         import time as _t
         live = g if g and 0 <= _t.time() - float(g.get("ts") or 0) <= merge_consent.TTL else None
-        r = merge_consent.newest_reason(number, repo=orp, session=(live or {}).get("session"))
+        r = merge_consent.newest_reason(number, repo=orp, session=(live or {}).get("session"),
+                                         prless_session=_own_session())
     except Exception:
         return ""
     if not r:
@@ -778,7 +794,13 @@ def resolve_target(gh, main, name, allow_feature=True):
                          "origin/%s, not %s; refusing to guess. Name the worktree instead."
                       % (num, ref or "?", w["branch"], up_name, ref))
         return w["path"], w["branch"], view
-    raise Die(1, "PR #%s (head %s) has no worktree here (see: wt.py list)" % (num, ref or "?"))
+    ahead = [w for w in wts if oid and w.get("branch") and git(
+        w["path"], "merge-base", "--is-ancestor", oid, "HEAD", check=False).returncode == 0]
+    hint = ""
+    if ahead:
+        hint = (" A worktree holds commits on top of the PR's head that are not pushed (%s): push them, "
+                "or name the worktree instead of the PR number." % ", ".join(w["branch"] for w in ahead))
+    raise Die(1, "PR #%s (head %s) has no worktree here (see: wt.py list).%s" % (num, ref or "?", hint))
 
 
 def cmd_merge(args, cfg):
@@ -822,6 +844,9 @@ def cmd_merge(args, cfg):
     if view.get("headRefOid") != head:
         raise Die(4, "PR head %s is not local HEAD %s; push first" % (view.get("headRefOid"), head))
     head_ref = view.get("headRefName") or branch   # the PR's head branch on GitHub, whatever the local name
+    # A worktree found by head commit (its local branch has another name than the PR's head) may be a
+    # hand-made branch stacked on the PR head: merge it, but never remove what wt did not resolve by name.
+    by_head = bool(path and head_ref != branch)
     rec = recorded_base(main, branch) if path else None
     if rec and view.get("baseRefName") and view["baseRefName"] != rec:
         raise Die(1, "PR #%s targets %s but %s was cut from %s (recorded by wt new --base); a retarget "
@@ -853,8 +878,9 @@ def cmd_merge(args, cfg):
     # (the verdict gate above guarantees an own APPROVE exists, so None only means "no time to compare")
     if approved_at is not None and approved_at >= float(grant.get("ts") or 0):
         raise Die(7, stale_approve_refusal(view["number"], orp))
-    print("user consent found: authorized by your reply: %s" % grant.get("prompt"))
-    print("  (if the reply sets a condition or takes the yes back, honor it before this merge)")
+    print("user consent found: authorized by the user's reply: %s" % grant.get("prompt"))
+    print("  (if the user's reply sets a condition, asks a question, or takes the yes back, honor it before "
+          "this merge)")
     base = view.get("baseRefName") or (recorded_base(main, branch) if path else None) or default
     delete, why = may_delete_head(head_ref, base, default, open_prs_targeting(gh, main, head_ref))
     merge = ["gh", "pr", "merge", str(view["number"]), "--squash"] + (["--delete-branch"] if delete else []) + [
@@ -865,7 +891,10 @@ def cmd_merge(args, cfg):
     if args.dry_run:
         print("dry run, would do (PR base %s):" % base)
         print("  " + shlex.join(merge))
-        if path:
+        if path and by_head:
+            print("  (worktree %s on branch %s is kept: it was matched by head commit, not by name)"
+                  % (shlex.quote(path), shlex.quote(branch)))
+        elif path:
             print("  git worktree remove %s" % shlex.quote(path))
             print("  git branch -D %s" % shlex.quote(branch))
         if base == default:
@@ -876,8 +905,8 @@ def cmd_merge(args, cfg):
     if not merge_consent.consume_grant(orp, view["number"], head):
         raise Die(7, consent_refusal(view["number"], orp))
     import tempfile
-    note = 'Merge authorized by the user: "%s" (%s)\n' % (
-        " ".join(str(grant.get("prompt")).split()), merge_consent.stamp(float(grant["ts"]), cfg))
+    # Public comment: only the leading yes (or the typed `merge #N`); the rest of the reply stays local.
+    note = consent_note(grant, cfg)
     fd, tmp = tempfile.mkstemp(prefix="consent-", suffix=".md")
     try:
         with os.fdopen(fd, "w") as fh:
@@ -894,6 +923,9 @@ def cmd_merge(args, cfg):
     now = git(path, "rev-parse", "HEAD", check=False).stdout.strip() if path else head
     if not path:
         print("merged PR #%s (%s into %s)" % (view["number"], branch, base))
+    elif by_head:
+        print("merged PR #%s; %s and branch %s are KEPT: the worktree was found by head commit, not by "
+              "name (its branch is not %s). Remove them yourself when done." % (view["number"], path, branch, head_ref))
     elif now != head or is_dirty(path):
         print("merged PR #%s, but %s was NOT removed: it has new work since the gated head "
               "(%s). Branch %s kept." % (view["number"], path,
@@ -974,6 +1006,13 @@ def cmd_sync(args, cfg):
         there = git(path, "rev-parse", "--verify", "-q", "refs/remotes/origin/" + head_ref,
                     check=False).stdout.strip()
         if here != there:
+            behind = bool(there) and git(path, "merge-base", "--is-ancestor", here, there,
+                                         check=False).returncode == 0
+            if behind:
+                raise Die(4, "%s already contains origin/%s, but local HEAD %s is BEHIND origin/%s (%s): there "
+                             "is nothing to push. Nothing was pushed. Update the worktree first: git -C %s "
+                             "merge --ff-only origin/%s"
+                          % (head_ref, base, here[:10], head_ref, there[:10], shlex.quote(path), head_ref))
             raise Die(4, "%s already contains origin/%s, but local HEAD %s is not origin/%s (%s): there are "
                          "unpushed commits (for example a merge left by a failed push). Nothing was pushed. "
                          "Push them with: git -C %s push origin HEAD:%s"
@@ -1899,6 +1938,38 @@ def selftest():
         merge_consent._write(merge_consent.reasons_path(), [], "reasons")
         check("consent (reasons): no recorded reason, no reason sentence",
               "Why the user's last yes" not in consent_refusal(12, "Example/Proj"))
+        # N5 (#183 round 3): another session's PR-less reason never explains this PR's refusal
+        saved_sid = os.environ.get("CLAUDE_CODE_SESSION_ID")
+        try:
+            os.environ["CLAUDE_CODE_SESSION_ID"] = "my-sess"
+            merge_consent.add_reason(None, "ask_not_single", _t.time(), "other-sess")
+            check("consent (N5): another session's PR-less reason is not printed",
+                  "Why the user's last yes" not in consent_refusal(12, "Example/Proj"), consent_refusal(12, "Example/Proj"))
+            merge_consent.add_reason(None, "ask_not_single", _t.time(), "my-sess")
+            check("consent (N5): this session's own PR-less reason is printed",
+                  "(ask_not_single)" in consent_refusal(12, "Example/Proj")
+                  and "recorded before a PR was known" in consent_refusal(12, "Example/Proj"))
+            os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
+            check("consent (N5): no session in the environment keeps the older behavior (newest PR-less reason)",
+                  "(ask_not_single)" in consent_refusal(12, "Example/Proj"))
+        finally:
+            if saved_sid is None:
+                os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
+            else:
+                os.environ["CLAUDE_CODE_SESSION_ID"] = saved_sid
+            merge_consent._write(merge_consent.reasons_path(), [], "reasons")
+        # N3: the public authorization comment carries only the leading yes
+        long_reply = "yes, and ask Dana @someone about #86\nprivate detail " * 3
+        note_ = consent_note({"prompt": long_reply, "ts": 1000.0}, {})
+        check("consent (N3): the PR comment holds the leading yes only, not what followed it",
+              note_.startswith('Merge authorized by the user: "yes" (') and "Dana" not in note_
+              and "@someone" not in note_ and "#86" not in note_ and "private" not in note_, note_)
+        check("consent (N3): a typed `merge #12` is posted as typed",
+              consent_note({"prompt": "merge #12", "ts": 1000.0}, {}).startswith(
+                  'Merge authorized by the user: "merge #12" ('))
+        check("consent (N3): a reply that is neither is not posted, never the raw text",
+              consent_note({"prompt": "something odd", "ts": 1000.0}, {}).startswith(
+                  'Merge authorized by the user: "reply not posted" ('))
         grant(13)
         rc, out, err = wt(cw, "merge")
         check("consent: a grant for #13 does not authorize #12", rc == 7 and not merges(), (rc, err))
@@ -2646,7 +2717,7 @@ def selftest():
                                     "url": "https://github.com/example/proj/pull/70"})
             se_head = g(se, "rev-parse", "HEAD")
             rc, out, err = wt(SR, "sync", "sync" + st.lower())
-            check("sync refuses a %s PR and re-creates nothing" % st,
+            check("sync refuses a %s PR (exit 1, names the state) and leaves the worktree HEAD alone" % st,
                   rc == 1 and st in err and g(se, "rev-parse", "HEAD") == se_head, (rc, out, err))
 
         sfl = sync_wt("syncfail")
@@ -2669,6 +2740,19 @@ def selftest():
         g(sfl, "push", "-q", "origin", "HEAD:syncfail")
         rc, out, err = wt(SR, "sync", "syncfail")
         check("sync after the retry push: now truly up to date", rc == 0 and "nothing pushed" in out, (rc, out, err))
+
+        sbh = sync_wt("syncbehind")
+        reset_stub()
+        canned("no_pr", "1")
+        g(TCL, "fetch", "-q", "origin")
+        g(TCL, "checkout", "-q", "-B", "syncbehind", "origin/syncbehind")
+        commit(TCL, "elsewhere.txt", "e\n", "pushed from another clone")
+        g(TCL, "push", "-q", "origin", "syncbehind")
+        sbh_head = g(sbh, "rev-parse", "HEAD")
+        rc, out, err = wt(SR, "sync", "syncbehind")
+        check("sync (#180 N3): a HEAD BEHIND origin/<head> says behind and nothing to push, not 'unpushed commits'",
+              rc == 4 and "BEHIND" in err and "unpushed" not in err and "ff-only" in err
+              and g(sbh, "rev-parse", "HEAD") == sbh_head, (rc, out, err))
 
         sg = sync_wt("syncreset")
         advance_main("m8.txt", "m8\n")
@@ -2724,8 +2808,24 @@ def selftest():
                      url="https://github.com/example/proj/pull/83")
         merge_ready(sview, so_sha)
         rc, out, err = wt(R, "merge", "83", "--dry-run")
-        check("merge by number: a lone sha-matched worktree with no upstream is accepted",
+        check("merge by number: a lone sha-matched worktree that tracks only its base (the cut-from allowance) is accepted",
               rc == 0 and "merges shaonly-remote into main" in out, (rc, out, err))
+        check("merge by number (#180 N1): a worktree found only by head commit is not slated for removal",
+              "git worktree remove" not in out and "kept: it was matched by head commit" in out, out)
+        rc, out, err = wt(R, "merge", "83")
+        check("merge by number (#180 N1): the merge goes through but the sha-matched worktree and branch are KEPT",
+              rc == 0 and "KEPT" in out and os.path.isdir(so)
+              and g(R, "rev-parse", "--verify", "-q", "refs/heads/shaonly") != "", (rc, out, err))
+
+        ah, ah_sha = pushed_as("aheadn", "aheadn-remote")
+        commit(ah, "aheadn2.txt", "local only\n")
+        aview = dict(view, number=84, headRefName="aheadn-remote", headRefOid=ah_sha, baseRefName="main",
+                     url="https://github.com/example/proj/pull/84")
+        merge_ready(aview, ah_sha)
+        rc, out, err = wt(R, "merge", "84", "--dry-run")
+        check("merge by number (#180 N2): a renamed-push worktree with unpushed commits says so, not just 'no worktree'",
+              rc == 1 and "has no worktree here" in err and "not pushed" in err and "aheadn" in err
+              and "name the worktree" in err, (rc, out, err))
 
     print("%d failed" % len(fails) if fails else "all ok")
     return 1 if fails else 0
