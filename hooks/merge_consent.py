@@ -409,8 +409,9 @@ def typed_before_ask(path, prompt):
     Claude Code records a prompt typed during a turn as a `queue-operation` `enqueue` entry with its
     own timestamp; it is compared with the ask entry's timestamp. False when the transcript has no
     such entry or either timestamp is missing or unreadable (no timestamp is ever invented). An enqueue
-    that a later `remove`, `popAll` or `dequeue` (before the ask) consumed or withdrew no longer counts:
-    only a prompt still queued when the ask was written is refused."""
+    that a later `remove` or `popAll` of the same content, timestamped before the ask, consumed or
+    withdrew no longer counts: only a prompt still queued when the ask was written is refused. A
+    `dequeue` records no content, so it is never read as taking this prompt."""
     cur = (prompt or "").strip()
     if not path or not cur:
         return False
@@ -425,7 +426,7 @@ def typed_before_ask(path, prompt):
     if size > TRANSCRIPT_TAIL:
         lines = lines[1:]
     ask_ts = None
-    cleared = 0  # remove / popAll / dequeue entries met walking back: each cancels one earlier enqueue
+    cleared = 0  # remove / popAll entries met walking back: each cancels one earlier enqueue
     for line in reversed(lines):
         try:
             e = json.loads(line)
@@ -451,9 +452,9 @@ def typed_before_ask(path, prompt):
         op = e.get("operation")
         body = e.get("content")
         if op in ("remove", "popAll") and isinstance(body, str) and body.strip() == cur:
-            cleared += 1  # a queued copy was used or withdrawn before the ask: it no longer counts
-        elif op == "dequeue":
-            cleared += 1  # the queue's head was taken (no content is recorded)
+            t = _iso(e.get("timestamp"))
+            if t is None or t < ask_ts:  # a missing timestamp keeps the file-order reading
+                cleared += 1  # a queued copy was used or withdrawn before the ask: it no longer counts
         elif op == "enqueue" and isinstance(body, str) and body.strip() == cur:
             if cleared:
                 cleared -= 1
@@ -1558,10 +1559,27 @@ def selftest():
                   tsd(asst_at(ask_), T2))
         check("N2 (queue): enqueue, popAll, ask, fresh yes: the withdrawn copy does not refuse",
               (pd("yes", "q10") or {}).get("pr") == 12)
-        claude_tp(user_("hi"), tsd(asst_at("working"), T1), enq("yes", T1), qop("dequeue", None, T1),
+        # shape 1 (real): the prompt's own delivery dequeue is written before the ask line
+        claude_tp(user_("hi"), tsd(asst_at("working"), T1), enq("yes", T1), qop("dequeue", None, T2),
                   tsd(asst_at(ask_), T2))
-        check("N2 (queue): enqueue, dequeue, ask, fresh yes: the delivered copy does not refuse",
-              (pd("yes", "q11") or {}).get("pr") == 12)
+        inf = {}
+        g_ = pd("yes", "q11", info=inf)
+        check("N2 (queue): a dequeue written before the ask line does not cancel a prompt queued earlier",
+              g_ is None and (inf.get("refused") or {}).get("code") == "typed_before_ask", (g_, inf))
+        # shape 2 (real): the dequeue delivered a task notification while the prompt stayed queued
+        claude_tp(user_("hi"), enq("yes", T1), tsd(asst_at("working"), T1), qop("dequeue", None, T1),
+                  user_("<task-notification>done</task-notification>", isMeta=True), tsd(asst_at(ask_), T2))
+        inf = {}
+        g_ = pd("yes", "q11b", info=inf)
+        check("N2 (queue): a dequeue that delivered a notification does not cancel the queued prompt",
+              g_ is None and (inf.get("refused") or {}).get("code") == "typed_before_ask", (g_, inf))
+        # N1: a remove timestamped after the ask does not cancel
+        claude_tp(user_("hi"), tsd(asst_at("working"), T1), enq("yes", T1), qop("remove", "yes", T3),
+                  tsd(asst_at(ask_), T2))
+        inf = {}
+        g_ = pd("yes", "q11c", info=inf)
+        check("N2 (queue): a remove timestamped after the ask does not cancel the queued copy",
+              g_ is None and (inf.get("refused") or {}).get("code") == "typed_before_ask", (g_, inf))
         claude_tp(user_("hi"), tsd(asst_at("working"), T1), enq("yes", T1), tsd(asst_at(ask_), T2))
         inf = {}
         g_ = pd("yes", "q12", info=inf)

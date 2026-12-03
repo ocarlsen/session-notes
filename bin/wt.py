@@ -752,7 +752,7 @@ def _pr_number(name):
     return int(m.group(1)) if m else None
 
 
-def _ahead_of_upstream(path):
+def _on_no_remote_branch(path):
     """True when the worktree's HEAD is on no remote branch (it holds commits that are not pushed).
     A tracking branch is not enough: a worktree pushed under another name tracks only its base."""
     r = git(path, "branch", "-r", "--contains", "HEAD", check=False)
@@ -804,7 +804,7 @@ def resolve_target(gh, main, name, allow_feature=True):
     ahead = [w for w in wts if oid and w.get("branch") and git(
         w["path"], "merge-base", "--is-ancestor", oid, "HEAD", check=False).returncode == 0]
     hint = ""
-    unpushed = [w for w in ahead if _ahead_of_upstream(w["path"])]
+    unpushed = [w for w in ahead if _on_no_remote_branch(w["path"])]
     stacked = [w for w in ahead if w not in unpushed]
     if unpushed:
         hint = (" A worktree holds commits on top of the PR's head that are not pushed (%s): push them, "
