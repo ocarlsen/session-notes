@@ -178,14 +178,15 @@ rerun when CI finishes.
 **The consent gate.** An APPROVE comment is something any session can post, so it does not
 authorize a merge. The session ends its reply with a final sentence that IS the ask:
 `merge #N in owner/repo?` (always name the repo; a bare `merge #N?` and a short lead-in ending in `:` are still read), with
-no other `#N` and no negation in it. The user answers a bare yes (yes, y, yep, yeah, ok, go, do
-it, merge it) or types `merge #N` or `merge #N in owner/repo` (case-insensitive, backticks and trailing punctuation ok). A yes may be
-followed by more lines when the first line is exactly the affirmative and the rest holds no negation, no conditional or
-hold word (but, if, unless, until, after, before, first, once, when, instead, actually, wait, hold, later), no `?` and no
-`#N`; text on the same line as the yes is refused. The grant stores only the first line, which is what `wt merge` posts on the PR. The `hooks/merge_consent.py` UserPromptSubmit hook (Claude Code
+no other `#N` and no negation in it. The user answers with a reply that STARTS with a yes (yes, y, yep, yeah, ok, go, do
+it, merge it; word boundary, any case) or types `merge #N` or `merge #N in owner/repo` (case-insensitive, backticks and trailing punctuation ok).
+Anything may follow the yes, on the same line or after it: it is an instruction the session follows before merging, and a
+retraction ("no wait", a different PR) cancels the merge. The grant stores the whole reply (capped at 500 characters,
+newlines kept), `wt merge` prints it when it spends the grant, and when the reply has text after the yes the hook adds one line of
+context telling the session to honor it first; a bare yes adds nothing. The `hooks/merge_consent.py` UserPromptSubmit hook (Claude Code
 and Codex) records that human prompt in `~/.local/state/session-notes-consent/grants.json`
 (the passwd home of the user and a fixed path: `$HOME`, `SESSION_NOTES_CONFIG` and the configured
-state dir do not move it): repo, PR number, time, the prompt verbatim, the session. A yes counts
+state dir do not move it): repo, PR number, time, the reply, the session. A yes counts
 only when the previous reply's final sentence is that ask and no human prompt came after the
 reply (a "no, rebase first" in between voids it; a background task's notification or a message from
 another session in between does not, because Claude Code marks those entries with their own

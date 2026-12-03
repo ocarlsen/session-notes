@@ -189,8 +189,10 @@ def ask_text(number, orp):
 def _why_refused(number, orp=None):
     """One sentence saying why the newest yes for this PR earned no grant (the hook records it), or ''."""
     try:
-        g = merge_consent.newest_grant(number)  # the yes this refusal is about, when one was recorded
-        r = merge_consent.newest_reason(number, repo=orp, session=(g or {}).get("session"))
+        g = merge_consent.newest_grant(number)  # the yes this refusal is about, when a LIVE one was recorded
+        import time as _t
+        live = g if g and 0 <= _t.time() - float(g.get("ts") or 0) <= merge_consent.TTL else None
+        r = merge_consent.newest_reason(number, repo=orp, session=(live or {}).get("session"))
     except Exception:
         return ""
     if not r:
@@ -851,7 +853,8 @@ def cmd_merge(args, cfg):
     # (the verdict gate above guarantees an own APPROVE exists, so None only means "no time to compare")
     if approved_at is not None and approved_at >= float(grant.get("ts") or 0):
         raise Die(7, stale_approve_refusal(view["number"], orp))
-    print("user consent found: %r" % grant.get("prompt"))
+    print("user consent found: authorized by your reply: %s" % grant.get("prompt"))
+    print("  (if the reply sets a condition or takes the yes back, honor it before this merge)")
     base = view.get("baseRefName") or (recorded_base(main, branch) if path else None) or default
     delete, why = may_delete_head(head_ref, base, default, open_prs_targeting(gh, main, head_ref))
     merge = ["gh", "pr", "merge", str(view["number"]), "--squash"] + (["--delete-branch"] if delete else []) + [

@@ -3,10 +3,11 @@
 
 `wt merge` refuses unless the human said yes to that merge. The session ends its reply with a
 question naming exactly one PR and its repo, `merge #N in owner/repo?`, and the user answers with a bare
-affirmative ("yes", "y", "yep", "yeah", "ok", "go", "do it", "merge it", any case, trailing punctuation
-ok) or types `merge #N` or `merge #N in owner/repo`. This hook turns that human prompt into a grant `wt merge` consumes.
-It only RECORDS: it never blocks, alters or answers a prompt, prints nothing, and exits 0 on
-any error of its own (a message to stderr).
+affirmative ("yes", "y", "yep", "yeah", "ok", "go", "do it", "merge it", any case; the reply may go on after
+it) or types `merge #N` or `merge #N in owner/repo`. This hook turns that human prompt into a grant `wt merge` consumes.
+It only RECORDS: it never blocks, alters or answers a prompt, and exits 0 on any error of its own
+(a message to stderr). It prints nothing, except one additionalContext JSON line when a yes carries
+text after the affirmative (see "Grant rules").
 
 Limits (docs/tools.md, "What the gate does and does not protect"): this stops a session that follows
 its refusals, not one that forges. Any same-user process can write the grant file; a session can
@@ -27,8 +28,11 @@ Grant rules:
     short lead-in ending in `:` or followed by ` in owner/repo`, no other `#N`, no negation.
     The prompt must be an affirmative, and no human prompt may sit between that reply and now.
     A yes to a sentence naming two PRs, none, or asking something else grants nothing.
-  * An affirmative first line may be followed by more lines (never same-line text) when the rest has no
-    negation, no conditional or hold word, no `?` and no `#N`; the grant stores only that first line.
+  * The affirmative is the prompt's FIRST word(s) (word boundary, case-insensitive); anything may
+    follow on the same line or later lines ("yes, and update the docs"). The grant stores the whole
+    reply (capped at 500 characters, newlines kept) and `wt merge` prints it. When the reply has text
+    after the yes, the hook prints one JSON line with additionalContext telling the session to do what
+    it asks and honor any condition before merging; a bare yes prints nothing.
   * Either harness: the prompt exactly `merge #N` or `merge #N in owner/repo` (one N, case-insensitive)
     grants #N, even with no prior question. A typed repo is the grant's repo and beats the cwd, unless the
     reply's ask or a final-paragraph PR URL names another repo, or the ask names another N with a repo.
@@ -48,8 +52,8 @@ else, for a Claude Code yes to a bare ask, the `origin` of the cwd the session h
 one `owner/repo` or github PR URL the reply's final paragraph names; else the one git checkout
 child of a configured scope root that the cwd is (its `origin` on github). A typed `merge #N`
 uses the reply's repo hints only when the reply asks about that same N. When none resolves the repo is
-null and `wt merge` REFUSES that grant (it never matches by PR number alone). Also the PR number, the time, the first line
-of the user's prompt (the line that granted) and the session id, in `~/.local/state/session-notes-consent/grants.json` under the passwd home of the user
+null and `wt merge` REFUSES that grant (it never matches by PR number alone). Also the PR number, the time, the user's
+reply (the whole prompt, newlines kept, capped at 500 characters) and the session id, in `~/.local/state/session-notes-consent/grants.json` under the passwd home of the user
 (never $HOME, never the config). checkout_guard refuses the ordinary ways an agent could write it. `wt.py` imports this module for the
 grant lookup, so the format has one definition.
 
@@ -75,21 +79,17 @@ NUDGE_MARKER_FALLBACK = "[bus-nudge]"
 BCAST_PREFIX_FALLBACK = "[user via bcast]"
 AFFIRMATIVES = {"yes", "y", "yep", "yeah", "ok", "go", "do it", "merge it"}
 _EXPLICIT = re.compile(r"^merge\s+#(\d+)(?:\s+in\s+([\w.-]+/[\w.-]+))?$", re.I)
-# What may NOT follow an affirmative first line ("yes.\n<more>"): any of these, anywhere in the rest.
-_CONDITIONAL = re.compile(r"\b(but|if|unless|until|after|before|first|once|when|instead|actually|wait|"
-                          r"hold|later)\b", re.I)
-# Widened deny words for the rest of a first-line yes. Stems match as prefixes (cancel -> cancelled);
-# `PR` only as a whole word; `it` is NOT here (too common).
-_DENY = re.compile(r"\b(?:nope|nah|never\s?mind|cancel|stop|abort|scratch|undo|revert|hang\s+on|assuming|"
-                   r"provided|as\s+long\s+as|pending|except|though|however|rather|second\s+thought|merge|hmm|"
-                   r"unless)|\bPRs?\b", re.I)
-MIN_REST_WORDS = 6
+# A reply is an affirmative when it STARTS with one (word boundary, case-insensitive); anything may
+# follow on the same line or later lines. `yesterday`, `y'all`, `yes-man` and `yes?` do not start one.
+_AFFIRM_RE = re.compile(r"^(?:%s)(?![\w'\u2019?-])" % "|".join(
+    re.escape(a_).replace(r"\ ", r"\s+") for a_ in sorted(AFFIRMATIVES, key=len, reverse=True)), re.I)
+REPLY_CAP = 500
 # Prompts the harness injects (a background task's notification, a message from another session or
 # agent): never a human answer. Refusing a human who types one of these is the fail-safe side.
 # Compared case-insensitively. The peer stem is deliberately short: the harness wording is not captured here
 # (the #107 fixture reads "sent this message", the spec "sent a message"), so both must match.
 _INJECTED_PREFIXES = ("<task-notification>", "[system notification", "another claude session sent")
-_INJECTED_CONTAINS = ("<agent-message",)
+_INJECTED_CONTAINS = ("<agent-message", "<task-notification", "[system notification", "another claude session sent")
 _TAIL_PUNCT = re.compile(r"[\s.!,]+$")
 _CLOSERS = "`*_\"')]>"
 TRANSCRIPT_TAIL = 8 * 1024 * 1024
@@ -588,23 +588,17 @@ def injected_payload(payload):
     return any(v is not None and not (isinstance(v, str) and v.strip().lower() == "human") for v in vals)
 
 
-def first_line(prompt):
-    """The first non-blank line of the prompt, stripped: the only part a grant stores."""
-    lines = (prompt or "").strip().splitlines()
-    return lines[0].strip() if lines else ""
+def stored_reply(prompt):
+    """The reply a grant stores: the whole prompt, stripped, newlines kept, capped at REPLY_CAP."""
+    return (prompt or "").strip()[:REPLY_CAP]
 
 
-def _affirm_first_line(prompt):
-    """True when the FIRST line is exactly an affirmative and the lines after it are long-form unrelated
-    text: at least MIN_REST_WORDS words (a short follow-up is the likeliest to qualify the yes), none of the
-    negation, conditional or _DENY words, no `?`, no `#N`. Same-line text stays refused."""
-    lines = (prompt or "").strip().splitlines()
-    if len(lines) < 2 or _TAIL_PUNCT.sub("", lines[0].strip()).lower() not in AFFIRMATIVES:
-        return False
-    rest = "\n".join(lines[1:])
-    return len(rest.split()) >= MIN_REST_WORDS and not (
-        _NEGATION.search(rest) or _CONDITIONAL.search(rest) or _DENY.search(rest) or "?" in rest
-        or re.search(r"#\d+", rest))
+def affirm_rest(prompt):
+    """The text after the leading affirmative, with leading punctuation and blanks removed ("" for a
+    bare yes), or None when the prompt does not start with an affirmative."""
+    p = (prompt or "").lstrip()
+    m = _AFFIRM_RE.match(p)
+    return p[m.end():].strip(" \t\r\n.!,;:") if m else None
 
 
 def classify(prompt):
@@ -615,7 +609,7 @@ def classify(prompt):
     m = _EXPLICIT.match(p)
     if m:
         return "explicit", int(m.group(1)), (m.group(2).lower() if m.group(2) else None)
-    if p.lower() in AFFIRMATIVES or _affirm_first_line(prompt):
+    if affirm_rest(prompt) is not None:
         return "affirm", None, None
     return None, None, None
 
@@ -721,10 +715,19 @@ def decide(payload, now, cfg=None, env=None, out=None):
         return refuse("repo_conflict", n)
     if out is not None:
         out["named"] = named
+        out["more"] = bool(kind == "affirm" and affirm_rest(prompt))
     if repo is None:
         refuse("repo_unresolved", n)
     return {"repo": repo, "pr": n, "ts": now,
-            "prompt": first_line(prompt), "session": session, "used": False}
+            "prompt": stored_reply(prompt), "session": session, "used": False}
+
+
+def more_context(grant):
+    """The hook output (a JSON line) telling the session a yes carried more text, else ''."""
+    text = ("Merge consent for #%s in %s recorded from your reply. The reply has more after the yes: "
+            "do what it asks and honor any condition before running wt merge; if it takes the yes back "
+            "or names a different PR, do not merge." % (grant["pr"], grant.get("repo") or "an unresolved repo"))
+    return json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": text}})
 
 
 def record_refusal(info, payload, now):
@@ -747,6 +750,8 @@ def main():
         if g:
             add_grant(g, now, bool(info.get("named")))
         record_refusal(info, payload, now)
+        if g and info.get("more"):
+            sys.stdout.write(more_context(g) + "\n")
     except Exception as exc:  # a crashing prompt hook disrupts the user
         sys.stderr.write("merge_consent: %s: %s\n" % (type(exc).__name__, exc))
     return 0
@@ -806,8 +811,10 @@ def selftest():
               and g["session"] == "s1", g)
         for word in ("Yes!", "y", "YEP.", "yeah", "ok", "go", "do it", "Merge it."):
             check("affirmative %r grants" % word, (prompt(word, session="s-" + word) or {}).get("pr") == 12)
-        check("not an affirmative: 'yes but wait' / 'maybe' / 'no'",
-              not any(prompt(w, session="s-x" + w) for w in ("yes but wait", "maybe", "no", "merge it now")))
+        check("not an affirmative: 'maybe' / 'no'",
+              not any(prompt(w, session="s-x" + w) for w in ("maybe", "no")))
+        check("leading affirmative grants even with a condition after it (the session honors the rest)",
+              all((prompt(w, session="s-y" + w) or {}).get("pr") == 12 for w in ("yes but wait", "merge it now")))
         transcript("Both ready. merge #12 or merge #13?")
         check("yes to a final question naming two PRs: nothing", prompt("yes", session="s2") is None)
         transcript("Everything is done. Want anything else?")
@@ -1324,18 +1331,6 @@ def selftest():
         check("F2 (control): origin.type human and source human grant",
               (pd("yes", "inj5", {"origin": {"kind": "human", "type": "human"}, "source": "human"}) or {}).get("pr") == 12)
 
-        # F1: a first-line yes followed by a retraction, condition or short follow-up
-        PAD = "thanks for the quick turnaround here, "
-        for i_, ph in enumerate(("nevermind", "nope", "nah, cancel that", "stop", "scratch that", "hang on",
-                                 "assuming Dana signed off", "as long as the tests pass", "provided the rebase is done",
-                                 "pending legal", "except the docs change", "cancelled", "hmm", "though", "however",
-                                 "rather not", "second thought", "undo it please", "revert that", "abort", "merge it",
-                                 "the PR is wrong", "never mind", "unless CI is red")):
-            check("F1: short %r after yes is refused" % ph, pd("yes\n" + ph, "f1s-%d" % i_) is None)
-            check("F1: long rest carrying %r after yes is refused" % ph, pd("yes\n" + PAD + ph, "f1l-%d" % i_) is None)
-        check("F1 (control): the same padding without a deny word grants",
-              (pd("yes\n" + PAD + "and see you next week", "f1c") or {}).get("pr") == 12)
-
         # 2. typed `merge #N in owner/repo` (#158)
         transcript("Reviewed.\n\nAnything else?")
         g_ = pd("merge #12 in Other-Owner/Other-Repo", "tr1")
@@ -1367,23 +1362,97 @@ def selftest():
         check("#158 (control): a PR URL for the typed repo grants",
               (pd("merge #12 in third/repo", "tr9") or {}).get("repo") == "third/repo")
 
-        # 3. an affirmative first line plus plain lines
+        # 3. the reply rule: the prompt STARTS with an affirmative, anything may follow; the whole reply is stored
         transcript("Approved. merge #12?")
-        g_ = pd("yes.\nok I want a standing rule to make feature branches for each change.", "fl0")
-        check("first line: `yes.` plus a plain instruction grants, and stores ONLY the first line",
-              g_ and g_["pr"] == 12 and g_["prompt"] == "yes.", g_)
-        check("first line: `Go!` plus a long plain line grants",
-              (pd("Go!\nthanks for the quick turnaround on all of this", "fl0b") or {}).get("pr") == 12)
-        check("first line: a short plain rest (under 6 words) is refused", pd("Go!\nthanks, carry on", "fl0c") is None)
-        for i_, txt in enumerate(("yes.\nbut fix the nit first", "yes\nafter CI", "yes\nonce #86 lands",
-                                  "yes\nis CI green?", "yes\nno wait", "yes, fold it", "yes and yes", "\\yes",
-                                  "yes\nunless it is red", "yes\nuntil then hold", "yes\nwhen it passes",
-                                  "yes\ninstead do #5", "yes\nactually skip it", "yes\nlater", "yes\nbefore lunch",
-                                  "yes\ndon't touch the tests", "no\nyes", "maybe\nyes", "yes please\nok")):
-            check("first line anti-population: %r grants nothing" % txt, pd(txt, "fl1-%d" % i_) is None)
 
+        def reply(text, session, **kw):
+            inf = {}
+            g_ = pd(text, session, info=inf, **kw)
+            return g_, inf
+
+        for i_, txt in enumerate(("yes, and do xyz", "Yes. Also bump the version", "ok go", "yes\nrun the tests first",
+                                  "Y! thanks", "do it, then update the docs", "Merge it.\nAnd tag the release.",
+                                  "yes.\nok I want a standing rule to make feature branches for each change.",
+                                  "yes but wait", "yes\nno wait", "yes\nis CI green?", "yes\nonce #86 lands",
+                                  # round-2 review phrasings: the session must read and honor them (the hook cannot)
+                                  "yes\nrun the full test suite again and then go ahead",
+                                  "yes\nso long as the tests pass on all three versions",
+                                  "yes\nI changed my mind please leave it alone for now",
+                                  "yes\noops wrong window, please ignore that and do nothing",
+                                  "yes\nlet me check with Dana and get back to you",
+                                  "yes\nnevermind", "yes\nnope", "yes\ncancel that", "yes\nassuming Dana signed off",
+                                  "yes\npending legal", "yes\nexcept the docs change", "yes\nhang on")):
+            g_, inf = reply(txt, "rp-%d" % i_)
+            check("reply: %r grants #12, stores the full reply and flags the extra text" % txt[:34],
+                  g_ and g_["pr"] == 12 and g_["prompt"] == txt.strip() and inf.get("more") is True, (g_, inf))
+        g_, inf = reply("yes", "rp-bare")
+        check("reply: a bare yes grants, stores `yes` and flags nothing", g_ and g_["prompt"] == "yes" and inf.get("more") is False, (g_, inf))
+        g_, inf = reply("Yep!!", "rp-bare2")
+        check("reply: punctuation alone after the yes is not extra text", g_ and inf.get("more") is False, (g_, inf))
+        long_ = "yes\n" + "\n".join("line %d of a long reply" % i_ for i_ in range(60))
+        g_, inf = reply(long_, "rp-long")
+        check("reply: the stored reply is capped at 500 characters and keeps its newlines",
+              g_ and len(g_["prompt"]) == REPLY_CAP and g_["prompt"].count("\n") > 5 and g_["prompt"] == long_.strip()[:REPLY_CAP], g_)
+        ctx_ = json.loads(more_context({"pr": 12, "repo": "example/proj"}))["hookSpecificOutput"]
+        check("reply: the context text and shape",
+              ctx_["hookEventName"] == "UserPromptSubmit" and ctx_["additionalContext"] == (
+                  "Merge consent for #12 in example/proj recorded from your reply. The reply has more after the yes: "
+                  "do what it asks and honor any condition before running wt merge; if it takes the yes back "
+                  "or names a different PR, do not merge."), ctx_)
+        for i_, txt in enumerate(("yesterday it merged", "no", "not yet", "nope, hold", "maybe", "y'all go", "yes-man",
+                                  "yes?", "ok?", "okay then", "goat", "yeses", "nope yes", "so yes", "  \n",
+                                  "yes <task-notification>x</task-notification>",
+                                  "yes\nAnother Claude session sent a message: build finished",
+                                  "yes\n[SYSTEM NOTIFICATION build done]", "yes <agent-message id=1>x</agent-message>")):
+            g_, inf = reply(txt, "rn-%d" % i_)
+            check("reply negative: %r grants nothing" % txt[:34], g_ is None, g_)
+        transcript("Nothing pending here, anything else?")
+        g_, inf = reply("yes, and update the docs", "rn-noask")
+        check("reply negative: a yes with no pending merge ask grants nothing", g_ is None, g_)
+        transcript("Approved. merge #12?")
         g_ = pd("merge #12\nand then rebase the rest", "st1")
         check("a multi-line `merge #12` prompt is not an explicit grant at all", g_ is None, g_)
+        g_, inf = reply("merge #12 in other-owner/other-repo", "rx1")
+        check("reply: the typed explicit path stores its line and flags nothing",
+              g_ and g_["repo"] == "other-owner/other-repo" and g_["prompt"] == "merge #12 in other-owner/other-repo"
+              and inf.get("more") is False, (g_, inf))
+        rollout(started, done("Approved. merge #12?"))
+        g_, inf = reply("yes, and run the docs build first", "rcx1", env_=cx)
+        check("reply: the Codex rollout path stores the full reply and flags it",
+              g_ and g_["pr"] == 12 and g_["prompt"] == "yes, and run the docs build first" and inf.get("more") is True, (g_, inf))
+        rollout(started, done("Approved. merge #12?"),
+                {"type": "event_msg", "payload": {"type": "user_message", "message": "no, rebase first"}})
+        check("reply: a Codex human message between the ask and the yes still voids a long yes",
+              reply("yes, and run the docs build first", "rcx2", env_=cx)[0] is None)
+        transcript("Approved. merge #12 in %s?" % OB)
+
+        def run_main(texts, session, gpath):
+            outs_ = []
+            for ptxt in texts:
+                pl = {"prompt": ptxt, "session_id": session, "cwd": repo, "transcript_path": tp}
+                r_ = subprocess.run([sys.executable, "-c",
+                                     "import sys; sys.path.insert(0, %r); import merge_consent as m; "
+                                     "m.GRANTS_PATH_OVERRIDE = %r; sys.exit(m.main() or 0)"
+                                     % (os.path.dirname(os.path.realpath(__file__)), gpath)],
+                                    input=json.dumps(pl), env=envm, capture_output=True, text=True)
+                outs_.append(r_)
+            return outs_
+
+        gm3 = os.path.join(T, "gm3", "grants.json")
+        os.makedirs(os.path.dirname(gm3))
+        o1_, o2_ = run_main(["hello", "yes, and bump the version first"], "m3", gm3)
+        ctx3_ = json.loads(o2_.stdout)["hookSpecificOutput"]["additionalContext"] if o2_.stdout.strip() else ""
+        check("main(): a yes with extra text prints exactly one additionalContext line naming the PR and repo",
+              o1_.stdout == "" and o2_.returncode == 0 and o2_.stderr == "" and o2_.stdout.count("\n") == 1
+              and "Merge consent for #12 in %s recorded from your reply." % OB in ctx3_, (o2_.stdout, o2_.stderr))
+        check("main(): the stored grant holds the full reply",
+              any(g_["prompt"] == "yes, and bump the version first"
+                                                     for g_ in _read(gm3)), _read(gm3))
+        gm4 = os.path.join(T, "gm4", "grants.json")
+        os.makedirs(os.path.dirname(gm4))
+        o1_, o2_ = run_main(["hello", "yes"], "m4", gm4)
+        check("main(): a bare yes prints nothing", o2_.returncode == 0 and o2_.stdout == "" and o2_.stderr == ""
+              and len(_read(gm4)) == 1, (o2_.stdout, o2_.stderr))
 
         # 5. reasons
         T0 = 20000.0
