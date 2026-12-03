@@ -397,19 +397,27 @@ home, and outside the state dir, which holds no memory.
   stays side-effect free). A recorded folder that still exists and holds content makes the opted-in
   scope `unmigrated` like a default old store, and the refusal and boot line pre-fill
   `--claude-store "<that folder>"`. With several such folders (or one plus the default Claude store)
-  the text lists them all and asks you to merge or pick one, since `migrate` takes one
-  `--claude-store`. A successful `migrate --claude-store PATH` marks the folder consumed, and a
-  consumed folder is never an old store again. An unreadable ledger fails closed (the scope reads
-  `unmigrated`, naming the file; fix or delete it). Limit: a custom `store` that no session-notes
-  session ever ran with is never recorded, so a scope opted in before this check existed, or whose
-  `store` was never used under session-notes, reads `shared` and a write before
-  `migrate --claude-store PATH` forks the store (recover it with `--include-existing`). In that state `codex_save.py commit` (queue kept,
+  the text lists them all and asks you to merge them into ONE folder and move the others away (so
+  they no longer hold memory files), then run the command with that folder filled in, since
+  `migrate` takes one `--claude-store`. `migrate` (and `plan`, which reads RED) of a scope refuses
+  with exit 2 and writes nothing whenever any old Claude store with content would be left behind:
+  every recorded folder and the default Claude store, except the one migrated (the
+  `--claude-store` passed, else the default store); the message lists each one. A successful
+  `migrate --claude-store PATH` marks the folder consumed, and a consumed folder is not an old
+  store while the shared store has its completed-migration record; if that record is gone (the
+  shared folder was deleted) the folder counts as an old store again, like a default one. An
+  unreadable ledger fails closed (the scope reads `unmigrated`, naming the file; fix or delete it),
+  except that on a scope whose migration record exists the record wins: `migrate` warns, naming
+  the file, and proceeds. In the unmigrated state `codex_save.py commit` (queue kept,
   exit 2) and `reflect_lock.py acquire` / `wait` (exit 4) refuse, naming the exact
   `shared_store.py migrate --scope NAME` command, so a write can never create the shared store
   ahead of its migration (which `migrate` would then refuse forever). The Claude boot hook
   (`launch_warning.py`) and both Codex start hooks add one line naming that command (after whatever the store holds), and
   `boot_budget.py check` reports an `unmigrated` finding in both agent modes (exit 1). Every other
-  state is silent, and a new user with no old content writes as before.
+  state is silent, and a new user with no old content writes as before. Limit: a custom `store`
+  that no session-notes session ever ran with is never recorded, so a scope opted in before this
+  check existed, or whose `store` was never used under session-notes, reads `shared` and a write
+  before `migrate --claude-store PATH` forks the store (recover it with `--include-existing`).
 - **Recovery and fresh stores.** "Old content" means files `migrate` would merge (a scope
   `manifest` file, dot entries and lock files do not count). The first writer to a shared scope
   with nothing to copy writes its `MIGRATED-FROM.txt` ("nothing to copy"), so a later stray write
