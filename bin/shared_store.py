@@ -401,7 +401,9 @@ def verify(cfg, scope, dest, labels=None, over=None, existing=None):
     stores = legacy_stores(cfg, scope, over)
     files = {a: _entries(stores[a], _skip_names(scope, stores[a]))[0] for a in HARNESSES}
     relabel = _relabel_map(files, labels)
-    got, _ = _entries(dest)
+    got, dprob = _entries(dest, (MIGRATION_MANIFEST,))
+    for pr in dprob:    # an unreadable or non-memory file in the shared store is never silently ignored
+        print("WARNING " + pr, file=sys.stderr)
     got = {n: t for n, t in got.items()}
     bad, expected_names = [], set()
     for name in sorted(set(files["claude"]) | set(files["codex"])):
@@ -562,7 +564,10 @@ def _do_migrate(cfg, scope, labels, over, budget_cfg=None, retry=None, include_e
                       % (", ".join(clash), dest, dest), file=sys.stderr)
             return 2
     elif has_content(dest):
-        if not scope.get("is_global") and _entries(dest)[0] != outputs:
+        dgot, dprob = _entries(dest, (MIGRATION_MANIFEST,))
+        for pr in dprob:
+            print("WARNING " + pr, file=sys.stderr)
+        if not scope.get("is_global") and dgot != outputs:
             print("shared_store: %s already has different content; refusing to overwrite it. If it was "
                   "written before the migration, fold it in with: %s (it never overwrites a file that "
                   "differs; it lists those)"
@@ -995,7 +1000,7 @@ def cmd_fold_late(args):
                       % (old, action, exc))
                 pending += 1
                 continue
-            print("folded %s: %s; the old copy moved to %s" % (name, action, keep))
+            print("folded %s: %s; the old copy moved to %s" % (name, action, moved))
         if copied:
             print("NOTE %s copied in without an index line: add a line for %s to the shared MEMORY.md."
                   % (", ".join(copied), "it" if len(copied) == 1 else "each"))

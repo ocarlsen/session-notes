@@ -64,9 +64,9 @@ asking for approval on every write.
    `--base`, index lines as they were (the `line` field of the kept JSON, with `--pin` if `pin` is
    true; held index items have no `content`). Restaging only the failed file would leave a note with
    no index line. Then commit again. A later commit never applies held changes by itself.
-   Staging the same `--file` again before you commit replaces the queued copy in place (same position,
-   so its index line still follows it): to revise a note you have not committed yet, restage it with
-   the same `--base` and commit once. After a commit you must re-hash first.
+   Staging the same `--file` (or the same store's `--resume`) again before you commit replaces the queued
+   copy in place (same position, so its index line still follows it): to revise a note or RESUME you
+   have not committed yet, restage it with the same `--base` and commit once. After a commit you must re-hash first.
 
 ## Reporting a refresh
 
