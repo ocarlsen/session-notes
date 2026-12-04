@@ -62,6 +62,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import unicodedata
@@ -301,7 +302,7 @@ def tree_dirty(tree, untracked):
 UNMERGED = ("DD", "AU", "UD", "UA", "DU", "AA", "UU")
 
 
-def paths_would_lose(tree, operands, conflict, index_sourced=False):
+def paths_would_lose(tree, operands, conflict, index_sourced=False, strict=False):
     """The ONE predicate for path-form checkout/restore: run `git status` once over the
     operands (git does the glob, directory and `.` matching) and refuse unless it is safe.
     `index_sourced` is a form that copies from the INDEX (`git checkout -- p`, `git restore p`,
@@ -309,6 +310,8 @@ def paths_would_lose(tree, operands, conflict, index_sourced=False):
     and not in the index, so a staged-only line (`M `) and a work-tree deletion (` D`) lose
     nothing. Any other form (a commit source, `restore --staged --worktree`) rewrites the index
     too, so every line counts.
+    `strict` (-m, --merge, --conflict=<style>: they recreate the conflict for every matching path,
+    even a resolved and staged one) keeps the older rule: safe only if every line is unmerged.
     Plain: safe only if git succeeded and printed no losing line. Conflict resolution (--ours,
     --theirs, --merge): safe only if git succeeded, printed at least one unmerged line, and every
     other line loses nothing. A git error or timeout is never safe. Not a repo = safe (git
@@ -324,6 +327,8 @@ def paths_would_lose(tree, operands, conflict, index_sourced=False):
         return True
     lines = [ln for ln in r.stdout.splitlines() if ln.strip()]
     quiet = (" ", "D") if (index_sourced or conflict) else ()
+    if strict:  # -m/--merge/--conflict: every matching line must be unmerged
+        return not (lines and all(ln[:2] in UNMERGED for ln in lines))
 
     def loses(ln):
         if conflict and ln[:2] in UNMERGED:
@@ -649,15 +654,32 @@ def _flags(args):
     return longs, shorts, pos, dd
 
 
+def _has_short(args, letter):
+    """True when a real `-<letter>` flag is present: alone or in a cluster of single-letter flags
+    with no attached value (`-s<rev>`, `-smain` carry a value, so their letters are not flags)."""
+    for t in args:
+        if t == "--":
+            return False
+        if t.startswith("-") and not t.startswith("--") and len(t) > 1:
+            for c in t[1:]:
+                if c == letter:
+                    return True
+                if c == "s":
+                    break  # `-s<rev>`: the rest of the token is the value
+    return False
+
+
 def _is_commit(d, tok):
     return _git(d, "rev-parse", "--verify", "-q", tok + "^{commit}").returncode == 0
 
 
 def _checkout_operands(d, args):
-    """(pathspec operands, names a source commit) of `git checkout`: everything after `--`, plus
-    bare operands before it that are not a commit-ish (one that is, is the source the paths are
-    taken from). The values of -b/-B/--orphan are names, not paths."""
+    """(pathspec operands, names a source) of `git checkout`. With `--`, everything after it is a
+    path and every bare operand before it is a source, whether or not the guard can resolve it
+    (`$BASE`, an unknown ref, `HEAD^{tree}`). Without `--`, a bare operand that is a commit-ish is
+    the source and any other is a path. The values of -b/-B/--orphan are names, not paths."""
     ops, skip, dd, source = [], False, False, False
+    has_dd = "--" in args
     for t in args:
         if skip:
             skip = False
@@ -669,7 +691,7 @@ def _checkout_operands(d, args):
             skip = True
         elif t.startswith("-") and len(t) > 1:
             continue
-        elif _is_commit(d, t):
+        elif has_dd or _is_commit(d, t):
             source = True
         else:
             ops.append(t)
@@ -700,8 +722,11 @@ def git_verdict(sub, args, tree):
     longs, shorts, pos, dd = _flags(args)
     d = _nearest_dir(tree)
     if sub in ("checkout", "restore"):
-        conflict = bool(longs & {"--ours", "--theirs", "--merge", "--conflict"}) or (
-            sub == "checkout" and "m" in shorts) or (sub == "restore" and "m" in shorts)
+        # --ours/--theirs leave a stage-0 path alone; -m/--merge/--conflict recreate the conflict
+        # for EVERY matching path, even a resolved and staged one.
+        side = bool(longs & {"--ours", "--theirs"})
+        recreate = bool(longs & {"--merge", "--conflict"}) or _has_short(args, "m")
+        conflict = side or recreate
         if sub == "checkout":
             ops, source = _checkout_operands(d, args)
             index_sourced = not source
@@ -721,7 +746,8 @@ def git_verdict(sub, args, tree):
         if "--pathspec-from-file" in longs or any("$" in t or "`" in t for t in tail):
             ops = [":/"]  # the whole repository, whatever the cwd
         if ops and conflict:
-            return "git %s (paths)" % sub if paths_would_lose(d, ops, True, True) else None
+            return "git %s (paths)" % sub if paths_would_lose(
+                d, ops, True, True, strict=recreate and not side) else None
         if sub == "checkout" and ("--force" in longs or "f" in shorts):
             return "git checkout -f" if tree_dirty(d, False) else None
         if ops:
@@ -1087,14 +1113,35 @@ def _subst_vars(argv, known):
 
 def _patch_file_paths(path, cwd, limit=4 << 20):
     """The target paths named in a patch file given on stdin (`apply_patch < file`); [] when it
-    cannot be read."""
+    does not exist or cannot be opened. None when it cannot be judged safely: not a regular file
+    (a FIFO or device would block or never end) or longer than `limit` (it would be cut short)."""
     p = os.path.expanduser(path)
     p = p if os.path.isabs(p) else os.path.join(cwd, p)
+    fd = None
     try:
-        with open(p, "r", errors="replace") as fh:
-            return patch_paths(fh.read(limit))
+        fd = os.open(p, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
+            return None
+        with os.fdopen(fd, "r", errors="replace") as fh:
+            fd = None
+            text = fh.read(limit + 1)
+        return None if len(text) > limit else patch_paths(text)
     except OSError:
         return []
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _unjudged_patch_msg(path, d, cfg):
+    """Refusal for a patch file that cannot be read safely, when `d` is in a guarded checkout."""
+    info = repo_info(d)
+    if not info or cfg is None or repo_exempt(cfg, info[0]) or guarded_branch(*info) is None:
+        return None
+    return ("checkout_guard: %s is not a regular file within the read limit, so the files an "
+            "apply_patch would edit cannot be judged in %s: write the patch to a regular file "
+            "or run it in a worktree (%s new <name>)." % (path, info[0], wt_command()))
 
 
 def _recursive_rm(args):
@@ -1224,7 +1271,13 @@ def check_command(cmd, cwd, cfg, protected, depth=0, base_cwd=None, reliable=Tru
             pp = patch_paths(cmd)
             for d in _dirs(cwd, base_cwd, reliable, chdir):
                 for f in [w for op, w in ins if op == "<"]:  # `apply_patch < file`: read its paths
-                    pp = pp + _patch_file_paths(f, d)
+                    got = _patch_file_paths(f, d)
+                    if got is None:
+                        r = _unjudged_patch_msg(f, d, cfg)
+                        if r:
+                            return r
+                        got = []
+                    pp = pp + got
             for d in _dirs(cwd, base_cwd, reliable, chdir):
                 for p in pp:
                     if is_protected(p, d, protected):
@@ -2618,8 +2671,6 @@ def selftest():
 
         # #52 / #61: a conflict resolution is allowed when every path whose work tree differs from
         # the index is unmerged. A staged-only path (`M `, a clean merge result) loses nothing.
-        mrg = mkmerge("mrg", ("a.txt", "b.txt", "c.txt"), ("a.txt",))
-        sh(mrg, "git", "checkout", "-q", "other", "--", "b.txt")  # not used: keep tree as merged
         mrg = mkrepo("mrg2", ("a.txt", "b.txt", "c.txt"))
         sh(mrg, "git", "checkout", "-q", "-b", "other")
         touch(mrg, "a.txt", "theirs\n")
@@ -2668,6 +2719,32 @@ def selftest():
         r = bash("git checkout -- a.txt", dirty_repo)
         check("M refusal outside a merge still offers the WIP commit",
               refused(r) and "WIP commit is fine" in r.stderr and "in progress" not in r.stderr, r.stderr)
+        # #145 review round 1 B2: -m/--merge/--conflict recreate the conflict for EVERY matching
+        # path, so a resolved and staged path (`M `) in the pathspec is lost; only --ours/--theirs
+        # may ignore it. N4: `-smain` is a source, not -m.
+        for cmd in ("git checkout -m .", "git checkout --merge -- .", "git checkout --conflict=diff3 .",
+                    "git restore -m .", "git checkout -m a.txt b.txt", "git restore --merge .",
+                    "git restore -m a.txt b.txt"):
+            check("B2 refuse (mid-merge, resolved staged path matched): " + cmd,
+                  refused(bash(cmd, mrg)), cmd)
+        check("B2 pass (control): git checkout --theirs .", passed(bash("git checkout --theirs .", mrg)))
+        check("N4 refuse: git restore -smain a.txt is a source form, not -m",
+              refused(bash("git restore -smain a.txt", mrg)))
+        check("N4 refuse: git restore --source=main a.txt", refused(bash("git restore --source=main a.txt", mrg)))
+        check("N4 unit: -smain is not -m", not _has_short(["-smain", "a.txt"], "m"))
+        check("N4 unit: -m, -fm and -Wm are -m", all(_has_short([t, "a.txt"], "m") for t in ("-m", "-fm", "-Wm")))
+        check("N4 unit: a letter after -- is a path", not _has_short(["--", "-m"], "m"))
+        # B1: with `--`, every operand before it is a source, resolvable or not
+        b1 = mkrepo("b1", ("a.txt", "b.txt"))
+        touch(b1, "a.txt", "staged\n")
+        sh(b1, "git", "add", "a.txt")                          # M  a.txt (staged only)
+        for cmd in ('git checkout "$BASE" -- a.txt', "git checkout $BASE -- a.txt",
+                    'git checkout "$(git merge-base HEAD main)" -- a.txt', "git checkout nosuchref -- a.txt",
+                    "git checkout HEAD^{tree} -- a.txt", "git checkout HEAD: -- a.txt",
+                    "git checkout HEAD -- a.txt", "git restore -s nosuchref a.txt"):
+            check("B1 refuse (staged-only path, source before --): " + cmd, refused(bash(cmd, b1)), cmd)
+        for cmd in ("git checkout -- a.txt", "git checkout a.txt", "git restore a.txt"):
+            check("B1 pass (control, index-sourced): " + cmd, passed(bash(cmd, b1)), cmd)
         # a rebase in progress counts too
         rbs = mkrepo("rbs", ("a.txt", "b.txt"))
         sh(rbs, "git", "checkout", "-q", "-b", "other")
@@ -2802,6 +2879,26 @@ def selftest():
             check("H pass: " + cmd, passed(bash(cmd, sw3)), cmd)
         check("H pass (linked worktree): apply_patch < upd.patch",
               passed(bash("apply_patch < " + pf, sw3_wt)))
+        # #145 review round 1: a patch file that is not a regular file (FIFO) or exceeds the read
+        # limit is not judged by reading it; in a guarded checkout it is refused, never blocked on.
+        pfifo = os.path.join(tmp, "fifo.patch")
+        os.mkfifo(pfifo)
+        r = bash("apply_patch < " + pfifo, sw3)
+        check("P refuse (patch input is a FIFO, no writer; must not block)",
+              refused(r) and "regular file" in r.stderr, r.stderr)
+        check("P pass (FIFO patch input outside a guarded checkout)",
+              passed(bash("apply_patch < " + pfifo, nongit)))
+        pbig = os.path.join(tmp, "big.patch")
+        with open(pbig, "w") as fh:
+            fh.write("*** Begin Patch\n" + "# pad\n" * (1 << 20) + "*** Update File: README.md\n"
+                     "@@\n-x\n+y\n*** End Patch\n")
+        r = bash("apply_patch < " + pbig, sw3)
+        check("P refuse (oversized patch file is not silently truncated)",
+              refused(r) and "regular file" in r.stderr, r.stderr)
+        check("P unit: oversized file is unreadable (None)", _patch_file_paths(pbig, tmp) is None)
+        check("P unit: FIFO is unreadable (None)", _patch_file_paths(pfifo, tmp) is None)
+        check("P unit: missing file is [] and a normal one is read",
+              _patch_file_paths("/nonexistent/x.patch", tmp) == [] and _patch_file_paths(pf, tmp) == ["README.md"])
 
         # #87: `cp -r src/ dest` copies the CONTENTS of src on BSD cp
         pay = os.path.join(tmp, "payload")

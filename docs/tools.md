@@ -337,11 +337,15 @@ no line that loses work. A form that copies from the INDEX (`git checkout -- p`,
 `git restore p`) loses only work-tree changes that are not in the index, so a staged-only path
 (`M `) and a path deleted in the work tree (` D`) pass; a form with a commit source
 (`git checkout HEAD -- p`, `git restore --source=X`, `git restore --staged --worktree`) rewrites
-the index too, so every status line counts. Conflict resolution (`--ours`, `--theirs`, `--merge`,
-`--conflict=<style>`, and `-m` for checkout and restore) is allowed only if git succeeded, printed
+the index too, so every status line counts. Conflict resolution with `--ours` or `--theirs` is allowed only if git succeeded, printed
 at least one unmerged line (`UU`, `AA`, `DD`, `AU`, `UA`, `DU`, `UD`), and every other line has
 its work tree equal to the index (a clean merge result such as `M ` is fine), so a pathspec that
-also matches a merely modified path (` M`, or `MM`) is refused. An operand the guard cannot read
+also matches a merely modified path (` M`, or `MM`) is refused. `--merge`, `--conflict=<style>`
+and `-m` (checkout and restore) recreate the conflict for every matching path, even one already
+resolved and staged, so they are allowed only if every matching line is unmerged. With `--` in
+`git checkout`, every operand before it is a source, whether or not it resolves to a commit
+(`$BASE`, an unknown ref, `HEAD^{tree}`), so the form rewrites the index and every status line
+counts. An operand the guard cannot read
 (`$VAR`, `$(...)`, a backtick, or `--pathspec-from-file`) judges the whole repository under the
 same predicate; a bare `git checkout $BRANCH` (no `--`) is still read as a branch switch. A
 refusal while a merge, rebase, cherry-pick or revert is in progress does not offer a WIP commit
@@ -391,11 +395,11 @@ plain earlier assignment (`ap=$(echo rm); $ap README.md`), and a `cd` that never
 (`false && cd x; rm README.md`): the guard follows the first literal `cd` it reads. Followed:
 `$'...'` quoting, plain `name=value` assignments used as `$name` or `${name}` (a command word
 or an operand), a substitution inside a double-quoted word (`"$(gh pr merge 3)"`), and
-`apply_patch < file` (the patch file is read). `cp -r src/ dest` is judged as copying the
+`apply_patch < file` (the patch file is read; one that is not a regular file, such as a FIFO, or is longer than the 4 MiB read limit cannot be judged, so it is refused inside a guarded checkout). `cp -r src/ dest` is judged as copying the
 CONTENTS of `src` (BSD behaviour) as well as `dest/src`. `git config core.ignorecase` is read
 as git reads a boolean (`true`, `yes`, `on`, a nonzero number, a bare key). Removing or moving a checkout's top-level
 directory (an `rm` operand or an `mv` source, as in `rm -rf <clone>`) is allowed; as any other
-write target (`cp -R <dir>/. .`) it is judged as before; naming or globbing files inside it is still judged. A
+write target (`cp -R <dir>/. .`) it is judged by the contents of the source; naming or globbing files inside it is still judged. A
 refusal for a relative path that was judged from the payload directory because a `cd` could not
 be followed says so; give an absolute path or run the `cd` as its own tool call.
 
