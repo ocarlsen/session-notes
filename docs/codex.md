@@ -108,8 +108,9 @@ It asks `[y/N]` before each step:
    install so an older install gets the newer sections too. It holds
    [`AGENTS.snippet.md`](../AGENTS.snippet.md) (only `$reflect` writes the store;
    without it a "remember this" turn makes Codex write memory files by hand before
-   any skill loads), the standing rules `rules/core.md` and
-   `rules/review-contract.md`, and an optional private addendum (config key
+   any skill loads), the standing rules `rules/core.md`
+   (plus `rules/workflow.md` and `rules/review-contract.md` when `[workflow] enabled` is
+   true), and an optional private addendum (config key
    `rules.local`). The same step sets a default model and effort in `config.toml`
    only where unset, and offers `build` and `review` profiles (`codex -p build`).
 6. Add two lines to `~/.codex/rules/default.rules` that approve exactly one
@@ -278,6 +279,47 @@ prefix_rule(pattern=["tmux", ["list-sessions","list-panes","display-message"]], 
 prefix_rule(pattern=["tmux", "capture-pane", "-p"], decision="allow")
 prefix_rule(pattern=["python3", "<bin>/session_bus.py", ["inbox","peers"]], decision="allow")
 ```
+
+The marked block that `environment_render.py apply --target codex` writes allows exactly this:
+
+- `python3 <bin>/session_bus.py send ...` (the send rule above).
+- Only on opt-in: `python3 <repo root>/bin/make_check.py`. The rule names a fixed wrapper, not
+  `make`: the wrapper refuses every argument (exit 2) and runs only `make -C <repo root> check`,
+  so trailing arguments cannot pick another target. It is opt-in because it runs the checked-out
+  code unsandboxed with no prompt: whatever is checked out in this repo, including a PR head you
+  detached to for a review, runs its tests and leak scan with your full access. It also means
+  any edit a Codex session makes in this checkout (to the `Makefile`, a test, a `bin/` script),
+  which its sandbox allows, then runs unsandboxed without a prompt: opting in removes the sandbox
+  for Codex sessions rooted in this checkout. The `session_bus.py send` rule has the same
+  property for `bin/session_bus.py` and what it imports. Leave it off unless that trade is worth
+  one fewer approval per review.
+  `apply --target codex` asks a y/N question (default no) in a terminal when the block has no such
+  rule; `--make-check yes` adds it and `--make-check no` removes it. Without a terminal and
+  without `--yes` or a flag, an existing choice is kept and nothing is asked; with `--yes` and no
+  flag, an existing choice is kept and a first apply means no. If the installed line names a
+  different checkout than the one applying, `apply` says it drops that line when it writes. The
+  choice lives in the installed block (no config key), so `apply`, `diff`, `check` and the
+  nightly check treat the line as wanted when present and never report drift over it.
+
+Deliberately NOT allowed: `gh`, `git`, and `review.py prepare` or `post`. A prefix rule admits
+any trailing arguments, an allowed command runs outside the sandbox with no prompt, and it runs
+in a working directory the caller picks. `review.py prepare` runs `git fetch` in the current
+repo, and `gh` also runs git there, so that repo's own `.git/config` (for example
+`remote.origin.uploadpack`) can make an allowed command run any program. `git` takes
+`--upload-pack=<cmd>` itself. `review.py post` publishes a comment, so a human approval stays in
+the loop.
+
+A Codex `$review` asks for approval on these, measured in a live run (Codex 0.172, 2026-12-04):
+
+- `make_check.py`, unless you opted in. It first runs inside the sandbox and fails there,
+  because a self-test opens a loopback socket the sandbox refuses; Codex then asks to rerun it
+  outside.
+- `review.py prepare`, which needs the network to fetch the PR (the `gh` reads run inside it,
+  so they do not prompt on their own).
+- `review.py post`, which publishes the verdict.
+
+The reviewer sub-agent runs without a prompt. Answer `y` (Yes, proceed) on each, never `p`:
+`p` saves a rule that allows that command prefix with any trailing arguments from then on.
 
 ## Auto-review
 

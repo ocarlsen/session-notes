@@ -11,7 +11,8 @@ across every new/changed line) for a broader pass:
 
   - An index is a MEMORY.md made of `- [Title](file.md) - hook` lines (an em dash in
     place of the hyphen separator is accepted too). The hook is the text after it.
-  - CAP: 110 chars for a `feedback_*.md` target, 80 chars for anything else.
+  - CAP: max hook chars, `[memory] index_feedback_cap` (default 110) for a `feedback_*.md`
+    target, `index_other_cap` (default 80) for anything else.
   - Only a NEW or CHANGED line is checked. `lint_hooks()`/`lint()` need a BASELINE (the
     pre-write snapshot) to know which lines are pre-existing: pass `--baseline <path>`
     explicitly, or let it default to `git show HEAD:<path>` when the index lives inside
@@ -41,9 +42,6 @@ BIN = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, BIN)
 import boot_budget  # noqa: E402
 import notes_config  # noqa: E402
-
-FEEDBACK_CAP = 110
-OTHER_CAP = 80
 
 # `- [Title](file.md) - hook text`. Same `](...)` anchor as memory_hygiene_canary's
 # INDEX_LINK_RE (prose parentheticals like "(see foo.md)" never match), plus the
@@ -110,9 +108,13 @@ def parse_index(text):
     return {t: (line, hook) for t, line, hook in parse_index_lines(text)}
 
 
-def cap_for(target):
+def cap_for(target, cfg=None):
+    """The hook-length cap for an index target, from [memory] in the config (a bad
+    config exits loudly, never falls back to the defaults)."""
+    cfg = cfg or _load_config_or_exit()
     name = os.path.basename(target)
-    return FEEDBACK_CAP if name.startswith("feedback_") else OTHER_CAP
+    key = "index_feedback_cap" if name.startswith("feedback_") else "index_other_cap"
+    return cfg["memory"][key]
 
 
 def check_line(line):
@@ -294,8 +296,13 @@ def selftest():
             ok = False
         print(f"  [{status}] {msg}")
 
+    saved_cfg_env = os.environ.get("SESSION_NOTES_CONFIG")
     with tempfile.TemporaryDirectory() as d:
         d = Path(d)
+        # Hermetic: pin the process config to an empty file, so the default caps apply
+        # whatever the caller's own config says.
+        (d / "pinned-empty.toml").write_text("")
+        os.environ["SESSION_NOTES_CONFIG"] = str(d / "pinned-empty.toml")
 
         # --- Cap classification: feedback_ (110) vs other (80), via check_line() ---
         short_feedback_hook = "x" * 110
@@ -473,6 +480,28 @@ def selftest():
                 rc_missing = "traceback"
         check(rc_missing == 2, "a missing index file is refused (rc 2), not a traceback")
 
+        # --- [memory] caps come from the config; defaults equal the old constants ---
+        cap_cfg = d / "caps.toml"
+        cap_cfg.write_text("[memory]\nindex_feedback_cap = 10\nindex_other_cap = 20\n")
+        saved_env = os.environ.get("SESSION_NOTES_CONFIG")
+        try:
+            (d / "empty.toml").write_text("")
+            os.environ["SESSION_NOTES_CONFIG"] = str(d / "empty.toml")
+            check(cap_for("feedback_x.md") == 110 and cap_for("reference_x.md") == 80,
+                  "caps default to 110 (feedback) and 80 (other)")
+            os.environ["SESSION_NOTES_CONFIG"] = str(cap_cfg)
+            check(cap_for("feedback_x.md") == 10 and cap_for("reference_x.md") == 20,
+                  "[memory] index_feedback_cap / index_other_cap override the caps")
+            r11 = check_line("- [F](feedback_x.md) - " + "x" * 11)
+            r10 = check_line("- [F](feedback_x.md) - " + "x" * 10)
+            check(not r11["ok"] and r11["cap"] == 10 and r10["ok"],
+                  "check_line enforces the configured cap exactly at the boundary")
+        finally:
+            if saved_env is None:
+                os.environ.pop("SESSION_NOTES_CONFIG", None)
+            else:
+                os.environ["SESSION_NOTES_CONFIG"] = saved_env
+
         bad_cfg = d / "bad.toml"
         bad_cfg.write_text("this is not toml\n")
         saved_env = os.environ.get("SESSION_NOTES_CONFIG")
@@ -492,6 +521,10 @@ def selftest():
                 os.environ["SESSION_NOTES_CONFIG"] = saved_env
         check(outcome == "exit", "a bad config is a clean sys.exit(message), not a traceback")
 
+    if saved_cfg_env is None:
+        os.environ.pop("SESSION_NOTES_CONFIG", None)
+    else:
+        os.environ["SESSION_NOTES_CONFIG"] = saved_cfg_env
     print("\nSELFTEST:", "PASS" if ok else "FAIL")
     return 0 if ok else 1
 

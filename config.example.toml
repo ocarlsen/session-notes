@@ -111,6 +111,16 @@ public_repos = []
 size_cap_kb = 1024
 # Private terms for public repos, in the format tests/leak_scan.py documents.
 leak_terms = "~/.config/session-notes/leak-terms.txt"
+# Install the pre-commit hook when `wt new` cuts a worktree. false (default) = `wt new` installs
+# nothing and prints how to enable it; `wt.py install-hooks` installs it explicitly either way.
+pre_commit = false
+
+[memory]
+# bin/memory_index_lint.py: caps on a MEMORY.md index line. Positive integers, in characters:
+# the longest allowed hook (the text after the separator) for a feedback_*.md entry, and for
+# every other entry.
+index_feedback_cap = 110
+index_other_cap = 80
 
 [checkout_guard]
 # hooks/checkout_guard.py: a PreToolUse guard that refuses edits to tracked files in a repo's
@@ -126,6 +136,40 @@ exempt_paths = []
 # Extra fnmatch globs for files test_edit_check.py treats as tests, fixtures or guards, in
 # addition to its built-in path rules (tests/, test_*.py, fixtures/, evals/, canary and leak files).
 test_globs = []
+# A PR with this many changed code lines or more (or any risky path) gets the large reviewer tier;
+# review.py prepare picks the tier and prints its model and effort (see [models.*] below).
+large_min_lines = 80
+# A fix round of a large PR (the newest prior verdict of yours is CHANGES) drops to the small tier when
+# the code changed since that head is under large_min_lines and touches no risky path. false = off.
+rereview_downgrade = true
+# DEPRECATED (one release): a non-empty value overrides the model of models.claude.reviewer_large
+# (`model`) or models.codex.reviewer_large (`codex_model`). Set the model there instead.
+model = ""
+codex_model = ""
+
+# Models and effort per role, per agent. Every key below is optional; these are the defaults.
+# Effort is one of low, medium, high, xhigh. `bin/review.py prepare` chooses the reviewer tier from
+# the PR's file list: docs (all prose), small (code under large_min_lines, no risky path), large
+# (bigger, or any risky path: hooks, guards, install.sh, wt.py, review.py, rules, state paths).
+#   [models.claude.session]         model = "opus"           effort = "medium"
+#   [models.claude.builder]         model = "sonnet"         effort = "medium"
+#   [models.claude.reviewer_docs]   model = "sonnet"         effort = "medium"
+#   [models.claude.reviewer_small]  model = "opus"           effort = "medium"
+#   [models.claude.reviewer_large]  model = "fable"          effort = "medium"
+#   [models.codex.session]          model = "gpt-6.2-astra"  effort = "medium"
+#   [models.codex.builder]          model = "gpt-6.2-sol"    effort = "medium"
+#   [models.codex.reviewer_docs]    model = "gpt-6.2-sol"    effort = "medium"
+#   [models.codex.reviewer_small]   model = "gpt-6.2-astra"  effort = "medium"
+#   [models.codex.reviewer_large]   model = "gpt-6.2-astra"  effort = "medium"
+# Example override (uncomment, one table per role):
+# [models.claude.reviewer_large]
+# model = "fable"
+# effort = "high"
+
+[workflow]
+# The opt-in workflow pack: rules/workflow.md (check the premise, a worktree and a PR for every
+# change, review) and rules/review-contract.md. false = only rules/core.md loads as always-on rules.
+enabled = false
 
 [live]
 # bin/live.py: one machine-wide rolling file of what just happened across scopes, read

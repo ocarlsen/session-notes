@@ -52,6 +52,11 @@ if out=$(python3 "$ROOT/tests/test_install_codex.py" 2>&1); then
 else
   echo "FAIL tests/test_install_codex.py"; echo "$out" | grep -v '^ok' | sed 's/^/    /'; fail=1
 fi
+if out=$(python3 "$ROOT/skills/find-session/test_find_session.py" 2>&1); then
+  echo "PASS skills/find-session/test_find_session.py"
+else
+  echo "FAIL skills/find-session/test_find_session.py"; echo "$out" | tail -20 | sed 's/^/    /'; fail=1
+fi
 if out=$(python3 "$ROOT/tests/test_state_home.py" 2>&1); then
   echo "PASS tests/test_state_home.py"
 else
@@ -96,7 +101,7 @@ fi
 # The consent hook in every LIVE session writes seen/<session uuid> on that
 # session's first prompt, so a marker named like a real session id (and the
 # seen directory's own mtime) is not a leak; any other name there still is. The same hook rewrites
-# grants.json (and its .lock / .<pid>.tmp siblings) when the human answers a merge question, so those
+# grants.json and refusals.json (and their .lock / .<pid>.tmp siblings) when the human answers a merge question, so those
 # names are skipped here and grants.json is judged by content instead (tests/consent_guard.py, #166):
 # only grants from a session that had already prompted at run start may be new or changed.
 # Known limit: a forged grant reusing a real snapshotted session id looks like that session's own.

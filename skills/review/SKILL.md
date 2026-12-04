@@ -28,7 +28,10 @@ merges. Do not start a review with failing checks.
 python3 $SESSION_NOTES/bin/review.py prepare <PR>
 ```
 
-It prints the prompt path, the head sha and the review round. The prompt has the test-edit check
+Its first output line is `reviewer: tier=<docs|small|large> model=<m> effort=<e> (agent=<a>)`,
+followed by `reason: ...`: `prepare` picked the reviewer tier from the PR's file list and the
+`[models]` config. Use exactly that model and effort in Step 3; do not choose a reviewer yourself.
+It then prints the prompt path, the head sha and the review round. The prompt has the test-edit check
 output first, then the contract, the reviewer's instructions, the PR title and body as the spec,
 the repo path and sha, and the diff.
 
@@ -45,10 +48,17 @@ round. `post CHANGES` prints the same stop line when it brings the CHANGES count
 
 ## Step 3: spawn the reviewer
 
-Use the Agent tool with the reviewer model from the rules model map (`rules/core.md`: Fable) and
-`effort` set explicitly to `high` on the call. The prompt is one instruction: read the whole
+Use the Agent tool with `model` and `effort` set explicitly to the `model=` and `effort=` values
+of the `reviewer:` line `prepare` printed (never a model of your own choosing, never the default
+effort). The prompt is one instruction: read the whole
 prompt file, giving its path (real prompts are too large to paste), and follow it. Add nothing
 else: no summary of the change, no "this looks done", no builder transcript.
+
+If spawning the reviewer fails because its model is unavailable (a usage cap), rerun
+`review.py prepare <PR> --unavailable <model>` (repeat the flag for each unavailable model) and
+spawn what it prints now: it steps the tier down large -> small -> docs to the first model not
+listed and says so on the `reason:` line. Never pick a model by hand. If it refuses because no
+model is left, stop and report that to the user.
 
 ## Step 4: post exactly what the reviewer returned
 
@@ -59,6 +69,9 @@ Write the reviewer's reply, verbatim, to a file. Its last line is `VERDICT: APPR
 python3 $SESSION_NOTES/bin/review.py post <PR> <APPROVE|CHANGES> --body-file <file>
 ```
 
+`post` adds the first findings line `Reviewer: tier=<t> model=<m> effort=<e>` (plus
+` (fallback: <m> unavailable)` after a fallback) from the prepare step's meta.json (leave the reviewer's own text and its final `VERDICT:` line untouched). The
+comment's first line, `Review verdict: ...`, is written by `post` and never changes.
 Post only the verdict the reviewer returned, never one of your own. `post` refuses when the PR head
 moved since `prepare` (run `prepare` again and review the new head), when `prepare` was never run,
 when the body is empty, or when the body's final line disagrees with the verdict. Add `--dry-run`
@@ -74,8 +87,7 @@ fix: checks, rebase, push, then back to Step 2 (the new head needs a fresh verdi
 
 `wt merge` reads the verdict: it merges only when the newest verdict by the configured account is
 APPROVE at the PR's current head sha, no CI check is failing or pending, and the user said yes to
-this merge. End your reply with a final sentence that is the ask, naming exactly one PR, `merge #N?` (write
-`merge #N in owner/repo?` whenever the session's folder is not a checkout of the PR's repo, or the
-yes is refused for naming no repository or another one), then wait: the user
-answers yes (or types `merge #N`) and only then do you run `wt merge`. Never run it on the
+this merge. End your reply with a final sentence that is the ask, naming exactly one PR and its repo,
+`merge #N in owner/repo?` (always name the repo), then wait: the user
+answers yes (or types `merge #N in owner/repo`) and only then do you run `wt merge`. Never run it on the
 strength of the APPROVE alone, and never post or edit the grant yourself (the file is protected).

@@ -89,18 +89,19 @@ fixed line (never the message) into its empty input box. Codex panes started wit
 | Piece | Files | What it does |
 | --- | --- | --- |
 | Config | `bin/notes_config.py`, `config.example.toml` | One TOML file for paths, scopes, boot budgets and time zone. No hardcoded directories. |
-| Scoped memory | `skills/reflect`, `skills/rnr`, `skills/refresh`, `skills/find-session`; `bin/reflect_lock.py`, `append_memory_index.py`, `memory_index_lint.py`, `boot_budget.py`, `memory_hygiene_canary.py` | Write, reload and check memory stores. A lock serializes concurrent reflects; the index writer refuses over-long lines; the budget and canary report drift. |
+| Scoped memory | `skills/reflect`, `skills/rnr`, `skills/refresh`, `skills/find-session`; `bin/reflect_lock.py`, `append_memory_index.py`, `memory_index_lint.py`, `boot_budget.py`, `memory_hygiene_canary.py` | Write, reload and check memory stores. A lock serializes concurrent reflects; the index writer refuses over-long lines (caps `[memory] index_feedback_cap` 110 and `index_other_cap` 80); the budget and canary report drift. |
 | Skill feedback | `bin/skill_feedback.py`; a ledger `<claude_home>/skill-feedback/<skill>.jsonl` per skill | Logs how the user corrects a skill's own output (edit / reject / approve, quoted verbatim), captured by `/reflect` (Step 2b). `propose` groups unresolved rows by habit and reports which have enough evidence (default: 3+ rows from 2+ sessions) to act on; it never edits a SKILL.md itself. `canary` prints the derived "N skills used, M rows logged" line. |
 | Session coordination | `bin/session_peers.py`, `session_lineage.py`, `handoff_session.py`, `bcast.py`; `hooks/session_pane_registry.py` | List and peek at sibling sessions, launch a worker session and record who launched it, show the lineage tree, broadcast a line you type to every session. |
 | Bus | `bin/session_bus.py`, `bus_nudge.py`; `hooks/session_bus_hook.py` | Staged specs and mail from scripts, addressed by tmux session name, delivered at least once; wake idle recipients. |
 | Worktrees | `bin/wt.py`, `githooks/pre-commit`, `hooks/merge_consent.py` | A worktree per change, a PR that merges only on a review verdict, green CI and the user's yes, and a staged-content pre-commit. See the `wt` section below. |
 | Review | `bin/review.py`, `bin/test_edit_check.py`, `skills/review` | Prepares a fresh-context reviewer's prompt for a PR and posts its verdict as the comment `wt merge` reads. See the `review` section below. |
 | Environment | `bin/environment_render.py`, `templates/environment.md`, `templates/codex-auto-review-policy.md` | One private Markdown file describing your environment, rendered into Claude Code's `autoMode.environment` and Codex's `[auto_review] policy` (the pinned bundled policy with your entries inserted). `diff` shows the change, `apply` backs up and writes, `check` (run by `nightly_check.py`) reports drift, `upstream` reports when Codex's bundled policy changed. `apply --target codex` also allows `session_bus.py send` in `default.rules`. See `docs/codex.md`. |
-| Standing rules | `rules/core.md`, `rules/review-contract.md`, `bin/rules_block.py` | The rules every session follows, for both agents. `rules_block.py apply` writes them, with `AGENTS.snippet.md` and an optional private addendum (`rules.local` in the config), into a marked block in `~/.codex/AGENTS.md` that every `install.sh --codex` rewrites (a file with an older install of the snippet is migrated, and anything outside the markers is kept; each change keeps a timestamped backup, and only the newest 3 are kept); `claude-apply` adds `@import` lines to `~/.claude/CLAUDE.md`. `codex-defaults` and `profiles` set Codex's model and effort where unset and create `build` and `review` profiles. |
+| Standing rules | `rules/core.md`, `rules/workflow.md`, `rules/review-contract.md`, `bin/rules_block.py` | The rules every session follows, for both agents: `core.md` always, the workflow pack (`workflow.md`, `review-contract.md`) only when `[workflow] enabled = true`. `rules_block.py apply` writes them, with `AGENTS.snippet.md` and an optional private addendum (`rules.local` in the config), into a marked block in `~/.codex/AGENTS.md` that every `install.sh --codex` rewrites (a file with an older install of the snippet is migrated, and anything outside the markers is kept; each change keeps a timestamped backup, and only the newest 3 are kept); `claude-apply` adds `@import` lines to `~/.claude/CLAUDE.md`. `codex-defaults` and `profiles` set Codex's model and effort where unset and create `build` and `review` profiles. |
 | Live context | `bin/live.py` | One machine-wide rolling file of what just happened across scopes, loaded at session start. See the `live` section below. |
 | Senses | `hooks/time_sense.py` | Stamps the first prompt, and any prompt after a long gap, with the current time; after a long idle it tells the model its context may be stale. |
 | Checkout guard | `hooks/checkout_guard.py` | A PreToolUse guard that keeps edits out of a repo's main checkout, blocks raw `gh pr merge`, and stops destructive git on a dirty tree. See the `checkout_guard` section below. |
 | Shared store | `bin/shared_store.py`, `bin/resume_guard.py`, `hooks/resume_size_guard.py` | One memory store per scope for both agents, opt-in per scope and experimental, plus the write-time RESUME size guard. See the `shared store` section below. |
+| Models check | `bin/models_check.py` | Checks the exact model ids in `[models]` (Claude Code ids that start with `claude-`, and every Codex id) against Anthropic's and OpenAI's model lists, using only `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` from the environment (listing is free; no key means skipped, never a finding). A configured id missing from the list is a finding (exit 3); a newer id in the same family (a trailing date dropped, version numbers removed, higher version; a newer snapshot date alone, or a `4o`-style token, never gives one) is an FYI; a trailing `[...]` suffix on a Claude id (`claude-opus-4-6[1m]`) is ignored for the lookup; an undated Claude id counts as present when the list has it only in dated form (`claude-opus-4-5` for a listed `claude-opus-4-5-20251101`: the id plus `-` and an 8-digit date, never a looser prefix); an unreachable vendor is a `could not check (<type or HTTP status>)` note (a redirect is never followed, so a key is never re-sent); a rejected key (HTTP 401/403) is also a nightly warning row, shown by `nightly_check.py status`. Claude Code aliases (`opus`, `fable`, ...) are skipped. Run by `nightly_check.py`. |
 | Example guard | `hooks/em_dash_guard.py` | A harmless PostToolUse hook showing the pattern: it flags em dashes in text the model just wrote and asks for a rewrite. |
 
 Every script has a `--selftest`; `make test` runs them all with `HOME`
@@ -115,13 +116,34 @@ working tree.
 
 | Command | What it does |
 | --- | --- |
-| `wt.py new <name>` | Fetch, then `git worktree add <path> -b <name> origin/<default>`; prints the path. On a repo's first use it installs the pre-commit hook (below). |
+| `wt.py new <name> [--base feat/<x>]` | Fetch, then `git worktree add <path> -b <name> origin/<default>` (or `origin/feat/<x>` with `--base`, which also records the base as `branch.<name>.wt-base` in the repo config); prints the path. With `[wt] pre_commit = true` it also installs the pre-commit hook on a repo's first use (below); by default (false) it installs nothing and prints how to enable it. |
+| `wt.py feature <name> [--dry-run]` | Creates `feat/<name>` on origin at the up-to-date default branch tip and pushes it. No worktree and no local branch: it is only a base. Refuses if it already exists. |
+| `wt.py feature-pr <name> [--title T] [--dry-run]` | Opens the final PR `feat/<name>` into the default branch. For each sub-PR merged into the feature branch whose merge commit is on it now, it runs the same verdict check `wt merge` uses (newest verdict by the configured account is APPROVE at the PR's head sha). The body lists the passing ones as "approved at <sha>", and everything else under "NOT verified: review as new code": sub-PRs that fail the check (no verdict, CHANGES, a stale sha; how the PR was merged does not matter, a PR merged on github.com with an APPROVE at its head sha passes) and first-parent commits no verified sub-PR produced (conflict fixes, merges of the default branch). It also carries the combined `git diff --stat` and the feature branch tip it describes. Run it again after the branch moves: an existing open final PR gets its body refreshed with `gh pr edit`. The PR goes through the normal verdict, CI and consent gates. |
 | `wt.py pr [--title T] [--body B] [--dry-run]` | From a worktree on a non-default branch: refuses a dirty tree (exit 4) and a branch that already has a MERGED PR (exit 5), then pushes and opens the PR. `--dry-run` prints the push and create commands and runs nothing. wt never auto-commits. |
-| `wt.py merge [name] [--dry-run]` | Refuses a dirty or unpushed worktree (4), runs the verdict gate (6), the CI gate (8) and the user-consent gate (7), then squash-merges (pinned to the gated head with `--match-head-commit`, so a later push cannot slip in), removes the worktree and its local branch (kept, with a note, if it gained work since the gate), and fast-forwards the main checkout if it is on the default branch (uncommitted changes there are fine unless the merge would overwrite or delete a local file, ignored files included; git then refuses and the output names the files; autostash is off). |
+| `wt.py merge [name\|N] [--dry-run]` | `name` is a worktree name, a `feat/<name>` branch, or a PR number (`77` or `#77`; a worktree named like the number wins). A number resolves to the PR's head branch and the worktree on it (a `feat/` head needs no worktree; a worktree matched only by head commit is refused if it tracks a differently named branch or if several match; when none matches and a worktree holds unpushed commits on top of the PR's head, the refusal says so). The pushed check compares the worktree HEAD with the PR's head sha, so a branch pushed under another name (`HEAD:foo-v2`) works, and the delete-branch and open-PR checks use the PR's own head branch name. Refuses a dirty or unpushed worktree (4), runs the verdict gate (6), the CI gate (8) and the user-consent gate (7), then squash-merges (pinned to the gated head with `--match-head-commit`, so a later push cannot slip in), removes the worktree and its local branch (kept, with a note, if it gained work since the gate, or if it was found only by head commit and its branch is not named like the PR's head), and fast-forwards the main checkout if it is on the default branch (uncommitted changes there are fine unless the merge would overwrite or delete a local file, ignored files included; git then refuses and the output names the files; autostash is off). |
+| `wt.py sync <name\|N> [--dry-run]` | Brings a PR branch up to date with its base without a force-push: refuses a dirty worktree (4), fetches, and merges `origin/<base>` (the PR's base, else the base recorded by `wt new --base`, else the default branch; if `gh` fails for any reason other than "no PR yet" it refuses rather than guess) into the branch, then pushes plainly to the PR's head branch. Refuses a PR that is not OPEN (a push would re-create a deleted branch). Already up to date: says so and pushes nothing; if local commits are unpushed (for example a merge left by a failed push) it says so and exits 4. A failed push names the left merge commit and how to retry or `git reset --hard ORIG_HEAD`. A conflict aborts the merge, names the files, exits 5 and pushes nothing. Refuses a `feat/` branch (a merge of main there would put an unreviewed commit into the final feature PR; feature branches take only reviewed sub-PRs). The head sha changes, so an earlier APPROVE no longer applies and the PR needs a fresh review. `--dry-run` prints the commands. |
 | `wt.py list` | The repo's worktrees: dirty, commits ahead of origin, PR state (`?` offline). A worktree whose directory was deleted by hand shows as its own `missing` row; if it is really gone, `wt.py rm <name> --force` removes just that one record (without `--force` it is refused, exit 4). |
 | `wt.py rm <name> [--force]` | Removes a worktree and branch; refuses dirty work, or commits reachable from HEAD that are on no remote branch (a detached HEAD included), without `--force`. |
 | `wt.py gc [--yes]` | Lists worktrees whose PR is merged or closed, or whose remote branch is gone. Skips, and says why, any that is dirty or holds commits on no remote branch. Asks y/N per item on a terminal; `--yes` removes all listed; without a terminal and without `--yes` it only lists. A worktree whose directory is gone is only listed (never removed, even with `--yes`): it may sit on an unmounted volume. Run it by hand, never from a scheduled job. |
 | `wt.py install-hooks [repo] [--dry-run]` | Installs or repairs the pre-commit (below); `--dry-run` writes nothing (`sh install.sh --dry-run --git-hooks <repo>` does the same). |
+
+**Feature branches.** One high-level change that will take several PRs (a first build, fix rounds,
+nit follow-ups) gets a long-lived branch `feat/<name>` cut from the default branch (`wt feature <name>`).
+Each of those PRs is cut with `wt new <n> --base feat/<name>`, opened by `wt pr` against that base
+(the recorded base, else the default branch), reviewed with its own verdict and merged by `wt merge`
+into the PR's actual base, with the same verdict, CI and consent gates as any other PR. When the
+feature is done, `wt feature-pr <name>` opens one final PR from `feat/<name>` into the default
+branch, and `wt merge feat/<name>` merges it (there is no worktree for that branch, so it is named).
+A one-off small fix with no follow-ups still goes straight to the default branch.
+Prefer squash merges for sub-PRs (`wt merge` always squashes). A sub-PR merged some other way, such as a
+rebase merge on github.com, has ONE `mergeCommit` however many commits it had, so `wt feature-pr` can
+tie only that one commit to the PR's verdict; its other commits are listed under "NOT verified" and get
+reviewed as new code. That is the safe direction (extra review, never a skipped one), but it costs work.
+`wt merge` deletes the PR's head branch on GitHub only when no other open PR targets it (deleting a
+branch that other PRs are based on closes them), and never a `feat/*` branch except as the head
+of the final PR into the default branch. The main checkout is fast-forwarded only after a merge into
+the default branch. `wt merge` refuses when the PR's base differs from the base recorded by `wt new --base` (a retarget after review), naming both. `wt feature` and `wt new --base` fetch with `--prune`, and `wt feature` pushes with `--force-with-lease=refs/heads/feat/<name>:` so an existing remote branch is never overwritten. `wt list` shows each worktree's base. The consent hook keys a grant on the repo
+and PR number only, so it needs no change for any base.
 
 Exit codes: 1 usage or fatal, 2 not in a worktree, 3 token command failed, 4 dirty or unpushed,
 5 branch already merged, 6 verdict gate refused, 7 no user consent, 8 CI gate refused.
@@ -160,30 +182,47 @@ rerun when CI finishes.
 
 **The consent gate.** An APPROVE comment is something any session can post, so it does not
 authorize a merge. The session ends its reply with a final sentence that IS the ask:
-`merge #N?`, optionally after a short lead-in ending in `:` or followed by ` in owner/repo`, with
-no other `#N` and no negation in it. The user answers a bare yes (yes, y, yep, yeah, ok, go, do
-it, merge it) or types `merge #N`. The `hooks/merge_consent.py` UserPromptSubmit hook (Claude Code
+`merge #N in owner/repo?` (always name the repo; a bare `merge #N?` and a short lead-in ending in `:` are still read), with
+no other `#N` and no negation in it. The user answers with a reply that STARTS with a yes (yes, y, yep, yeah, ok, go, do
+it, merge it; word boundary, any case; `yes?` and `ok?` are refused, a glued `?` is a question, while `yes ?` grants) or types `merge #N` or `merge #N in owner/repo` (case-insensitive, backticks and trailing punctuation ok).
+Anything may follow the yes, on the same line or after it: it is an instruction the session follows before merging, and a
+retraction ("no wait", a different PR) cancels the merge. The grant stores the whole reply (capped at 500 characters,
+newlines kept), `wt merge` prints it when it spends the grant (the PR comment it posts holds only the leading yes, or the typed `merge #N` line, never the rest of the reply), and when the reply has text after the yes the hook adds one line of
+context telling the session to honor it first; a bare yes adds nothing (nor does a grant with no resolved repo, which `wt merge` refuses). The `hooks/merge_consent.py` UserPromptSubmit hook (Claude Code
 and Codex) records that human prompt in `~/.local/state/session-notes-consent/grants.json`
 (the passwd home of the user and a fixed path: `$HOME`, `SESSION_NOTES_CONFIG` and the configured
-state dir do not move it): repo, PR number, time, the prompt verbatim, the session. A yes counts
+state dir do not move it): repo, PR number, time, the reply, the session. A yes counts
 only when the previous reply's final sentence is that ask and no human prompt came after the
-reply (a "no, rebase first" in between voids it); the previous reply is read from the Claude
+reply (a "no, rebase first" in between voids it; a prompt the user queued while the session was still working, which the Claude transcript records with its own time, before the ask was written, answers nothing and is refused as `typed_before_ask`; a background task's notification or a message from
+another session in between does not, because Claude Code marks those entries with their own
+`origin.kind`, and an entry with any other or no origin counts as the user); the previous reply is read from the Claude
 transcript or the Codex rollout. The first prompt of a session, bus nudges and bcast lines grant
-nothing. The repo comes from the ask itself when it names one (`merge #N in owner/repo?`, and its N
+nothing, and neither does an injected prompt: a hook input whose structured origin/kind is not human, or a
+prompt that starts with `<task-notification>`, `[SYSTEM NOTIFICATION` or `Another Claude session sent a message`
+or contains `<agent-message ` (a human who types one of these is refused too, by design). The repo comes from the ask itself when it names one (`merge #N in owner/repo?`, and its N
 matches the grant's N), even when that is not the cwd's repo; else the cwd's `origin`; else the
 one `owner/repo` or PR URL the reply names; else the one github checkout under a configured
-scope root. Conflicts grant nothing: an ask naming one repo with a PR URL for another, or a bare
-ask whose PR URL names a repo other than the cwd's. A typed `merge #N` uses the reply's repo only
+scope root. For a bare ask, when the cwd at the yes is no checkout, the repo of the folder the
+session was in when it wrote the ask (the Claude transcript records it) comes right after the
+cwd's. Conflicts grant nothing: an ask naming one repo with a PR URL for another, a bare
+ask whose PR URL names a repo other than the cwd's, and a bare ask with no checkout at all whose
+last paragraph links PRs in two different repos. A typed `merge #N in owner/repo` names the repo itself and beats the cwd; it grants nothing when the ask or a PR URL
+in the reply's last paragraph names another repo, or the ask names another N together with a repo. A typed `merge #N` uses the reply's repo only
 when the reply asked about that same N; otherwise it takes the cwd's repo or scope child. With no
-repo at all, `merge` refuses the grant. Every refusal that teaches the ask also teaches the
-`merge #N in owner/repo?` form. A PR URL for another repo in the reply's last paragraph grants nothing from a typed
-prompt either (from a scope root, one bare `owner/repo` for another repo there grants nothing too).
+repo at all, `merge` refuses the grant. Every refusal that teaches the ask teaches the
+`merge #N in owner/repo?` form (the only form it teaches). When a prompt that reads as a yes or a typed merge earns
+no usable grant, the hook records why (a code and one line, never the prompt) in `refusals.json` beside the grants,
+kept like grants and capped; `wt merge`'s consent refusal prints the newest one for that PR (or the newest one this session recorded before a PR was known, when Claude Code exports the session id). A PR URL for another repo in the reply's last paragraph grants nothing from a typed
+prompt either (from a scope root, any bare `owner/repo` token for another repo there grants nothing
+too; dates like `11/28`, `and/or`, file paths like `bin/wt.py`, git refs like `origin/main` or `feat/x` and stock pairs like
+`client/server` are not repo names and are ignored, but a name ending in `.js` or `.ts` still counts as a repo. A repo
+named like a file or a number (`antirez/kilo.c`, `gabrielecirulli/2048`) is ignored the same way).
 A yes to a named-repo ask drops that session's other live grants for the same PR number in other repos.
 
 `merge` then requires an unexpired (30 minutes), unused grant for that repo and PR, and a newest
 APPROVE verdict whose GitHub `created_at` is EARLIER than the yes (a push after the yes needs a
 new review, then a new ask). It spends the grant (recording the head sha), posts
-`Merge authorized by the user: "<prompt>" (<time>)` on the PR, and merges; with no live grant it
+`Merge authorized by the user: "<leading yes or typed merge #N>" (<time>)` on the PR, and merges; with no live grant it
 exits 7 telling the session to ask the user. `checkout_guard` refuses the ordinary ways an agent
 could write the grant directory (an edit, a redirect or `tee` naming the path, moving a parent
 directory, a hard link) and refuses the common spellings that run or import the hook (named, `-m`, `-c`/`-e`, a heredoc or herestring, the installed launcher; see the limits below) and a direct call of the merge API
@@ -197,6 +236,8 @@ deliberately forges: any process running as the same user can write the grant fi
 interpreter (`python3 -c`, `node -e`, `rsync`, a variable-built path) and `checkout_guard` is a
 command parser, not a sandbox. Known limits, left open on purpose:
 
+- Grouped short flags before the script (`python3 -BWignore -c ...`, `-Bmmodule`) are not parsed:
+  only a flag standing alone or `-W`/`-X` with its value is. The same spellings pass on `main`.
 - The hook-run check judges one command segment at a time and parses no wrapper. Not seen: copy
   the hook, then run the copy (`cp hooks/merge_consent.py /tmp/x.py && python3 /tmp/x.py`), a
   hook piped or redirected in (`python3 < hook`, `echo ... | python3`), `sh <launcher> hook merge_consent`, and a launcher held
@@ -221,13 +262,12 @@ it reuses `wt.py`'s GitHub access (`[wt].token_command`, `$WT_GH`) and its verdi
 
 | Command | What it does |
 | --- | --- |
-| `review.py prepare <PR>` | Fetches the PR's head sha, title, body and diff, runs the test-edit check on the diff, and writes `prompt.md` and `meta.json` under `<state_dir>/review/<owner>-<repo>-<PR>/` (`~/.local/state/session-notes/claude/review/...` or `.../codex/review/...`: a review is kept per agent). The prompt has the test-edit output first, then the contract, the reviewer's instructions, the PR title and body as the spec, the repo path and head sha, and the diff (a file beside the prompt when over about 200 KB). From round 2 on it also runs the test-edit check on the range since the last reviewed head (the sha in the newest own verdict comment at another sha; no own verdict, no section), under a "Since the last reviewed head" sub-heading, and names that prior verdict comment's URL; if git cannot produce the range it warns and says so there. Prints the prompt path, the head sha and the review round; says so, without failing, when this is the last review the contract's 2 fix rounds allow or the limit is passed. |
-| `review.py post <PR> APPROVE\|CHANGES --body-file F [--dry-run]` | Posts the reviewer's reply as `Review verdict: <V> <sha>` plus the body. Refuses when `prepare` was never run, when the PR head moved since `prepare` (exit 4), when the body is empty, when its last non-empty line is not exactly `VERDICT: APPROVE` or `VERDICT: CHANGES`, or when that line disagrees with the argument. A CHANGES that brings the account's CHANGES verdicts past 2 prints a stop-and-report line. `--dry-run` posts nothing. After a post it calls `on_verdict_posted`, which records a short note through `bin/live.py` when that file exists and does nothing otherwise. |
+| `review.py prepare <PR>` | Fetches the PR's head sha, title, body and diff, runs the test-edit check on the diff, and writes `prompt.md` and `meta.json` under `<state_dir>/review/<owner>-<repo>-<PR>/` (`~/.local/state/session-notes/claude/review/...` or `.../codex/review/...`: a review is kept per agent). The prompt has the test-edit output first, then the contract, the reviewer's instructions, the PR title and body as the spec, the repo path and head sha, and the diff (a file beside the prompt when over about 200 KB). From round 2 on it also runs the test-edit check on the range since the last reviewed head (the sha in the newest own verdict comment at another sha; no own verdict, no section), under a "Since the last reviewed head" sub-heading, and names that prior verdict comment's URL; if git cannot produce the range it warns and says so there. Before anything else it prints `reviewer: tier=<docs|small|large> model=<m> effort=<e> (agent=<claude|codex>)` and a `reason:` line: the tier comes from the PR's file list (docs = every file is prose; small = code under `[review].large_min_lines`, default 80, no risky path; large = more lines, any risky path listed in `RISKY_*` in `review.py` (hooks, guards, `install.sh`, `wt.py`, `review.py`, `rules/`, state and config code, the review skills), or anything unmeasurable), and the model and effort come from `[models.<agent>.reviewer_<tier>]` (defaults: Sonnet, Opus, Fable on Claude Code; gpt-6.2-sol, gpt-6.2-astra, gpt-6.2-astra on Codex; medium effort everywhere). `[review] model` / `codex_model` are deprecated aliases for the large tier's model. On a fresh install the deprecated `[review].codex_model` also sets the Codex `-p review` profile's model, since that profile is built from `reviewer_large`. Prose that agents follow (`skills/`, `templates/`, `rules/`, any `SKILL.md`, `ADAPTER.md`, `CLAUDE.md` or `AGENTS.md` (and variants such as `CLAUDE.local.md`), any markdown file with `rules` in its name such as `rules.local.md`, and the `*.snippet.md` files that are installed into agent rules) is not docs: it tiers like code, and code renamed to a prose name, or prose renamed to a code or instruction name, makes the whole PR large, even when other files in it are code or the rest are prose. The Codex `review` profile is created at medium effort, but `install.sh --codex` never overwrites an existing `~/.codex/review.config.toml`, so an existing install keeps its old (high) profile: edit that file, or delete it and rerun `install.sh --codex`. On a fix round a large PR drops to small (`reason:` says `fix round: ...`, meta.json records `fix_round_from`, the prompt gains a `## Findings to check (fix round)` section) only when the newest own verdict is an unedited CHANGES whose `Reviewer:` line says tier=large (a missing or other tier keeps large), the range since that head is measurable and under `large_min_lines` code lines, and holds no risky path, binary or zero-line code file, code renamed to a prose name, prose renamed to a code or instruction name, or an empty range; `[review].rereview_downgrade = false` switches it off. If the reviewer's model is unavailable (a usage cap), rerun with `--unavailable <model>` (repeatable): after the fix-round choice the tier steps down large -> small -> docs to the first whose configured model is not listed, the `reason:` line says so, and meta.json records `fallback_from` (the models skipped, else null); with no tier left it exits 1 and writes no prompt or meta.json. Prints the prompt path, the head sha and the review round; says so, without failing, when this is the last review the contract's 2 fix rounds allow or the limit is passed. |
+| `review.py post <PR> APPROVE\|CHANGES --body-file F [--dry-run]` | Posts the reviewer's reply as `Review verdict: <V> <sha>` plus the body. Refuses when `prepare` was never run, when the PR head moved since `prepare` (exit 4), when the body is empty, when its last non-empty line is not exactly `VERDICT: APPROVE` or `VERDICT: CHANGES`, or when that line disagrees with the argument. It writes a `Reviewer: tier=<t> model=<m> effort=<e>` line from `prepare`'s meta.json as the second line of the comment, and refuses a body whose own first `Reviewer:` line disagrees with it (a matching one is kept, not doubled), and refuses a body with a `Reviewer:` line when meta.json lacks tier, model and effort to check it against. After a fallback the line ends ` (fallback: <m> unavailable)`; the next fix round reads its tier as the round's tier, so a stepped round keeps the next one large. A CHANGES that brings the account's CHANGES verdicts past 2 prints a stop-and-report line. `--dry-run` posts nothing. After a post it calls `on_verdict_posted`, which records a short note through `bin/live.py` when that file exists and does nothing otherwise. |
 
 Exit codes: 1 fatal, a refusal or a selftest failure, 2 usage error (argparse), 3 token command failed, 4 the head moved since `prepare`. A PR diff that is not UTF-8 is a clear exit 1. `test_edit_check.py` decodes a non-UTF-8 diff (file or stdin) with replacement and a warning.
 The `/review` skill (and `$review` in Codex) is the procedure: checks and rebase, `prepare`, a
-reviewer sub-agent at high effort, `post`, then ask the user `merge #N?` (write `merge #N in owner/repo?`
-when the session's folder is not a checkout of the PR's repo) and, on their yes, `wt merge`.
+reviewer sub-agent on the model and effort `prepare` printed, `post`, then ask the user `merge #N in owner/repo?` (always name the repo) and, on their yes, `wt merge`.
 
 `bin/test_edit_check.py` reads a unified diff on stdin (or `--diff-file`) and reports every
 removed or changed line in a test, fixture or guard file, every deleted test file, and every
@@ -292,18 +332,37 @@ is read, so they are never mistaken for a path operand.
 
 **One predicate for path forms.** For `git checkout` and `git restore` with paths, the hook runs
 `git status --porcelain --untracked-files=no -- <operands>` once and lets git do the glob,
-directory and `.` matching. A plain checkout or restore is allowed only if git succeeded and
-printed nothing. Conflict resolution (`--ours`, `--theirs`, `--merge`, and `-m` for checkout) is
-allowed only if git succeeded, printed something, and every line is an unmerged code (`UU`, `AA`,
-`DD`, `AU`, `UA`, `DU`, `UD`), so a pathspec that also matches a merely modified file is refused.
+directory and `.` matching. A plain `git checkout <paths>` or `git restore <paths>` is allowed only if git succeeded and
+printed nothing: it is refused when any matching path has uncommitted changes, staged or not (a
+staged-only `M ` or a work-tree deletion ` D` counts), as on main. Only `--ours` and `--theirs`
+ignore staged-only lines: they are allowed only if git succeeded, printed
+at least one unmerged line (`UU`, `AA`, `DD`, `AU`, `UA`, `DU`, `UD`), and every other line has
+its work tree equal to the index (a clean merge result such as `M ` is fine), so a pathspec that
+also matches a merely modified path (` M`, or `MM`) is refused. `--merge`, `--conflict=<style>`
+and `-m` (checkout and restore) recreate the conflict for every matching path, even one already
+resolved and staged, so they are allowed only if every matching line is unmerged. An operand the
+guard cannot read
+(`$VAR`, `$(...)`, a backtick, or `--pathspec-from-file`) judges the whole repository under the
+same predicate; a bare `git checkout $BRANCH` (no `--`) is still read as a branch switch. Known
+limit, as on main: without `--`, an unreadable operand of a plain `git checkout`, in any position
+(`git checkout $f c.md`, `git checkout c.md $f`), is not judged, so only the readable paths are
+checked; write `git checkout -- $f c.md` to have the whole repository judged. A
+refusal while a merge, rebase, cherry-pick or revert is in progress does not offer a WIP commit
+(it would commit conflict markers); it says to resolve, finish or abort the operation instead.
 Operands exclude commit-ish names and the values of `-b`, `-B` and `--orphan`, so
 `git checkout -b docs` and `git checkout main --` are branch operations, not path checkouts.
 Whole-tree verbs (`checkout -f`, `switch -f`, `reset --hard`, `clean`) ask whether the tree is
 dirty. A repo with no `origin` remote is never refused by Arm A, since there is no PR flow and
 `wt new` needs one.
 
-**Fail safe on git errors.** Inside Arm B, a `git status` that fails in a repo (a pathspec outside
-the repository, a corrupt index) counts as dirty and refuses; it is never read as clean. Outside
+**Recursive `rm` over uncommitted work.** `rm -r`, `-R`, `-rf`, `--recursive` refuses an operand
+(globs expanded, the checkout's own top-level directory included) that holds a tracked file whose
+work tree differs from the index, in any checkout that is not exempt. Untracked and ignored files,
+staged-only paths and already-deleted paths do not count, and `rm -rf .` / `..` (which `rm` itself
+refuses) are not judged.
+
+**Fail safe on git errors.** Inside Arm B, a `git status` that fails or times out in a repo (a
+pathspec outside the repository, a corrupt index) counts as dirty and refuses; it is never read as clean. Outside
 any repo there is nothing to lose and the command passes.
 
 **The config file is protected.** The guard's own config file (the path `notes_config` resolves,
@@ -327,13 +386,19 @@ protected.
 
 **Known limits.** Arm A judges only the listed commands, invoked directly or through
 `bash -c`, `eval` or the listed wrappers. It does not see a program that writes on its own
-(`python3 script.py`, `python -c`, `make`), nor `xargs`, a heredoc fed to a shell, `$'...'`
-quoting, `gsed`, `ruby -i`, `curl -o`, `rsync`, `patch` or `git apply`. Also not seen: brace
-expansion (`mv README.md{,.bak}`), BSD `sed -I`, `awk -i inplace`, and a `cd` that never runs or
-only runs in a subshell or condition (`false && cd x; rm README.md`, `(cd x); rm README.md`): the
-guard follows the first literal `cd` it reads. Removing or moving a checkout's top-level
+(`python3 script.py`, `python -c`, `make`), nor `xargs` (`printf 'README.md\n' | xargs rm`), a
+heredoc fed to a shell, `apply_patch` fed from a pipe (`cat p | apply_patch`), `gsed`, `ruby -i`,
+`curl -o`, `rsync`, `patch` or `git apply`. Also not seen: brace expansion
+(`mv README.md{,.bak}`), BSD `sed -I`, `awk -i inplace`, a command word built from anything but a
+plain earlier assignment (`ap=$(echo rm); $ap README.md`), and a `cd` that never runs
+(`false && cd x; rm README.md`): the guard follows the first literal `cd` it reads. Followed:
+`$'...'` quoting, plain `name=value` assignments used as `$name` or `${name}` (a command word
+or an operand), a substitution inside a double-quoted word (`"$(gh pr merge 3)"`), and
+`apply_patch < file` (the patch file is read; one that is not a regular file, such as a FIFO, or is longer than the 4 MiB read limit cannot be judged, so it is refused inside a guarded checkout). `cp -r src/ dest` is judged as copying the
+CONTENTS of `src` (BSD behaviour) as well as `dest/src`. `git config core.ignorecase` is read
+as git reads a boolean (`true`, `yes`, `on`, a nonzero number, a bare key). Removing or moving a checkout's top-level
 directory (an `rm` operand or an `mv` source, as in `rm -rf <clone>`) is allowed; as any other
-write target (`cp -R <dir>/. .`) it is judged as before; naming or globbing files inside it is still judged. A
+write target (`cp -R <dir>/. .`) it is judged by the contents of the source; naming or globbing files inside it is still judged. A
 refusal for a relative path that was judged from the payload directory because a `cd` could not
 be followed says so; give an absolute path or run the `cd` as its own tool call.
 
@@ -548,7 +613,8 @@ not seen. Also not caught: `rsync`, `git checkout --`, `patch`, `sort -o`, `spon
 (`shared/`, `claude/`, `codex/`, `live/`; the table is in `docs/codex.md`). It is one fixed path with no
 environment lookup, outside both agents' homes, so uninstalling either agent leaves the other's state and
 the shared bus in place. Codex's `writable_roots` are exactly `<home>/codex` and `<home>/live`: `shared/` is
-never writable from a Codex sandbox. `bin/state_home.py`:
+never writable from a Codex sandbox, and neither is the merge-consent grant directory: a `live.path`
+whose folder is, or contains, `~/.local/state/session-notes-consent` is refused and the default roots are used. `bin/state_home.py`:
 
 | Command | What it does |
 | --- | --- |
@@ -675,6 +741,7 @@ make test                                   # all self-tests + hook smoke tests
 cp -R examples /tmp/notes-demo              # play on a copy; the checkout stays clean
 export SESSION_NOTES_CONFIG=/tmp/notes-demo/config.toml
 python3 bin/notes_config.py                 # the resolved config
+python3 bin/notes_config.py --model builder # `builder: model=sonnet effort=medium (agent=claude)`: spawn a builder as config says
 python3 bin/boot_budget.py report           # what loads at boot, against budgets
 python3 bin/boot_budget.py --agent codex report  # the same for a Codex session
 python3 bin/memory_hygiene_canary.py        # silent and exit 0 = store is consistent
@@ -869,7 +936,7 @@ selftest keys (never your own login). It needs both CLIs; `--scenario` requires 
    refuses; Claude runs `wt new poem` and writes it in the worktree. Main stays untouched. The poem goes in as four consecutive lines under the title, each but the last ending in a backslash (a Markdown hard break).
 5. One builds, the other reviews: Claude commits and runs `wt pr` (stub `gh`); `wt merge` refuses with no review;
    Codex runs `$review 7` on gpt-6.2-sol at low effort; Claude ends on `merge #7?`; the harness types `yes` into
-   that pane (the status line says `user types: yes` first, so the film never shows it as a model decision); the
+   that pane (a reply that starts with a yes grants; anything after it is an instruction the session follows, and a retraction cancels the merge; the status line says `user types: yes` first, so the film never shows it as a model decision); the
    real consent hook records it and `wt merge` passes through the stub. If Codex answers CHANGES once, Claude
    makes one fix commit and Codex reviews once more; the APPROVE must name the new head, and a second CHANGES
    fails the scene.

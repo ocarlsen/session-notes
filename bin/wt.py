@@ -3,7 +3,9 @@
 
 Works in any git repo (run it anywhere inside one, including inside a worktree).
 
-    wt.py new <name>                 worktree + branch <name> off origin/<default>
+    wt.py new <name> [--base feat/<x>]   worktree + branch <name> off origin/<default> (or origin/feat/<x>)
+    wt.py feature <name> [--dry-run]     create and push the long-lived branch feat/<name> (no worktree)
+    wt.py feature-pr <name> [--title T] [--dry-run]   open the final PR feat/<name> -> default
     wt.py pr [--title T] [--body B] [--dry-run]    push this worktree's branch, open a PR
     wt.py merge [name] [--dry-run]   verdict gate, CI gate, user consent, squash-merge, remove worktree + branch
     wt.py list                       this repo's worktrees: dirty, ahead, PR state
@@ -21,6 +23,14 @@ WHERE a worktree goes, first rule that applies:
      also load the main checkout's CLAUDE.md)
   4. <repo>/.worktrees/<name>, with /.worktrees/ added once to <git-dir>/info/exclude
 
+FEATURE BRANCHES. A feature with follow-ups gets a long-lived `feat/<name>` (`wt feature`).
+`wt new <n> --base feat/<name>` cuts from it and records the base in the repo config key
+`branch.<n>.wt-base`; `wt pr` targets the recorded base (default branch if none) and `wt merge`
+merges into the PR's actual base. Every gate is unchanged. `wt merge` never deletes a branch
+that is the base of another open PR (GitHub would close those PRs), and never deletes a
+`feat/*` branch except the head of the final PR into the default branch. `wt feature-pr`
+opens that final PR and lists the merged sub-PRs and any commit no sub-PR covers.
+
 THE VERDICT GATE (the safety property of `merge`). A review is a PR comment whose FIRST line
 is exactly `Review verdict: APPROVE <40-hex head sha>` or `Review verdict: CHANGES <sha>`.
 Only comments written by the token's own GitHub login count (a stranger commenting on a
@@ -32,7 +42,7 @@ naming the checks; no checks at all proceeds. A check that is also red on the ba
 blocks, so the red gets fixed instead of normalized.
 
 THE CONSENT GATE: an APPROVE verdict is something any session can post, so it is not enough. The
-session asks the user `merge #N?` and the user answers yes (or types `merge #N`); the
+session asks the user `merge #N in owner/repo?` and the user answers yes (or types `merge #N in owner/repo`); the
 UserPromptSubmit hook hooks/merge_consent.py records that human prompt as a grant, and `merge`
 refuses (exit 7) without an unexpired, unused grant for this PR and repo, and when the newest
 APPROVE verdict was posted at or after the yes (a push or a new review after the yes needs a new
@@ -104,6 +114,11 @@ def verdict_line(verdict, sha):
     return "%s%s %s" % (VERDICT_PREFIX, verdict, sha)
 
 
+def comment_edited(c):
+    """True when a GitHub comment dict was edited after it was posted."""
+    return bool(c.get("created_at") and c.get("updated_at") and c["updated_at"] != c["created_at"])
+
+
 def check_gate(comments, login, head):
     """(ok, message) for the verdict gate. comments: GitHub issue-comment dicts."""
     ordered = sorted(comments, key=lambda c: (c.get("created_at") or "", c.get("id") or 0))
@@ -113,7 +128,7 @@ def check_gate(comments, login, head):
         if not v:
             continue
         if ((c.get("user") or {}).get("login") or "").lower() == login.lower():
-            if c.get("created_at") and c.get("updated_at") and c["updated_at"] != c["created_at"]:
+            if comment_edited(c):
                 return False, ("verdict comment %s was edited after it was posted; an edited "
                                "comment is not trusted, post a fresh verdict comment (and delete "
                                "the edited one)" % (c.get("id") or "?"))
@@ -171,40 +186,73 @@ def _pages(obj, key):
     return out
 
 
-def ask_hint(number, orp):
-    """The sentence every refusal that teaches the bare ask appends, so the in-repo form is taught too."""
-    return ("If this session's folder is not a checkout of %s, ask `merge #%s in %s?` instead."
-            % (orp, number, orp))
+def ask_text(number, orp):
+    """The one question every refusal teaches: it always names the repo."""
+    return "`merge #%s in %s?`" % (number, orp)
+
+
+def consent_note(grant, cfg):
+    """The PR comment that records a spent grant. It is public: only the leading yes (or the typed
+    `merge #N` line) goes in; the rest of the reply is printed locally and never posted."""
+    said = merge_consent.public_reply(str(grant.get("prompt") or ""))
+    return 'Merge authorized by the user: "%s" (%s)\n' % (
+        " ".join(said.split()) or "reply not posted", merge_consent.stamp(float(grant["ts"]), cfg))
+
+
+def _own_session():
+    """This session's id as the consent hook records it (Claude Code exports it), sanitized the same
+    way, or None when the environment does not say."""
+    sid = "".join(c for c in os.environ.get("CLAUDE_CODE_SESSION_ID", "") if c.isalnum() or c in "-_")[:64]
+    return sid or None
+
+
+def _why_refused(number, orp=None):
+    """One sentence saying why the newest yes for this PR earned no grant (the hook records it), or ''."""
+    try:
+        g = merge_consent.newest_grant(number)  # the yes this refusal is about, when a LIVE one was recorded
+        import time as _t
+        live = g if g and 0 <= _t.time() - float(g.get("ts") or 0) <= merge_consent.TTL else None
+        r = merge_consent.newest_reason(number, repo=orp, session=(live or {}).get("session"),
+                                         prless_session=_own_session())
+    except Exception:
+        return ""
+    if not r:
+        return ""
+    return " Why the user's last yes grants nothing: %s (%s)%s." % (
+        r.get("text") or r.get("code"), r.get("code"),
+        "" if r.get("pr") == number else ", recorded before a PR was known")
 
 
 def consent_refusal(number, orp):
-    return ("no user consent for PR #%s: ask the user `merge #%s?` and wait for their yes (or for "
-            "them to type `merge #%s`). A yes counts for 30 minutes, for that one PR, once. Do not "
-            "run `wt merge` again until they answer. %s"
-            % (number, number, number, ask_hint(number, orp)))
+    return ("no user consent for PR #%s: ask the user %s and wait for their yes (or for "
+            "them to type `merge #%s in %s`). A yes counts for 30 minutes, for that one PR, once. If they "
+            "already did and this still fires, the reply before it may have named another repo or "
+            "PR URL, which grants nothing: ask again naming the repo.%s Do not "
+            "run `wt merge` again until they answer."
+            % (number, ask_text(number, orp), number, orp, _why_refused(number, orp)))
 
 
 def stale_approve_refusal(number, orp):
     return ("the newest APPROVE verdict on PR #%s was posted at or after the user's yes "
             "(a push or a new review since). The user said yes to an earlier state: ask the "
-            "user `merge #%s?` again and wait for their yes. %s" % (number, number, ask_hint(number, orp)))
+            "user %s again and wait for their yes." % (number, ask_text(number, orp)))
 
 
 def comment_failed_refusal(number, orp, exc):
     return ("could not post the authorization comment (%s); not merging. The user's yes is "
-            "spent: ask `merge #%s?` again. %s" % (exc, number, ask_hint(number, orp)))
+            "spent: ask %s again." % (exc, ask_text(number, orp)))
 
 
 def merge_failed_refusal(number, orp, exc):
-    return ("gh pr merge failed (the user's yes is spent; ask `merge #%s?` again after "
-            "fixing it): %s. %s" % (number, exc, ask_hint(number, orp)))
+    return ("gh pr merge failed (the user's yes is spent; ask %s again after "
+            "fixing it): %s." % (ask_text(number, orp), exc))
 
 
 def null_repo_refusal(number, orp):
     return ("the user's yes for #%s names no repository (the session was not inside a "
             "git checkout and the question did not name one), so it is not accepted for %s. "
-            "Ask the user again from inside the repo, or name the repo in the question: "
-            "`merge #%s in %s?`." % (number, orp, number, orp))
+            "Ask the user again naming the repo: %s, or they can type `merge #%s in %s`.%s"
+            % (number, orp, ask_text(number, orp), number, orp, _why_refused(number, orp)))
 
 
 def newest_own_approve_time(comments, login):
@@ -438,6 +486,41 @@ def ff_main(main, default):
         else "main checkout already up to date with origin/%s" % default
 
 
+# ------------------------------------------------------------------ feature branches
+FEATURE_PREFIX = "feat/"
+
+
+def recorded_base(main, branch):
+    """The base `wt new --base` recorded for a local branch, or None."""
+    r = git(main, "config", "--get", "branch.%s.wt-base" % branch, check=False)
+    return r.stdout.strip() or None if r.returncode == 0 else None
+
+
+def open_prs_targeting(gh, main, branch):
+    """Numbers of OPEN PRs whose base is `branch`; None when gh cannot say."""
+    try:
+        prs = gh.json(["pr", "list", "--base", branch, "--state", "open",
+                       "--json", "number", "--limit", "50"], main)
+    except (GhError, Die):
+        return None
+    if not isinstance(prs, list):
+        return None  # an unexpected answer is "cannot say", never "nothing targets it"
+    return [p.get("number") for p in prs if isinstance(p, dict)]
+
+
+def may_delete_head(head_branch, base, default, targeting):
+    """(delete, why-not). Never a branch another open PR targets (GitHub would close those PRs);
+    never feat/* unless this is the final PR into the default branch."""
+    if targeting is None:
+        return False, "could not check whether other open PRs target %s" % head_branch
+    if targeting:
+        return False, "open PR(s) %s target %s" % (
+            ", ".join("#%s" % n for n in targeting), head_branch)
+    if head_branch.startswith(FEATURE_PREFIX) and base != default:
+        return False, "%s is a feature branch and this PR does not merge it into %s" % (head_branch, default)
+    return True, ""
+
+
 # ------------------------------------------------------------------ hooks
 def hook_script():
     return os.path.join(os.path.dirname(HERE), "githooks", "pre-commit")
@@ -464,13 +547,25 @@ def build_shim(script, repo):
             "exit 0\n") % (HOOK_MARKER, script, shlex.quote(script), shlex.quote(shlex.quote(repo)))
 
 
+def custom_hooks_path(main):
+    """The repo's core.hooksPath value, or None when unset or empty."""
+    r = git(main, "config", "--get", "core.hooksPath", check=False)
+    if r.returncode == 0 and r.stdout.strip():
+        return r.stdout.strip()
+    return None
+
+
+def own_hooks_message(main, hooks_path):
+    return ("%s manages its own hooks via core.hooksPath=%s; the session-notes pre-commit was "
+            "not installed" % (main, hooks_path))
+
+
 def install_hooks(repo=None, out=sys.stdout, dry_run=False):
     main, common = repo_main(repo)
     say = (lambda m: print(("would: " if dry_run else "") + m, file=out))
-    r = git(main, "config", "--get", "core.hooksPath", check=False)
-    if r.returncode == 0 and r.stdout.strip():
-        print("%s manages its own hooks via core.hooksPath=%s; the session-notes pre-commit was "
-              "not installed" % (main, r.stdout.strip()), file=out)
+    hp = custom_hooks_path(main)
+    if hp:
+        print(own_hooks_message(main, hp), file=out)
         return 0
     script = hook_script()
     if not os.path.isfile(script):
@@ -534,26 +629,77 @@ def cmd_new(args, cfg):
         raise Die(1, "bad name %r: letters, digits, . _ - only, no slash, starting alphanumeric" % name)
     main, common = repo_main()
     default = default_branch(main)
+    base = getattr(args, "base", None)
+    if base is not None and (not base.startswith(FEATURE_PREFIX) or
+                             git(main, "check-ref-format", "--branch", base, check=False).returncode != 0):
+        raise Die(1, "bad --base %r: expected feat/<name> (create it with: wt.py feature <name>)" % base)
     path = worktree_path(main, name, cfg)
     if os.path.lexists(path):
         raise Die(1, "%s already exists" % path)
     if git(main, "show-ref", "--verify", "--quiet", "refs/heads/" + name, check=False).returncode == 0:
         raise Die(1, "branch %r already exists" % name)
-    r = git(main, "fetch", "origin", check=False)
+    r = git(main, "fetch", *(["--prune"] if base is not None else []), "origin", check=False)
     if r.returncode != 0:
         raise Die(1, "git fetch origin failed: %s" % r.stderr.strip())
+    if base is not None and not has_remote_ref(main, base):
+        raise Die(1, "origin/%s does not exist (create it with: wt.py feature %s)" % (
+            base, base[len(FEATURE_PREFIX):]))
     if cfg["wt"]["root"] == "" and path.startswith(os.path.join(os.path.realpath(main), ".worktrees") + os.sep):
         ensure_exclude(common)
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    git(main, "worktree", "add", path, "-b", name, "origin/" + default)
+    git(main, "worktree", "add", path, "-b", name, "origin/" + (base or default))
+    if base is not None:
+        git(main, "config", "branch.%s.wt-base" % name, base)
     if not hook_present(common):
-        try:
-            install_hooks(main, out=sys.stderr)
-        except (Die, OSError) as exc:
-            print("warning: pre-commit hook not installed: %s" % getattr(exc, "msg", exc),
-                  file=sys.stderr)
-    print("worktree %s on branch %s (from origin/%s)" % (path, name, default), file=sys.stderr)
+        if cfg["wt"]["pre_commit"]:
+            try:
+                install_hooks(main, out=sys.stderr)
+            except (Die, OSError) as exc:
+                print("warning: pre-commit hook not installed: %s" % getattr(exc, "msg", exc),
+                      file=sys.stderr)
+        else:
+            hp = custom_hooks_path(main)
+            if hp:
+                print(own_hooks_message(main, hp), file=sys.stderr)
+            else:
+                print("pre-commit hook not installed (set [wt] pre_commit = true in the config, "
+                      "or run wt.py install-hooks)", file=sys.stderr)
+    print("worktree %s on branch %s (from origin/%s)" % (path, name, base or default), file=sys.stderr)
     print(path)
+    return 0
+
+
+def _feature_name(name):
+    if not NAME_RE.match(name) or name.startswith(FEATURE_PREFIX):
+        raise Die(1, "bad feature name %r: letters, digits, . _ - only (the feat/ prefix is added)" % name)
+    return FEATURE_PREFIX + name
+
+
+def cmd_feature(args, cfg):
+    branch = _feature_name(args.name)
+    main, common = repo_main()
+    default = default_branch(main)
+    if git(main, "check-ref-format", "--branch", branch, check=False).returncode != 0:
+        raise Die(1, "bad feature name %r" % args.name)
+    r = git(main, "fetch", "--prune", "origin", check=False)
+    if r.returncode != 0:
+        raise Die(1, "git fetch origin failed: %s" % r.stderr.strip())
+    if has_remote_ref(main, branch) or git(main, "show-ref", "--verify", "--quiet",
+                                           "refs/heads/" + branch, check=False).returncode == 0:
+        raise Die(1, "branch %s already exists" % branch)
+    if not has_remote_ref(main, default):
+        raise Die(1, "origin/%s not found" % default)
+    push = ["git", "push", "--force-with-lease=refs/heads/%s:" % branch, "origin",
+            "refs/remotes/origin/%s:refs/heads/%s" % (default, branch)]
+    if args.dry_run:
+        print("dry run, nothing pushed:\n  " + shlex.join(push))
+        return 0
+    r = subprocess.run(push, cwd=main)
+    if r.returncode != 0:
+        raise Die(1, "git push failed")
+    git(main, "fetch", "origin", check=False)
+    print("created %s from origin/%s; start work with: wt.py new <name> --base %s" % (
+        branch, default, branch))
     return 0
 
 
@@ -576,8 +722,9 @@ def cmd_pr(args, cfg):
         raise Die(4, "the worktree has uncommitted changes; commit them first (wt does not "
                      "auto-commit)")
     title = args.title or gout(top, "log", "-1", "--format=%s")
+    base = recorded_base(main, branch) or default
     push = ["git", "push", "-u", "origin", branch]
-    create = ["gh", "pr", "create", "--head", branch, "--base", default, "--title", title,
+    create = ["gh", "pr", "create", "--head", branch, "--base", base, "--title", title,
               "--body", args.body or ""]
     if args.dry_run:
         print("dry run, nothing pushed or created (the merged-PR check needs the network and "
@@ -613,26 +760,105 @@ def _owner_repo(url):
     return m.group(1), m.group(2)
 
 
+PR_FIELDS = "number,headRefName,headRefOid,state,url,title,baseRefName"
+
+
+def _pr_number(name):
+    m = re.fullmatch(r"#?(\d+)", name or "")
+    return int(m.group(1)) if m else None
+
+
+def _on_no_remote_branch(path):
+    """True when the worktree's HEAD is on no remote branch (it holds commits that are not pushed).
+    A tracking branch is not enough: a worktree pushed under another name tracks only its base."""
+    r = git(path, "branch", "-r", "--contains", "HEAD", check=False)
+    return r.returncode != 0 or not r.stdout.strip()
+
+
+def resolve_target(gh, main, name, allow_feature=True):
+    """(path, branch, view). A worktree name or branch first, then a feat/ branch (merge only), then a
+    PR number (`77` or `#77`): the PR's head branch and the worktree on it (same branch name, else same
+    HEAD commit). `branch` is the LOCAL branch; the PR's own head name is view['headRefName']."""
+    try:
+        w = find_worktree(main, name)
+        return w["path"], w["branch"], None
+    except Die:
+        if allow_feature and (name or "").startswith(FEATURE_PREFIX):
+            # The final PR's head, feat/<name>, has no worktree: it is merged by branch name.
+            return None, name, None
+        num = _pr_number(name)
+        if num is None:
+            raise
+    try:
+        view = gh.json(["pr", "view", str(num), "--json", PR_FIELDS], main)
+    except GhError as exc:
+        raise Die(1, "gh failed: %s" % exc)
+    ref, oid = view.get("headRefName") or "", view.get("headRefOid") or ""
+    wts = [w for w in list_worktrees(main) if not w["main"]]
+    for w in wts:
+        if ref and w["branch"] == ref:
+            return w["path"], w["branch"], view
+    if allow_feature and ref.startswith(FEATURE_PREFIX):
+        # Before the sha match: a fresh sub-PR worktree can sit at the feature tip.
+        return None, ref, view
+    same = [w for w in wts if oid and git(w["path"], "rev-parse", "HEAD", check=False).stdout.strip() == oid]
+    if len(same) > 1:
+        raise Die(1, "PR #%s (head %s): more than one worktree is at its head commit (%s); name the "
+                     "worktree instead" % (num, ref or "?", ", ".join(w["branch"] or w["path"] for w in same)))
+    if same:
+        w = same[0]
+        up = git(main, "rev-parse", "--abbrev-ref", "--symbolic-full-name", w["branch"] + "@{upstream}",
+                 check=False)
+        up_name = up.stdout.strip().split("/", 1)[-1] if up.returncode == 0 and "/" in up.stdout else ""
+        # `wt new` tracks the branch it was cut from (the base), which is not a different head.
+        cut_from = {view.get("baseRefName"), default_branch(main), recorded_base(main, w["branch"])}
+        if up_name and up_name != ref and up_name not in cut_from:
+            raise Die(1, "PR #%s (head %s): the worktree at its head commit is on %s, which tracks "
+                         "origin/%s, not %s; refusing to guess. Name the worktree instead."
+                      % (num, ref or "?", w["branch"], up_name, ref))
+        return w["path"], w["branch"], view
+    ahead = [w for w in wts if oid and w.get("branch") and git(
+        w["path"], "merge-base", "--is-ancestor", oid, "HEAD", check=False).returncode == 0]
+    hint = ""
+    unpushed = [w for w in ahead if _on_no_remote_branch(w["path"])]
+    stacked = [w for w in ahead if w not in unpushed]
+    if unpushed:
+        hint = (" A worktree holds commits on top of the PR's head that are not pushed (%s): push them, "
+                "or name the worktree instead of the PR number." % ", ".join(w["branch"] for w in unpushed))
+    elif stacked:
+        hint = (" A worktree is stacked on the PR's head (%s); it is not this PR's worktree."
+                % ", ".join(w["branch"] for w in stacked))
+    raise Die(1, "PR #%s (head %s) has no worktree here (see: wt.py list).%s" % (num, ref or "?", hint))
+
+
 def cmd_merge(args, cfg):
     main, common = repo_main()
     default = default_branch(main)
-    w = find_worktree(main, args.name)
-    branch, path = w["branch"], w["path"]
+    gh = Gh(cfg)
+    path, branch, view = resolve_target(gh, main, args.name)
     if not branch or branch == default:
-        raise Die(1, "%s is not on a non-default branch" % path)
+        raise Die(1, "%s is not on a non-default branch" % (path or branch))
     r = git(main, "fetch", "origin", check=False)
     if r.returncode != 0:
         print("warning: git fetch origin failed (%s)" % r.stderr.strip(), file=sys.stderr)
-    if is_dirty(path):
+    if path and is_dirty(path):
         raise Die(4, "%s has uncommitted changes; commit and push, then retry" % path)
-    head = gout(path, "rev-parse", "HEAD")
+    head = gout(path, "rev-parse", "HEAD") if path else \
+        git(main, "rev-parse", "--verify", "-q", "refs/remotes/origin/" + branch, check=False).stdout.strip()
+    if not head:
+        raise Die(4, "origin/%s not found; nothing to merge" % branch)
     remote = git(main, "rev-parse", "--verify", "-q", "refs/remotes/origin/" + branch, check=False).stdout.strip()
     if remote != head:
-        raise Die(4, "local HEAD %s is not origin/%s (%s); push first" % (
-            head[:10], branch, remote[:10] or "branch not on origin"))
-    gh = Gh(cfg)
+        # The PR's head branch may have another name on GitHub; its exact sha is compared below. Here
+        # only the certain case is refused without asking gh: no origin branch points at HEAD at all.
+        onorigin = git(main, "for-each-ref", "--points-at", head, "--format=%(refname)",
+                       "refs/remotes/origin", check=False).stdout.strip()
+        if not onorigin:
+            raise Die(4, "local HEAD %s is not origin/%s (%s); push first" % (
+                head[:10], branch, remote[:10] or "branch not on origin"))
     try:
-        view = gh.json(["pr", "view", branch, "--json", "number,headRefOid,state,url,title"], main)
+        if view is None:
+            view = gh.json(["pr", "view", branch, "--json", PR_FIELDS], main)
         owner, repo = _owner_repo(view.get("url"))
         login = gh.run(["api", "user", "--jq", ".login"], main).strip()
         comments = gh.json(["api", "--paginate",
@@ -644,7 +870,17 @@ def cmd_merge(args, cfg):
     if view.get("state") != "OPEN":
         raise Die(1, "PR #%s is %s, not OPEN" % (view["number"], view.get("state")))
     if view.get("headRefOid") != head:
-        raise Die(4, "PR head %s is not local HEAD %s" % (view.get("headRefOid"), head))
+        raise Die(4, "PR head %s is not local HEAD %s; push first" % (view.get("headRefOid"), head))
+    head_ref = view.get("headRefName") or branch   # the PR's head branch on GitHub, whatever the local name
+    # A worktree found by head commit (its local branch has another name than the PR's head) may be a
+    # hand-made branch stacked on the PR head: merge it, but never remove what wt did not resolve by name.
+    by_head = bool(path and head_ref != branch)
+    rec = recorded_base(main, branch) if path else None
+    if rec and view.get("baseRefName") and view["baseRefName"] != rec:
+        raise Die(1, "PR #%s targets %s but %s was cut from %s (recorded by wt new --base); a retarget "
+                     "after review is not what was reviewed. Retarget the PR back to %s, or "
+                     "re-review and clear the record with: git config --unset branch.%s.wt-base"
+                  % (view["number"], view["baseRefName"], branch, rec, rec, branch))
     ok, msg = check_gate(comments if isinstance(comments, list) else [], login, head)
     if not ok:
         raise Die(6, "verdict gate refused PR #%s: %s" % (view["number"], msg))
@@ -670,23 +906,35 @@ def cmd_merge(args, cfg):
     # (the verdict gate above guarantees an own APPROVE exists, so None only means "no time to compare")
     if approved_at is not None and approved_at >= float(grant.get("ts") or 0):
         raise Die(7, stale_approve_refusal(view["number"], orp))
-    print("user consent found: %r" % grant.get("prompt"))
-    merge = ["gh", "pr", "merge", str(view["number"]), "--squash", "--delete-branch",
-             "--match-head-commit", head, "-R", "%s/%s" % (owner, repo)]
+    print("user consent found: authorized by the user's reply: %s" % grant.get("prompt"))
+    print("  (if the user's reply sets a condition, asks a question, or takes the yes back, honor it before "
+          "this merge)")
+    base = view.get("baseRefName") or (recorded_base(main, branch) if path else None) or default
+    delete, why = may_delete_head(head_ref, base, default, open_prs_targeting(gh, main, head_ref))
+    merge = ["gh", "pr", "merge", str(view["number"]), "--squash"] + (["--delete-branch"] if delete else []) + [
+        "--match-head-commit", head, "-R", "%s/%s" % (owner, repo)]
+    print("PR #%s merges %s into %s" % (view["number"], head_ref, base))
+    if not delete:
+        print("remote branch %s will be kept: %s" % (head_ref, why))
     if args.dry_run:
-        print("dry run, would do:")
+        print("dry run, would do (PR base %s):" % base)
         print("  " + shlex.join(merge))
-        print("  git worktree remove %s" % shlex.quote(path))
-        print("  git branch -D %s" % shlex.quote(branch))
-        print("  fast-forward the main checkout to origin/%s if it is on %s and git allows it" % (default, default))
+        if path and by_head:
+            print("  (worktree %s on branch %s is kept: it was matched by head commit, not by name)"
+                  % (shlex.quote(path), shlex.quote(branch)))
+        elif path:
+            print("  git worktree remove %s" % shlex.quote(path))
+            print("  git branch -D %s" % shlex.quote(branch))
+        if base == default:
+            print("  fast-forward the main checkout to origin/%s if it is on %s and git allows it" % (default, default))
         return 0
     # Spend the yes first (a failed store write must not leave a comment and an unspent grant),
     # then say so on the PR, then merge.
     if not merge_consent.consume_grant(orp, view["number"], head):
         raise Die(7, consent_refusal(view["number"], orp))
     import tempfile
-    note = 'Merge authorized by the user: "%s" (%s)\n' % (
-        " ".join(str(grant.get("prompt")).split()), merge_consent.stamp(float(grant["ts"]), cfg))
+    # Public comment: only the leading yes (or the typed `merge #N`); the rest of the reply stays local.
+    note = consent_note(grant, cfg)
     fd, tmp = tempfile.mkstemp(prefix="consent-", suffix=".md")
     try:
         with os.fdopen(fd, "w") as fh:
@@ -700,15 +948,23 @@ def cmd_merge(args, cfg):
         gh.run(merge[1:], main)
     except GhError as exc:
         raise Die(1, merge_failed_refusal(view["number"], orp, exc))
-    now = git(path, "rev-parse", "HEAD", check=False).stdout.strip()
-    if now != head or is_dirty(path):
+    now = git(path, "rev-parse", "HEAD", check=False).stdout.strip() if path else head
+    if not path:
+        print("merged PR #%s (%s into %s)" % (view["number"], branch, base))
+    elif by_head:
+        print("merged PR #%s; %s and branch %s are KEPT: the worktree was found by head commit, not by "
+              "name (its branch is not %s). Remove them yourself when done." % (view["number"], path, branch, head_ref))
+    elif now != head or is_dirty(path):
         print("merged PR #%s, but %s was NOT removed: it has new work since the gated head "
               "(%s). Branch %s kept." % (view["number"], path,
                                          "HEAD moved" if now != head else "uncommitted changes", branch))
     else:
         remove_worktree(main, path, branch)
         print("merged PR #%s; removed %s and branch %s" % (view["number"], path, branch))
-    print(ff_main(main, default))
+    if base == default:
+        print(ff_main(main, default))
+    else:
+        print("main checkout left alone: the PR merged into %s, not %s" % (base, default))
     try:
         import live
         title = " ".join(str(view.get("title") or branch).split())
@@ -727,6 +983,90 @@ def cmd_merge(args, cfg):
         live.add(main, text, cfg)
     except Exception as exc:
         print("warning: live context not updated (%s)" % exc, file=sys.stderr)
+    return 0
+
+
+def cmd_sync(args, cfg):
+    """Bring a PR branch up to date with its base by MERGING the base in and pushing plainly:
+    no rebase, no force-push (a force-push is blocked in auto mode, and a hand-chained rebase once
+    pushed a half-rebased HEAD)."""
+    main, common = repo_main()
+    default = default_branch(main)
+    gh = Gh(cfg)
+    path, branch, view = resolve_target(gh, main, args.name, allow_feature=False)
+    if view is None:
+        try:
+            view = gh.json(["pr", "view", branch, "--json", PR_FIELDS], main)
+        except GhError as exc:
+            if "no pull requests found" not in str(exc).lower():
+                raise Die(1, "gh failed, so the PR's base is unknown; refusing to guess: %s" % exc)
+            view = {}
+    if not isinstance(view, dict):
+        view = {}
+    if view and view.get("state") not in (None, "OPEN"):
+        raise Die(1, "PR #%s is %s, not OPEN; not syncing (a push would re-create a deleted branch)"
+                  % (view.get("number"), view.get("state")))
+    head_ref = view.get("headRefName") or branch
+    if not branch or branch == default:
+        raise Die(1, "%s is not on a non-default branch" % (path or branch))
+    if branch.startswith(FEATURE_PREFIX) or head_ref.startswith(FEATURE_PREFIX):
+        raise Die(1, "%s is a feature branch: syncing it with %s would put an unreviewed merge commit "
+                     "into the final feature PR. A feature branch is updated only by merging reviewed "
+                     "sub-PRs; resolve conflicts on a sub-PR branch (wt sync <sub-PR>) instead."
+                  % (head_ref, default))
+    if is_dirty(path):
+        raise Die(4, "%s has uncommitted changes; commit them, then retry" % path)
+    base = view.get("baseRefName") or recorded_base(main, branch) or default
+    cmds = [["git", "fetch", "origin"], ["git", "merge", "--no-edit", "origin/" + base],
+            ["git", "push", "origin", "HEAD:" + head_ref]]
+    if args.dry_run:
+        print("dry run, would do in %s:" % path)
+        for c in cmds:
+            print("  " + shlex.join(c))
+        return 0
+    r = git(path, "fetch", "origin", check=False)
+    if r.returncode != 0:
+        raise Die(1, "git fetch origin failed: %s" % r.stderr.strip())
+    if git(path, "rev-parse", "--verify", "-q", "refs/remotes/origin/" + base, check=False).returncode != 0:
+        raise Die(1, "origin/%s not found" % base)
+    if git(path, "merge-base", "--is-ancestor", "origin/" + base, "HEAD", check=False).returncode == 0:
+        here = gout(path, "rev-parse", "HEAD")
+        there = git(path, "rev-parse", "--verify", "-q", "refs/remotes/origin/" + head_ref,
+                    check=False).stdout.strip()
+        if here != there:
+            behind = bool(there) and git(path, "merge-base", "--is-ancestor", here, there,
+                                         check=False).returncode == 0
+            if behind:
+                raise Die(4, "%s already contains origin/%s, but local HEAD %s is BEHIND origin/%s (%s): there "
+                             "is nothing to push. Nothing was pushed. Update the worktree first: git -C %s "
+                             "merge --ff-only origin/%s"
+                          % (head_ref, base, here[:10], head_ref, there[:10], shlex.quote(path), head_ref))
+            raise Die(4, "%s already contains origin/%s, but local HEAD %s is not origin/%s (%s): there are "
+                         "unpushed commits (for example a merge left by a failed push). Nothing was pushed. "
+                         "Push them with: git -C %s push origin HEAD:%s"
+                      % (head_ref, base, here[:10], head_ref, there[:10] or "branch not on origin",
+                         shlex.quote(path), head_ref))
+        print("%s already contains origin/%s; nothing to sync, nothing pushed" % (head_ref, base))
+        return 0
+    r = git(path, "merge", "--no-edit", "origin/" + base, check=False)
+    if r.returncode != 0:
+        files = gout(path, "diff", "--name-only", "--diff-filter=U").splitlines()
+        git(path, "merge", "--abort", check=False)
+        print("merge of origin/%s conflicts in:" % base, file=sys.stderr)
+        for f in files or ["(unknown; see: git merge origin/%s)" % base]:
+            print("  " + f, file=sys.stderr)
+        raise Die(5, "merge aborted, worktree left as it was, nothing pushed. Resolve the conflicts "
+                     "by hand in %s (git merge origin/%s), commit, then push." % (path, base))
+    r = git(path, "push", "origin", "HEAD:" + head_ref, check=False)
+    if r.returncode != 0:
+        raise Die(1, "push of %s failed (not forced): %s\nA local merge commit %s was LEFT in %s. "
+                     "Retry the push with: git -C %s push origin HEAD:%s   or undo the merge with: "
+                     "git -C %s reset --hard ORIG_HEAD"
+                  % (head_ref, r.stderr.strip(), gout(path, "rev-parse", "HEAD")[:10], path,
+                     shlex.quote(path), head_ref, shlex.quote(path)))
+    print("merged origin/%s into %s and pushed it (no force)" % (base, head_ref))
+    print("NOTE: the head sha changed, so any earlier APPROVE verdict no longer applies. "
+          "A fresh review of the new head is needed before merging.")
     return 0
 
 
@@ -765,9 +1105,10 @@ def cmd_list(args, cfg):
         if prs is None and b and note is None:
             note = "PR state unavailable (gh or token command failed)"
         ahead = unpushed(main, w["path"], b) if b else 0
-        print("%-20s %-20s %s  %s  ahead=%d  pr=%s" % (
+        base = (recorded_base(main, b) if b else None) or default_branch(main)
+        print("%-20s %-20s %s  %s  ahead=%d  pr=%s  base=%s" % (
             os.path.basename(w["path"]), b or "(detached)", w["path"],
-            "dirty" if is_dirty(w["path"]) else "clean", ahead, _summary(prs)))
+            "dirty" if is_dirty(w["path"]) else "clean", ahead, _summary(prs), base))
         rows += 1
     if not rows:
         print("no worktrees besides the main checkout")
@@ -863,6 +1204,89 @@ def cmd_gc(args, cfg):
     return 0
 
 
+def cmd_feature_pr(args, cfg):
+    branch = _feature_name(args.name)
+    main, common = repo_main()
+    default = default_branch(main)
+    r = git(main, "fetch", "--prune", "origin", check=False)
+    if r.returncode != 0:
+        raise Die(1, "git fetch origin failed: %s" % r.stderr.strip())
+    if not has_remote_ref(main, branch):
+        raise Die(1, "origin/%s does not exist (create it with: wt.py feature %s)" % (branch, args.name))
+    gh = Gh(cfg)
+    tip = gout(main, "rev-parse", "origin/" + branch)
+    rng = "origin/%s..origin/%s" % (default, branch)
+    on_branch = set(gout(main, "rev-list", rng).split())
+    try:
+        found = gh.json(["pr", "list", "--base", branch, "--state", "merged",
+                         "--json", "number,title,headRefOid,mergeCommit,url", "--limit", "100"], main)
+        login = gh.run(["api", "user", "--jq", ".login"], main).strip()
+    except GhError as exc:
+        raise Die(1, "gh failed: %s" % exc)
+    if not login:
+        raise Die(1, "gh api user returned no login")
+    found = [p for p in found if isinstance(p, dict)] if isinstance(found, list) else []
+    # Only PRs whose merge commit is on the branch now: an older feat/<name> of the same name,
+    # or a force-pushed one, does not count.
+    subs = sorted((p for p in found if (p.get("mergeCommit") or {}).get("oid") in on_branch),
+                  key=lambda p: p.get("number") or 0)
+    verified, unverified = [], []
+    for p in subs:
+        try:
+            owner, repo = _owner_repo(p.get("url"))
+            comments = gh.json(["api", "--paginate", "repos/%s/%s/issues/%s/comments"
+                                % (owner, repo, p["number"])], main)
+            ok, msg = check_gate(comments if isinstance(comments, list) else [], login,
+                                 p.get("headRefOid") or "")
+        except (GhError, Die, KeyError) as exc:
+            ok, msg = False, "could not read the PR's comments (%s)" % getattr(exc, "msg", exc)
+        (verified if ok else unverified).append((p, msg))
+    covered = {(p.get("mergeCommit") or {}).get("oid") for p, _ in verified}
+    commits = gout(main, "log", "--first-parent", "--format=%H %s", rng).splitlines()
+    uncovered = [c for c in commits if c.split(" ", 1)[0] not in covered]
+    stat = gout(main, "diff", "--stat", "origin/%s...origin/%s" % (default, branch))
+    one = lambda t: " ".join(str(t).split())
+    lines = ["Final PR for feature `%s`: merges %s into %s." % (args.name, branch, default),
+             "This body describes %s at %s; if the branch moves, run `wt feature-pr %s` again to refresh it."
+             % (branch, tip, args.name), "",
+             "Sub-PRs merged into %s whose review verdict was checked (newest APPROVE by the configured "
+             "account at the PR's head sha):" % branch, ""]
+    lines += ["- #%s %s (approved at %s)" % (p.get("number"), one(p.get("title")), p.get("headRefOid"))
+              for p, _ in verified] or ["- none"]
+    unv_oids = {(p.get("mergeCommit") or {}).get("oid") for p, _ in unverified}
+    rows = ["#%s %s (%s)" % (p.get("number"), one(p.get("title")), why) for p, why in unverified]
+    rows += ["%s (no merged sub-PR produced it)" % c for c in uncovered if c.split(" ", 1)[0] not in unv_oids]
+    lines += ["", "NOT verified: review as new code (%d)" % len(rows), ""]
+    lines += ["- " + r for r in rows] or ["- none"]
+    lines += ["", "Combined diff against %s:" % default, "", "```", stat or "(empty)", "```"]
+    body = "\n".join(lines) + "\n"
+    title = args.title or "Feature: %s" % args.name
+    print(body)
+    try:
+        existing = gh.json(["pr", "list", "--head", branch, "--state", "open",
+                            "--json", "number,baseRefName,isCrossRepository", "--limit", "20"], main)
+    except GhError as exc:
+        raise Die(1, "gh failed: %s" % exc)
+    existing = [p for p in (existing if isinstance(existing, list) else [])
+                if isinstance(p, dict) and p.get("baseRefName") == default
+                and not p.get("isCrossRepository")]
+    if existing:
+        cmd = ["pr", "edit", str(existing[0]["number"]), "--body", body]
+        what = "refresh the body of PR #%s" % existing[0]["number"]
+    else:
+        cmd = ["pr", "create", "--head", branch, "--base", default, "--title", title, "--body", body]
+        what = "open the PR"
+    if args.dry_run:
+        print("dry run, would %s: gh %s" % (what, shlex.join(cmd)))
+        return 0
+    try:
+        out = gh.run(cmd, main)
+    except GhError as exc:
+        raise Die(1, "gh %s failed: %s" % (cmd[1], exc))
+    print(out.strip())
+    return 0
+
+
 def cmd_install_hooks(args, cfg):
     return install_hooks(args.repo, dry_run=args.dry_run)
 
@@ -873,12 +1297,23 @@ def build_parser():
     sub = ap.add_subparsers(dest="cmd")
     p = sub.add_parser("new")
     p.add_argument("name")
+    p.add_argument("--base")
+    p = sub.add_parser("feature")
+    p.add_argument("name")
+    p.add_argument("--dry-run", action="store_true")
+    p = sub.add_parser("feature-pr")
+    p.add_argument("name")
+    p.add_argument("--title")
+    p.add_argument("--dry-run", action="store_true")
     p = sub.add_parser("pr")
     p.add_argument("--title")
     p.add_argument("--body")
     p.add_argument("--dry-run", action="store_true")
     p = sub.add_parser("merge")
     p.add_argument("name", nargs="?")
+    p.add_argument("--dry-run", action="store_true")
+    p = sub.add_parser("sync")
+    p.add_argument("name")
     p.add_argument("--dry-run", action="store_true")
     sub.add_parser("list")
     p = sub.add_parser("rm")
@@ -892,7 +1327,7 @@ def build_parser():
     return ap
 
 
-COMMANDS = {"new": cmd_new, "pr": cmd_pr, "merge": cmd_merge, "list": cmd_list, "rm": cmd_rm,
+COMMANDS = {"feature": cmd_feature, "feature-pr": cmd_feature_pr, "new": cmd_new, "pr": cmd_pr, "merge": cmd_merge, "sync": cmd_sync, "list": cmd_list, "rm": cmd_rm,
             "gc": cmd_gc, "install-hooks": cmd_install_hooks}
 
 
@@ -929,19 +1364,31 @@ def canned(*names):
     return 1
 if a[:2] == ["pr", "list"]:
     st = a[a.index("--state") + 1]
-    head = a[a.index("--head") + 1]
     if os.path.exists(os.path.join(d, "fail_list")):
         sys.stderr.write("stub: gh pr list failed\n"); sys.exit(1)
+    if "--base" in a:
+        n = "pr_list_base_%s_%s.json" % (st, a[a.index("--base") + 1].replace("/", "_"))
+        if os.path.exists(os.path.join(d, n)):
+            sys.exit(canned(n))
+        print("[]"); sys.exit(0)
+    head = a[a.index("--head") + 1]
     for n in ("pr_list_%s_%s.json" % (st, head), "pr_list_%s.json" % st):
         if os.path.exists(os.path.join(d, n)):
             sys.exit(canned(n))
     print("[]"); sys.exit(0)
 if a[:2] == ["pr", "view"]:
+    if os.path.exists(os.path.join(d, "fail_view")):
+        sys.stderr.write("HTTP 502: bad gateway\n"); sys.exit(1)
+    if os.path.exists(os.path.join(d, "no_pr")):
+        sys.stderr.write('no pull requests found for branch "%s"\n' % a[2]); sys.exit(1)
+    if a[2].isdigit() and os.path.exists(os.path.join(d, "pr_view.json")) \
+            and json.load(open(os.path.join(d, "pr_view.json"))).get("number") != int(a[2]):
+        sys.stderr.write("Could not resolve to a PullRequest with the number of %s\n" % a[2]); sys.exit(1)
     sys.exit(canned("pr_view.json"))
 if a[:2] == ["api", "user"]:
     sys.exit(canned("login"))
 if a[0] == "api" and a[-1].endswith("/comments"):
-    sys.exit(canned("comments.json"))
+    sys.exit(canned("comments_%s.json" % a[-1].split("/")[-2], "comments.json"))
 if a[0] == "api" and any("/check-runs" in x for x in a):
     sys.exit(canned("check_runs.json")) if os.path.exists(os.path.join(d, "check_runs.json")) else sys.exit(print('{"total_count": 0, "check_runs": []}') or 0)
 if a[0] == "api" and any("/status" in x for x in a):
@@ -950,6 +1397,8 @@ if a[:2] == ["pr", "comment"]:
     if os.path.exists(os.path.join(d, "fail_comment")):
         sys.stderr.write("stub: comment failed\n"); sys.exit(1)
     print("https://github.com/example/proj/pull/7#issuecomment-9"); sys.exit(0)
+if a[:2] == ["pr", "edit"]:
+    print("https://github.com/example/proj/pull/%s" % a[2]); sys.exit(0)
 if a[:2] == ["pr", "create"]:
     print("https://github.com/example/proj/pull/7"); sys.exit(0)
 if a[:2] == ["pr", "merge"]:
@@ -1000,9 +1449,10 @@ def selftest():
         os.makedirs(env["HOME"])
         os.environ.update({k: env[k] for k in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM")})
 
-        def write_cfg(extra="", cap=1024, public=(), terms=None):
+        def write_cfg(extra="", cap=1024, public=(), terms=None, pre_commit=True):
             with open(cfgfile, "w") as fh:
                 fh.write('[wt]\ntoken_command = "echo test-token"\nsize_cap_kb = %d\n' % cap)
+                fh.write("pre_commit = %s\n" % ("true" if pre_commit else "false"))
                 fh.write("public_repos = [%s]\n" % ", ".join('"%s"' % p for p in public))
                 if terms:
                     fh.write('leak_terms = "%s"\n' % terms)
@@ -1484,9 +1934,11 @@ def selftest():
         setup_gate(capprove, v=cview, consent=False)
         rc, out, err = wt(cw, "merge")
         check("consent: APPROVE but no grant is refused with the ask text (7), nothing merged",
-              rc == 7 and "ask the user `merge #12?` and wait for their yes" in err and not merges(), (rc, err))
-        check("consent (#120): the refusal tells a session outside the PR's repo to name it",
-              "If this session's folder is not a checkout of example/proj, ask `merge #12 in example/proj?` instead." in err, err)
+              rc == 7 and "ask the user `merge #12 in example/proj?` and wait for their yes" in err and not merges(), (rc, err))
+        check("consent (#134): the refusal says a reply that named another repo grants nothing",
+              "the reply before it may have named another repo or PR URL, which grants nothing" in err, err)
+        check("consent (#120): the refusal always names the repo, and teaches the typed form too",
+              "ask the user `merge #12 in example/proj?`" in err and "type `merge #12 in example/proj`" in err, err)
         import re as _re
         asks = []
         for txt in (consent_refusal(12, "Example/Proj"), null_repo_refusal(12, "Example/Proj"),
@@ -1499,8 +1951,54 @@ def selftest():
             asks += found
         parsed = [merge_consent.parse_ask(a) for a in asks]
         check("consent (#120): every ask the five refusals print parses back to its PR and repo",
-              len(asks) == 9 and all(p_ and p_[0] == 12 for p_ in parsed)
-              and sorted(str(p_[1]).lower() for p_ in parsed) == ["example/proj"] * 5 + ["none"] * 4, (asks, parsed))
+              len(asks) == 5 and all(p_ and p_[0] == 12 for p_ in parsed)
+              and sorted(str(p_[1]).lower() for p_ in parsed) == ["example/proj"] * 5, (asks, parsed))
+        import time as _t
+        check("consent (reasons): the reason file sits beside the grants, inside the sandbox",
+              merge_consent.reasons_path().startswith(os.path.dirname(grants_file) + os.sep), merge_consent.reasons_path())
+        merge_consent.add_reason(12, "human_between", _t.time(), "sess-r")
+        rc, out, err = wt(cw, "merge")
+        check("consent (reasons): the refusal prints the newest recorded reason for the PR",
+              rc == 7 and "(human_between)" in err and "a human prompt came between the ask and the yes" in err
+              and not merges(), (rc, err))
+        check("consent (reasons): the typed form and the reason reach the null-repo refusal too",
+              "type `merge #12 in Example/Proj`" in null_repo_refusal(12, "Example/Proj")
+              and "(human_between)" in null_repo_refusal(12, "Example/Proj"))
+        merge_consent._write(merge_consent.reasons_path(), [], "reasons")
+        check("consent (reasons): no recorded reason, no reason sentence",
+              "Why the user's last yes" not in consent_refusal(12, "Example/Proj"))
+        # N5 (#183 round 3): another session's PR-less reason never explains this PR's refusal
+        saved_sid = os.environ.get("CLAUDE_CODE_SESSION_ID")
+        try:
+            os.environ["CLAUDE_CODE_SESSION_ID"] = "my-sess"
+            merge_consent.add_reason(None, "ask_not_single", _t.time(), "other-sess")
+            check("consent (N5): another session's PR-less reason is not printed",
+                  "Why the user's last yes" not in consent_refusal(12, "Example/Proj"), consent_refusal(12, "Example/Proj"))
+            merge_consent.add_reason(None, "ask_not_single", _t.time(), "my-sess")
+            check("consent (N5): this session's own PR-less reason is printed",
+                  "(ask_not_single)" in consent_refusal(12, "Example/Proj")
+                  and "recorded before a PR was known" in consent_refusal(12, "Example/Proj"))
+            os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
+            check("consent (N5): no session in the environment keeps the older behavior (newest PR-less reason)",
+                  "(ask_not_single)" in consent_refusal(12, "Example/Proj"))
+        finally:
+            if saved_sid is None:
+                os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
+            else:
+                os.environ["CLAUDE_CODE_SESSION_ID"] = saved_sid
+            merge_consent._write(merge_consent.reasons_path(), [], "reasons")
+        # N3: the public authorization comment carries only the leading yes
+        long_reply = "yes, and ask Dana @someone about #86\nprivate detail " * 3
+        note_ = consent_note({"prompt": long_reply, "ts": 1000.0}, {})
+        check("consent (N3): the PR comment holds the leading yes only, not what followed it",
+              note_.startswith('Merge authorized by the user: "yes" (') and "Dana" not in note_
+              and "@someone" not in note_ and "#86" not in note_ and "private" not in note_, note_)
+        check("consent (N3): a typed `merge #12` is posted as typed",
+              consent_note({"prompt": "merge #12", "ts": 1000.0}, {}).startswith(
+                  'Merge authorized by the user: "merge #12" ('))
+        check("consent (N3): a reply that is neither is not posted, never the raw text",
+              consent_note({"prompt": "something odd", "ts": 1000.0}, {}).startswith(
+                  'Merge authorized by the user: "reply not posted" ('))
         grant(13)
         rc, out, err = wt(cw, "merge")
         check("consent: a grant for #13 does not authorize #12", rc == 7 and not merges(), (rc, err))
@@ -1638,6 +2136,35 @@ def selftest():
         rc, out, err = wt(R13, "new", "w3")
         check("new: a hook-install failure warns, still prints the path, exit 0",
               rc == 0 and out.strip() == os.path.join(R13, ".worktrees", "w3") and "warning" in err, (rc, out, err))
+
+        # pre_commit = false (the default): `wt new` installs nothing and says how to enable it
+        write_cfg(pre_commit=False)
+        R14 = mkrepo("newnohook")
+        rc, out, err = wt(R14, "new", "w4")
+        check("new: pre_commit false installs no hook, prints one enabling line, still prints the path",
+              rc == 0 and out.strip() == os.path.join(R14, ".worktrees", "w4")
+              and not hook_present(os.path.join(R14, ".git"))
+              and err.count("[wt] pre_commit = true") == 1 and "install-hooks" in err, (rc, out, err))
+        rc, out, err = wt(T, "install-hooks", R14)
+        check("new: install-hooks still installs the hook explicitly when pre_commit is false",
+              rc == 0 and hook_present(os.path.join(R14, ".git")), (rc, out, err))
+        R16 = mkrepo("newhookspath")
+        g(R16, "config", "core.hooksPath", "myhooks")
+        rc, out, err = wt(R16, "new", "w7")
+        check("new: a core.hooksPath repo gets the accurate hooksPath line, not the enable hint",
+              rc == 0 and "core.hooksPath=myhooks" in err and "pre_commit = true" not in err
+              and not hook_present(os.path.join(R16, ".git")), (rc, out, err))
+        rc, out, err = wt(R14, "new", "w5")
+        check("new: nothing printed about the hook once it is present",
+              rc == 0 and "pre_commit" not in err, (rc, out, err))
+        write_cfg()
+        with open(cfgfile, "w") as fh:
+            fh.write('[wt]\ntoken_command = "echo test-token"\n')
+        R15 = mkrepo("newdefault")
+        rc, out, err = wt(R15, "new", "w6")
+        check("new: the default config (no pre_commit key) installs no hook",
+              rc == 0 and not hook_present(os.path.join(R15, ".git")), (rc, out, err))
+        write_cfg()
 
         # N4: an edited verdict comment is refused
         edited = dict(cm("me", verdict_line(APPROVE, sha), "2026-01-01T00:00:00Z", 5),
@@ -1841,6 +2368,526 @@ def selftest():
         r = sh(["git", "commit", "-q", "-m", "x"], R12)
         check("an unreadable staged blob is a finding, not a skip",
               r[0] != 0 and "could not be read" in r[1] + r[2], r)
+
+        # feature branches
+        RF = mkrepo("featrepo")
+        check("may_delete_head: plain head deletes", may_delete_head("sub", "main", "main", []) == (True, ""))
+        check("may_delete_head: another open PR targets it -> keep",
+              may_delete_head("sub", "main", "main", [4])[0] is False)
+        check("may_delete_head: unknown (gh failed) -> keep", may_delete_head("sub", "main", "main", None)[0] is False)
+        check("may_delete_head: feat/* into a feature base -> keep",
+              may_delete_head("feat/x", "feat/y", "main", [])[0] is False)
+        check("may_delete_head: final PR feat/* into default -> delete",
+              may_delete_head("feat/x", "main", "main", []) == (True, ""))
+        check("may_delete_head: final PR with an open PR targeting it -> keep",
+              may_delete_head("feat/x", "main", "main", [9])[0] is False)
+        rc, out, err = wt(RF, "feature", "bad/name")
+        check("feature: refuses a slash", rc == 1, (rc, err))
+        rc, out, err = wt(RF, "feature", "x", "--dry-run")
+        check("feature --dry-run pushes nothing",
+              rc == 0 and g(RF, "ls-remote", "--heads", "origin", "feat/x") == "", (rc, out, err))
+        rc, out, err = wt(RF, "feature", "x")
+        check("feature: creates feat/x on origin at the default tip, no worktree, no local branch",
+              rc == 0 and g(RF, "ls-remote", "--heads", "origin", "feat/x").split()[0] == g(RF, "rev-parse", "origin/main")
+              and g(RF, "branch", "--list", "feat/x") == "" and not os.path.exists(os.path.join(RF, ".worktrees")), (rc, out, err))
+        rc, out, err = wt(RF, "feature", "x")
+        check("feature: refuses when it already exists", rc == 1 and "already exists" in err, (rc, err))
+        rc, out, err = wt(RF, "new", "sub", "--base", "feat/nope")
+        check("new --base: refuses a base missing on origin", rc == 1 and "does not exist" in err, (rc, err))
+        rc, out, err = wt(RF, "new", "sub", "--base", "main")
+        check("new --base: refuses a non-feature base", rc == 1 and "bad --base" in err, (rc, err))
+        # advance main so a plain `new` and a `--base` one start from different commits
+        commit(RF, "later.txt", "l\n", "main moves on")
+        g(RF, "push", "-q", "origin", "main")
+        rc, out, err = wt(RF, "new", "sub", "--base", "feat/x")
+        PS = os.path.join(RF, ".worktrees", "sub")
+        check("new --base: cuts from origin/feat/x and records the base",
+              rc == 0 and g(PS, "rev-parse", "HEAD") == g(RF, "rev-parse", "origin/feat/x")
+              and g(PS, "rev-parse", "HEAD") != g(RF, "rev-parse", "origin/main")
+              and g(RF, "config", "--get", "branch.sub.wt-base") == "feat/x", (rc, out, err))
+        wt(RF, "new", "plain")
+        PP = os.path.join(RF, ".worktrees", "plain")
+        check("new without --base records nothing and cuts from the default",
+              sh(["git", "config", "--get", "branch.plain.wt-base"], RF)[0] == 1
+              and g(PP, "rev-parse", "HEAD") == g(RF, "rev-parse", "origin/main"))
+        commit(PS, "s.txt", "s\n", "sub work")
+        rc, out, err = wt(PS, "pr", "--dry-run", "--title", "T")
+        check("pr --dry-run targets the recorded base", rc == 0 and "--base feat/x" in out, (rc, out, err))
+        commit(PP, "p.txt", "p\n", "plain work")
+        rc, out, err = wt(PP, "pr", "--dry-run", "--title", "T")
+        check("pr --dry-run falls back to the default branch", rc == 0 and "--base main" in out, (rc, out, err))
+        reset_stub()
+        rc, out, err = wt(PS, "pr", "--title", "Sub")
+        check("pr opens against the recorded base", rc == 0 and any(
+            e["argv"][:2] == ["pr", "create"] and e["argv"][e["argv"].index("--base") + 1] == "feat/x"
+            for e in log()), (rc, out, err, log()))
+        rc, out, err = wt(RF, "list")
+        check("list shows each worktree's base",
+              rc == 0 and "base=feat/x" in out and "base=main" in out, out)
+
+        sub_head = g(PS, "rev-parse", "HEAD")
+        sub_view = {"number": 7, "headRefOid": sub_head, "state": "OPEN", "baseRefName": "feat/x",
+                    "title": "Sub", "url": "https://github.com/example/proj/pull/7"}
+        sub_ok = [cm("me", verdict_line(APPROVE, sub_head), "2026-01-02T00:00:00Z", 2)]
+        setup_gate(sub_ok, v=sub_view, consent=False)
+        rc, out, err = wt(PS, "merge")
+        check("feature merge: the consent gate still applies (7)", rc == 7, (rc, err))
+        setup_gate([cm("me", verdict_line(CHANGES, sub_head), "2026-01-02T00:00:00Z", 2)], v=sub_view)
+        rc, out, err = wt(PS, "merge")
+        check("feature merge: the verdict gate still applies (6)", rc == 6, (rc, err))
+        setup_gate(sub_ok, v=sub_view)
+        rc, out, err = wt(PS, "merge", "--dry-run")
+        check("feature merge --dry-run: names the base, deletes the sub branch, no main ff",
+              rc == 0 and "PR base feat/x" in out and "--delete-branch" in out and "fast-forward" not in out, (rc, out, err))
+        setup_gate(sub_ok, v=sub_view)
+        canned("pr_list_base_open_sub.json", [{"number": 8}])
+        rc, out, err = wt(PS, "merge", "--dry-run")
+        check("merge keeps a head branch that another open PR targets (any merge)",
+              rc == 0 and "--delete-branch" not in out and "#8 target sub" in out, (rc, out, err))
+        setup_gate(sub_ok, v=sub_view)
+        rc, out, err = wt(PS, "merge")
+        mc = [e["argv"] for e in log() if e["argv"][:2] == ["pr", "merge"]]
+        check("feature merge: merges, removes worktree and local branch, leaves main alone",
+              rc == 0 and len(mc) == 1 and "--delete-branch" in mc[0] and not os.path.exists(PS)
+              and g(RF, "branch", "--list", "sub") == "" and "left alone" in out, (rc, out, err, mc))
+        setup_gate([cm("me", verdict_line(APPROVE, g(PP, "rev-parse", "HEAD")), "2026-01-02T00:00:00Z", 2)],
+                   v=dict(sub_view, headRefOid=g(PP, "rev-parse", "HEAD"), baseRefName="main"))
+        g(PP, "push", "-q", "-u", "origin", "plain")
+        rc, out, err = wt(PP, "merge", "--dry-run")
+        check("a plain merge into the default branch is unchanged (ff, delete)",
+              rc == 0 and "--delete-branch" in out and "fast-forward" in out, (rc, out, err))
+
+        # feature-pr: sub-PR 7's squash commit is on feat/x; one extra commit is not
+        g(RF, "fetch", "-q", "origin")
+        g(RF, "push", "-q", "origin", sub_head + ":refs/heads/feat/x")
+        g(RF, "checkout", "-q", "--detach", sub_head)
+        commit(RF, "extra.txt", "e\n", "unreviewed conflict fix")
+        xs = g(RF, "rev-parse", "HEAD")
+        g(RF, "checkout", "-q", "main")
+        g(RF, "push", "-q", "origin", xs + ":refs/heads/feat/x")
+        reset_stub()
+        subs_json = [{"number": 7, "title": "Sub", "headRefOid": sub_head, "mergeCommit": {"oid": sub_head},
+                      "url": "https://github.com/example/proj/pull/7"}]
+        canned("pr_list_base_merged_feat_x.json", subs_json)
+        canned("login", "me\n")
+        canned("comments_7.json", sub_ok)
+        rc, out, err = wt(RF, "feature-pr", "x", "--dry-run")
+        check("feature-pr --dry-run lists the verified sub-PR with its approved head and flags the uncovered commit",
+              rc == 0 and "#7 Sub (approved at %s)" % sub_head in out
+              and "unreviewed conflict fix" in out and "NOT verified: review as new code (1)" in out
+              and "--base main" in out and ("feat/x at %s" % xs) in out
+              and "--head feat/x" in out and "s.txt" in out
+              and not any(e["argv"][:2] == ["pr", "create"] for e in log()), (rc, out, err))
+        rc, out, err = wt(RF, "feature-pr", "x")
+        pc = [e["argv"] for e in log() if e["argv"][:2] == ["pr", "create"]]
+        check("feature-pr opens feat/x into the default branch", rc == 0 and len(pc) == 1
+              and pc[0][pc[0].index("--base") + 1] == "main" and pc[0][pc[0].index("--head") + 1] == "feat/x", (rc, err, pc))
+        rc, out, err = wt(RF, "feature-pr", "nope")
+        check("feature-pr refuses a feature that is not on origin", rc == 1 and "does not exist" in err, (rc, err))
+        final_view = {"number": 9, "headRefOid": xs, "state": "OPEN", "baseRefName": "main", "title": "Feature: x",
+                      "url": "https://github.com/example/proj/pull/9"}
+        final_ok = [cm("me", verdict_line(APPROVE, xs), "2026-01-02T00:00:00Z", 2)]
+        setup_gate(final_ok, v=final_view)
+        rc, out, err = wt(RF, "merge", "feat/x", "--dry-run")
+        check("final PR: merge by branch name, no worktree, deletes feat/x when nothing targets it",
+              rc == 0 and "--delete-branch" in out and "worktree remove" not in out, (rc, out, err))
+        setup_gate(final_ok, v=final_view)
+        canned("pr_list_base_open_feat_x.json", [{"number": 11}])
+        rc, out, err = wt(RF, "merge", "feat/x", "--dry-run")
+        check("final PR keeps feat/x while an open PR targets it", rc == 0 and "--delete-branch" not in out, (rc, out, err))
+        setup_gate([], v=final_view, consent=False)
+        rc, out, err = wt(RF, "merge", "feat/x")
+        check("final PR: the verdict gate still applies (6)", rc == 6, (rc, err))
+        setup_gate(final_ok, v=final_view, consent=False)
+        rc, out, err = wt(RF, "merge", "feat/x")
+        check("final PR: the consent gate still applies (7)", rc == 7, (rc, err))
+        setup_gate(final_ok, v=final_view)
+        rc, out, err = wt(RF, "merge", "feat/x")
+        mc = [e["argv"] for e in log() if e["argv"][:2] == ["pr", "merge"]]
+        check("final PR: merges and ff's the main checkout", rc == 0 and len(mc) == 1 and "--delete-branch" in mc[0], (rc, out, err, mc))
+        setup_gate(final_ok, v=dict(final_view, baseRefName="feat/y"))
+        rc, out, err = wt(RF, "merge", "feat/x", "--dry-run")
+        check("a feat/* head merged into another feature branch is never deleted",
+              rc == 0 and "--delete-branch" not in out, (rc, out, err))
+
+        # fix round 1: verified approvals, lookups that fail closed, base mismatch, prune + lease
+        reset_stub()
+        canned("pr_list_base_merged_feat_x.json", subs_json + [
+            {"number": 5, "title": "Old", "headRefOid": "d" * 40, "mergeCommit": {"oid": "f" * 40},
+             "url": "https://github.com/example/proj/pull/5"}])
+        canned("login", "me\n")
+        canned("comments_7.json", [cm("me", verdict_line(CHANGES, sub_head), "2026-01-02T00:00:00Z", 2)])
+        rc, out, err = wt(RF, "feature-pr", "x", "--dry-run")
+        check("feature-pr: a sub-PR without an APPROVE is NOT verified, never 'approved', and its commit is not covered",
+              rc == 0 and "(approved at %s)" % sub_head not in out and "- #7 Sub (the newest verdict is CHANGES" in out
+              and "NOT verified: review as new code (2)" in out, (rc, out, err))
+        check("feature-pr: a PR whose merge commit is not on the branch is not listed", "#5 " not in out, out)
+        canned("comments_7.json", sub_ok)
+        canned("pr_list_open.json", [{"number": 9, "baseRefName": "main"}])
+        rc, out, err = wt(RF, "feature-pr", "x")
+        calls = [e["argv"] for e in log()]
+        check("feature-pr is re-runnable: an existing final PR gets its body refreshed, not a failing create",
+              rc == 0 and any(c[:3] == ["pr", "edit", "9"] and "--body" in c for c in calls)
+              and not any(c[:2] == ["pr", "create"] for c in calls), (rc, out, err, calls))
+        canned("pr_list_open.json", [{"number": 12, "baseRefName": "main", "isCrossRepository": True},
+                                     {"number": 9, "baseRefName": "main", "isCrossRepository": False}])
+        n0 = len(log())
+        rc, out, err = wt(RF, "feature-pr", "x")
+        calls = [e["argv"] for e in log()][n0:]
+        check("feature-pr: an open PR from a fork with the same branch name is skipped, never edited",
+              rc == 0 and any(c[:3] == ["pr", "edit", "9"] for c in calls)
+              and not any(c[:3] == ["pr", "edit", "12"] for c in calls), (rc, out, err, calls))
+        lists = [c for c in calls if c[:3] == ["pr", "list", "--head"] and c[3:4] == ["feat/x"]]
+        check("feature-pr: the open-PR lookup asks gh for isCrossRepository (the stub serves canned JSON whatever --json says)",
+              len(lists) == 1 and "--json" in lists[0]
+              and "isCrossRepository" in lists[0][lists[0].index("--json") + 1].split(","), lists)
+        canned("pr_list_open.json", [{"number": 12, "baseRefName": "main", "isCrossRepository": True}])
+        n0 = len(log())
+        rc, out, err = wt(RF, "feature-pr", "x")
+        calls = [e["argv"] for e in log()][n0:]
+        check("feature-pr: only a fork PR open means a new PR is created, the fork's is untouched",
+              rc == 0 and any(c[:2] == ["pr", "create"] for c in calls)
+              and not any(c[:2] == ["pr", "edit"] for c in calls), (rc, out, err, calls))
+        setup_gate(final_ok, v=final_view)
+        canned("pr_list_base_open_feat_x.json", '{"unexpected": true}')
+        rc, out, err = wt(RF, "merge", "feat/x", "--dry-run")
+        check("open-PR lookup: a non-list answer keeps the branch",
+              rc == 0 and "--delete-branch" not in out and "could not check" in out, (rc, out, err))
+        setup_gate(final_ok, v=final_view)
+        open(os.path.join(stubdir, "fail_list"), "w").write("1")
+        rc, out, err = wt(RF, "merge", "feat/x")
+        mc = [e["argv"] for e in log() if e["argv"][:2] == ["pr", "merge"]]
+        check("open-PR lookup: a failed lookup keeps the branch end to end (real merge, no --delete-branch)",
+              rc == 0 and len(mc) == 1 and "--delete-branch" not in mc[0] and "could not check" in out, (rc, out, err, mc))
+        rc, out, err = wt(RF, "merge", "feat/nope")
+        check("merge of a feat branch missing on origin is refused up front (4)", rc == 4 and "not found" in err, (rc, err))
+        # base mismatch
+        rc, out, err = wt(RF, "new", "sub2", "--base", "feat/x")
+        PS2 = os.path.join(RF, ".worktrees", "sub2")
+        commit(PS2, "s2.txt", "s2\n", "sub2 work")
+        g(PS2, "push", "-q", "-u", "origin", "sub2")
+        h2 = g(PS2, "rev-parse", "HEAD")
+        setup_gate([cm("me", verdict_line(APPROVE, h2), "2026-01-02T00:00:00Z", 2)],
+                   v=dict(sub_view, headRefOid=h2, baseRefName="main"))
+        rc, out, err = wt(PS2, "merge")
+        check("merge refuses when the PR was retargeted away from the recorded base, naming both",
+              rc == 1 and "feat/x" in err and "main" in err and "retarget" in err
+              and not any(e["argv"][:2] == ["pr", "merge"] for e in log()), (rc, out, err))
+        setup_gate([cm("me", verdict_line(APPROVE, h2), "2026-01-02T00:00:00Z", 2)],
+                   v=dict(sub_view, headRefOid=h2, baseRefName="feat/x"))
+        rc, out, err = wt(PS2, "merge", "--dry-run")
+        check("merge with a matching base proceeds and prints the base", rc == 0 and "merges sub2 into feat/x" in out, (rc, out, err))
+        # prune + lease
+        rc, out, err = wt(RF, "feature", "y", "--dry-run")
+        check("feature pushes with a lease that expects the branch absent",
+              rc == 0 and "--force-with-lease=refs/heads/feat/y:" in out, (rc, out, err))
+        rc, out, err = wt(RF, "feature", "y")
+        check("feature y created", rc == 0 and g(RF, "ls-remote", "--heads", "origin", "feat/y") != "", (rc, err))
+        sh(["git", "--git-dir", os.path.join(T, "featrepo.git"), "update-ref", "-d", "refs/heads/feat/y"], T)
+        rc, out, err = wt(RF, "new", "sub3", "--base", "feat/y")
+        check("new --base prunes: a feature branch deleted on origin is not a base (stale tracking ref)",
+              rc == 1 and "does not exist" in err, (rc, err))
+        rc, out, err = wt(RF, "feature", "y")
+        check("feature prunes: a branch deleted on origin can be created again", rc == 0, (rc, err))
+
+        # merge by PR number, a mismatched head branch name, and `wt sync`
+        def pushed_as(name, remote_name):
+            wt(R, "new", name)
+            pp = os.path.join(R, ".worktrees", name)
+            commit(pp, name + ".txt", name + "\n")
+            g(pp, "push", "-q", "origin", "HEAD:" + remote_name)
+            return pp, g(pp, "rev-parse", "HEAD")
+
+        def merge_ready(v, pr_head):
+            setup_gate([cm("me", verdict_line(APPROVE, pr_head), "2026-01-02T00:00:00Z", 2)], v=v)
+            canned("check_runs.json", {"total_count": 0, "check_runs": []})
+
+        bn, bn_sha = pushed_wt("bynum")
+        bview = dict(view, number=31, headRefOid=bn_sha, headRefName="bynum", baseRefName="main",
+                     url="https://github.com/example/proj/pull/31")
+        merge_ready(bview, bn_sha)
+        rc, out, err = wt(R, "merge", "31", "--dry-run")
+        check("merge by PR number: finds the worktree on the PR's head branch",
+              rc == 0 and "merges bynum into main" in out and "user consent found" in out, (rc, out, err))
+        rc, out, err = wt(R, "merge", "#31", "--dry-run")
+        check("merge by #PR number works too", rc == 0 and "merges bynum into main" in out, (rc, out, err))
+        rc, out, err = wt(R, "merge", "31")
+        mc = [e["argv"] for e in log() if e["argv"][:2] == ["pr", "merge"]]
+        check("merge by PR number merges that PR, pinned to the head, consent keyed on (repo, number)",
+              rc == 0 and len(mc) == 1 and mc[0][2] == "31" and bn_sha in mc[0] and not os.path.isdir(bn),
+              (rc, out, err, mc))
+        rc, out, err = wt(R, "merge", "9999")
+        check("merge of a number that is neither a worktree nor a PR here is refused",
+              rc == 1 and "gh failed" in err and "9999" in err
+              and "PullRequest" in err, (rc, err))
+
+        wn, wn_sha = pushed_wt("77")
+        na, na_sha = pushed_wt("numa")
+        nview = dict(view, number=77, headRefOid=na_sha, headRefName="numa", baseRefName="main",
+                     url="https://github.com/example/proj/pull/77")
+        merge_ready(nview, na_sha)
+        rc, out, err = wt(R, "merge", "77", "--dry-run")
+        check("merge: a worktree named like a number wins over the PR number",
+              rc == 4 and "PR head" in err and "merges" not in out, (rc, out, err))
+
+        mm, mm_sha = pushed_as("mmlocal", "mmremote")
+        mview = dict(view, number=33, headRefOid=mm_sha, headRefName="mmremote", baseRefName="main",
+                     url="https://github.com/example/proj/pull/33")
+        merge_ready(mview, mm_sha)
+        rc, out, err = wt(R, "merge", "33", "--dry-run")
+        check("merge: local branch name differs from the PR head name; pushed check uses the PR head sha",
+              rc == 0 and "merges mmremote into main" in out and "--delete-branch" in out, (rc, out, err))
+        canned("pr_list_base_open_mmremote.json", [{"number": 99}])
+        rc, out, err = wt(R, "merge", "33", "--dry-run")
+        check("merge: the #178 check asks about headRefName, so a PR targeting mmremote keeps the branch",
+              rc == 0 and "--delete-branch" not in out and "#99 target mmremote" in out, (rc, out, err))
+        check("merge: open-PR lookup used the head name, never the local name",
+              any(e["argv"][:2] == ["pr", "list"] and "mmremote" in e["argv"] for e in log())
+              and not any(e["argv"][:2] == ["pr", "list"] and "mmlocal" in e["argv"] for e in log()))
+        commit(mm, "mm2.txt", "more\n")
+        rc, out, err = wt(R, "merge", "mmlocal", "--dry-run")
+        check("merge: an unpushed commit on a mismatched branch is still refused (4)",
+              rc == 4 and "push first" in err, (rc, err))
+
+        SR = mkrepo("syncrepo")
+
+        def sync_wt(name, remote_name=None, fname=None, text="x\n"):
+            wt(SR, "new", name)
+            pp = os.path.join(SR, ".worktrees", name)
+            commit(pp, fname or name + ".txt", text)
+            g(pp, "push", "-q", "origin", "HEAD:" + (remote_name or name))
+            g(pp, "fetch", "-q", "origin")
+            return pp
+
+        def advance_main(fname, text):
+            commit(SR, fname, text, "main moves")
+            g(SR, "push", "-q", "origin", "main")
+
+        sa = sync_wt("synca")
+        advance_main("m1.txt", "m1\n")
+        reset_stub()
+        canned("no_pr", "1")   # the stub's `pr view` answers "no pull requests found for branch"
+        rc, out, err = wt(SR, "sync", "synca")
+        g(sa, "fetch", "-q", "origin")
+        check("sync clean: merges the base, pushes plainly, reminds that the head sha changed",
+              rc == 0 and "no force" in out and "fresh review" in out
+              and g(sa, "rev-parse", "HEAD") == g(sa, "rev-parse", "origin/synca")
+              and len(g(sa, "rev-list", "--parents", "-n1", "HEAD").split()) == 3
+              and os.path.exists(os.path.join(sa, "m1.txt")), (rc, out, err))
+        before = g(sa, "rev-parse", "origin/synca")
+        rc, out, err = wt(SR, "sync", "synca")
+        check("sync up to date: says so and pushes nothing",
+              rc == 0 and "nothing pushed" in out and g(sa, "rev-parse", "origin/synca") == before, (rc, out, err))
+
+        sb = sync_wt("syncb", fname="README", text="branch side\n")
+        advance_main("README", "main side\n")
+        sb_head = g(sb, "rev-parse", "HEAD")
+        rc, out, err = wt(SR, "sync", "syncb")
+        g(sb, "fetch", "-q", "origin")
+        check("sync conflict: aborts, names the files, exits 5, pushes nothing",
+              rc == 5 and "README" in err and g(sb, "rev-parse", "HEAD") == sb_head
+              and g(sb, "rev-parse", "origin/syncb") == sb_head and not is_dirty(sb)
+              and sh(["git", "rev-parse", "-q", "--verify", "MERGE_HEAD"], sb)[0] != 0, (rc, out, err))
+
+        sf = sync_wt("featwt")
+        g(sf, "branch", "-m", "feat/featwt")
+        sf_head = g(sf, "rev-parse", "HEAD")
+        rc, out, err = wt(SR, "sync", "featwt")
+        check("sync refuses a feat/ branch and says why",
+              rc == 1 and "feature branch" in err and "unreviewed merge" in err
+              and g(sf, "rev-parse", "HEAD") == sf_head, (rc, out, err))
+
+        sc = sync_wt("syncc")
+        advance_main("m3.txt", "m3\n")
+        sc_head = g(sc, "rev-parse", "HEAD")
+        rc, out, err = wt(SR, "sync", "syncc", "--dry-run")
+        check("sync --dry-run prints the commands and changes nothing",
+              rc == 0 and "git merge --no-edit origin/main" in out and "HEAD:syncc" in out
+              and "--force" not in out and g(sc, "rev-parse", "HEAD") == sc_head, (rc, out, err))
+        open(os.path.join(sc, "wip.txt"), "w").write("w\n")
+        rc, out, err = wt(SR, "sync", "syncc")
+        check("sync refuses a dirty worktree (4)", rc == 4 and "uncommitted" in err, (rc, err))
+        os.remove(os.path.join(sc, "wip.txt"))
+
+        sd = sync_wt("syncd", remote_name="syncd-remote")
+        advance_main("m4.txt", "m4\n")
+        sd_head = g(sd, "rev-parse", "HEAD")
+        reset_stub()
+        canned("pr_view.json", {"number": 61, "headRefName": "syncd-remote", "headRefOid": sd_head,
+                                "baseRefName": "main", "state": "OPEN",
+                                "url": "https://github.com/example/proj/pull/61"})
+        rc, out, err = wt(SR, "sync", "61")
+        g(sd, "fetch", "-q", "origin")
+        check("sync by PR number: merges the PR's base and pushes to the PR's head branch name",
+              rc == 0 and g(sd, "rev-parse", "HEAD") == g(sd, "rev-parse", "origin/syncd-remote")
+              and g(sd, "rev-parse", "HEAD") != sd_head and os.path.exists(os.path.join(sd, "m4.txt")),
+              (rc, out, err))
+
+        # fix round 1 (#180): base, state, push failure, PR-number resolution
+        TCL = os.path.join(T, "syncclone")
+        g(T, "clone", "-q", os.path.join(T, "syncrepo.git"), TCL)
+        wt(SR, "feature", "bx")
+        sx = sync_wt("subx")           # placeholder; recut below with --base
+        g(SR, "worktree", "remove", "--force", sx)
+        g(SR, "branch", "-D", "subx")
+        g(SR, "push", "-q", "origin", "--delete", "subx")
+        wt(SR, "new", "subx", "--base", "feat/bx")
+        sx = os.path.join(SR, ".worktrees", "subx")
+        commit(sx, "subx.txt", "s\n")
+        g(sx, "push", "-q", "origin", "HEAD:subx")
+        g(TCL, "fetch", "-q", "origin")
+        g(TCL, "checkout", "-q", "-B", "feat/bx", "origin/feat/bx")
+        commit(TCL, "fbx.txt", "fbx\n", "feature moves")
+        g(TCL, "push", "-q", "origin", "feat/bx")
+        advance_main("m5.txt", "m5\n")
+        reset_stub()
+        canned("fail_view", "1")
+        sx_head = g(sx, "rev-parse", "HEAD")
+        rc, out, err = wt(SR, "sync", "subx")
+        g(sx, "fetch", "-q", "origin")
+        check("sync: a gh failure (not 'no PR') refuses, pushes nothing",
+              rc == 1 and "refusing to guess" in err and g(sx, "rev-parse", "origin/subx") == sx_head
+              and g(sx, "rev-parse", "HEAD") == sx_head, (rc, out, err))
+        reset_stub()
+        canned("no_pr", "1")
+        rc, out, err = wt(SR, "sync", "subx")
+        check("sync with no PR yet uses the base recorded by `wt new --base`, not main",
+              rc == 0 and os.path.exists(os.path.join(sx, "fbx.txt"))
+              and not os.path.exists(os.path.join(sx, "m5.txt")), (rc, out, err))
+
+        for st in ("MERGED", "CLOSED"):
+            se = sync_wt("sync" + st.lower())
+            advance_main("m6%s.txt" % st, "m6\n")
+            reset_stub()
+            canned("pr_view.json", {"number": 70, "headRefName": "sync" + st.lower(), "state": st,
+                                    "headRefOid": g(se, "rev-parse", "HEAD"), "baseRefName": "main",
+                                    "url": "https://github.com/example/proj/pull/70"})
+            se_head = g(se, "rev-parse", "HEAD")
+            rc, out, err = wt(SR, "sync", "sync" + st.lower())
+            check("sync refuses a %s PR (exit 1, names the state) and leaves the worktree HEAD alone" % st,
+                  rc == 1 and st in err and g(se, "rev-parse", "HEAD") == se_head, (rc, out, err))
+
+        sfl = sync_wt("syncfail")
+        advance_main("m7.txt", "m7\n")
+        reset_stub()
+        canned("no_pr", "1")
+        sfl_head = g(sfl, "rev-parse", "HEAD")
+        hook = os.path.join(T, "syncrepo.git", "hooks", "pre-receive")
+        open(hook, "w").write("#!/bin/sh\nexit 1\n")
+        os.chmod(hook, 0o755)
+        rc, out, err = wt(SR, "sync", "syncfail")
+        merged_sha = g(sfl, "rev-parse", "HEAD")
+        check("sync: a failed push says a local merge was left, names the sha and both ways out",
+              rc == 1 and "LEFT" in err and merged_sha[:10] in err and "reset --hard ORIG_HEAD" in err
+              and "push origin HEAD:syncfail" in err and merged_sha != sfl_head, (rc, out, err))
+        rc, out, err = wt(SR, "sync", "syncfail")
+        check("sync retry after a failed push does not say 'nothing to sync': it names the unpushed commits (4)",
+              rc == 4 and "unpushed" in err and "nothing to sync" not in out, (rc, out, err))
+        os.remove(hook)
+        g(sfl, "push", "-q", "origin", "HEAD:syncfail")
+        rc, out, err = wt(SR, "sync", "syncfail")
+        check("sync after the retry push: now truly up to date", rc == 0 and "nothing pushed" in out, (rc, out, err))
+
+        sbh = sync_wt("syncbehind")
+        reset_stub()
+        canned("no_pr", "1")
+        g(TCL, "fetch", "-q", "origin")
+        g(TCL, "checkout", "-q", "-B", "syncbehind", "origin/syncbehind")
+        commit(TCL, "elsewhere.txt", "e\n", "pushed from another clone")
+        g(TCL, "push", "-q", "origin", "syncbehind")
+        sbh_head = g(sbh, "rev-parse", "HEAD")
+        rc, out, err = wt(SR, "sync", "syncbehind")
+        check("sync (#180 N3): a HEAD BEHIND origin/<head> says behind and nothing to push, not 'unpushed commits'",
+              rc == 4 and "BEHIND" in err and "unpushed" not in err and "ff-only" in err
+              and g(sbh, "rev-parse", "HEAD") == sbh_head, (rc, out, err))
+
+        sg = sync_wt("syncreset")
+        advance_main("m8.txt", "m8\n")
+        sg_head = g(sg, "rev-parse", "HEAD")
+        open(hook, "w").write("#!/bin/sh\nexit 1\n")
+        os.chmod(hook, 0o755)
+        rc, out, err = wt(SR, "sync", "syncreset")
+        os.remove(hook)
+        g(sg, "reset", "-q", "--hard", "ORIG_HEAD")
+        check("sync: the printed `reset --hard ORIG_HEAD` undoes the left merge",
+              rc == 1 and g(sg, "rev-parse", "HEAD") == sg_head, (rc, err))
+
+        # PR-number resolution
+        wt(R, "new", "fzbase")  # unused branch name guard: keep R's own worktrees distinct
+        g(R, "worktree", "remove", "--force", os.path.join(R, ".worktrees", "fzbase"))
+        g(R, "branch", "-D", "fzbase")
+        wt(R, "feature", "fz")
+        wt(R, "new", "fzsub", "--base", "feat/fz")
+        g(R, "fetch", "-q", "origin")
+        fz_tip = g(R, "rev-parse", "origin/feat/fz")
+        fview = dict(view, number=80, headRefName="feat/fz", headRefOid=fz_tip, baseRefName="main",
+                     url="https://github.com/example/proj/pull/80")
+        merge_ready(fview, fz_tip)
+        rc, out, err = wt(R, "merge", "80", "--dry-run")
+        check("merge by the final feature PR's number: the feat/ branch wins over a fresh sub worktree at its tip",
+              rc == 0 and "merges feat/fz into main" in out
+              and os.path.isdir(os.path.join(R, ".worktrees", "fzsub")), (rc, out, err))
+
+        up = os.path.join(R, ".worktrees", "upm")
+        wt(R, "new", "upm")
+        commit(up, "upm.txt", "u\n")
+        g(up, "push", "-q", "-u", "origin", "HEAD:upm-other")
+        up_sha = g(up, "rev-parse", "HEAD")
+        uview = dict(view, number=81, headRefName="different", headRefOid=up_sha, baseRefName="main",
+                     url="https://github.com/example/proj/pull/81")
+        merge_ready(uview, up_sha)
+        rc, out, err = wt(R, "merge", "81", "--dry-run")
+        check("merge by number: a sha-matched worktree tracking a differently named upstream is refused",
+              rc == 1 and "tracks origin/upm-other" in err and os.path.isdir(up), (rc, out, err))
+
+        wt(R, "new", "twa")
+        wt(R, "new", "twb")
+        tsha = g(os.path.join(R, ".worktrees", "twa"), "rev-parse", "HEAD")
+        tview = dict(view, number=82, headRefName="nomatch", headRefOid=tsha, baseRefName="main",
+                     url="https://github.com/example/proj/pull/82")
+        merge_ready(tview, tsha)
+        rc, out, err = wt(R, "merge", "82", "--dry-run")
+        check("merge by number: two worktrees at the PR's head commit are refused",
+              rc == 1 and "more than one worktree" in err, (rc, out, err))
+
+        so, so_sha = pushed_as("shaonly", "shaonly-remote")
+        sview = dict(view, number=83, headRefName="shaonly-remote", headRefOid=so_sha, baseRefName="main",
+                     url="https://github.com/example/proj/pull/83")
+        merge_ready(sview, so_sha)
+        rc, out, err = wt(R, "merge", "83", "--dry-run")
+        check("merge by number: a lone sha-matched worktree that tracks only its base (the cut-from allowance) is accepted",
+              rc == 0 and "merges shaonly-remote into main" in out, (rc, out, err))
+        check("merge by number (#180 N1): a worktree found only by head commit is not slated for removal",
+              "git worktree remove" not in out and "kept: it was matched by head commit" in out, out)
+        rc, out, err = wt(R, "merge", "83")
+        check("merge by number (#180 N1): the merge goes through but the sha-matched worktree and branch are KEPT",
+              rc == 0 and "KEPT" in out and os.path.isdir(so)
+              and g(R, "rev-parse", "--verify", "-q", "refs/heads/shaonly") != "", (rc, out, err))
+
+        ah, ah_sha = pushed_as("aheadn", "aheadn-remote")
+        commit(ah, "aheadn2.txt", "local only\n")
+        aview = dict(view, number=84, headRefName="aheadn-remote", headRefOid=ah_sha, baseRefName="main",
+                     url="https://github.com/example/proj/pull/84")
+        merge_ready(aview, ah_sha)
+        rc, out, err = wt(R, "merge", "84", "--dry-run")
+        check("merge by number (#180 N2): a renamed-push worktree with unpushed commits says so, not just 'no worktree'",
+              rc == 1 and "has no worktree here" in err and "not pushed" in err and "aheadn" in err
+              and "name the worktree" in err, (rc, out, err))
+
+        # F2 (#192 review): a pushed worktree stacked on the PR head is not "unpushed"
+        sk = os.path.join(R, ".worktrees", "stackedn")
+        wt(R, "new", "stackedn")
+        commit(sk, "stackedn0.txt", "pr head\n")
+        sk_head = g(sk, "rev-parse", "HEAD")
+        commit(sk, "stackedn.txt", "stacked\n")
+        g(sk, "push", "-q", "origin", "HEAD:stackedn-remote")
+        sview2 = dict(view, number=85, headRefName="stackedn-base", headRefOid=sk_head,
+                      baseRefName="main", url="https://github.com/example/proj/pull/85")
+        merge_ready(sview2, sview2["headRefOid"])
+        rc, out, err = wt(R, "merge", "85", "--dry-run")
+        check("merge by number (#192 F2): a pushed worktree stacked on the PR head is not called unpushed",
+              rc == 1 and "has no worktree here" in err and "not pushed" not in err and "push them" not in err
+              and "stacked on the PR's head" in err and "stackedn" in err, (rc, out, err))
 
     print("%d failed" % len(fails) if fails else "all ok")
     return 1 if fails else 0

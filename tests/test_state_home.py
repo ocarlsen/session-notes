@@ -730,6 +730,56 @@ def test_writable_roots(tmp):
         fh.write('[live]\npath = "%s/live-context.md"\n' % b.sh)
     rc, out = b.run("roots", "--codex-dir", codex)
     check("writable_roots: a live.path whose directory contains shared/ is refused", rc != 0 and "shared" in out, out)
+    # #109 F2: a live.path directly in ~/.local/state would make the merge-consent grants writable.
+    # The grant file lives under the passwd home, not $HOME, so the expected path is computed from it.
+    import pwd
+    pw_home = pwd.getpwuid(os.getuid()).pw_dir
+    grant_dir = os.path.join(pw_home, ".local", "state", "session-notes-consent")
+    with open(b.cfg, "w") as fh:
+        fh.write('[live]\npath = "%s/.local/state/live-context.md"\n' % pw_home)
+    rc, out = b.run("roots", "--codex-dir", codex)
+    check("writable_roots (#109 F2): a live dir that contains the consent grant dir is refused, naming it",
+          rc != 0 and grant_dir in out and "merge-consent" in out, out)
+    with open(b.cfg, "w") as fh:
+        fh.write('[live]\npath = "%s"\n' % os.path.join(pw_home, ".local", "state", "session-notes-consent", "live.md"))
+    rc, out = b.run("roots", "--codex-dir", codex)
+    check("writable_roots (#109 F2): a live dir that IS the consent grant dir is refused too",
+          rc != 0 and "merge-consent" in out, out)
+    with open(b.cfg, "w") as fh:
+        fh.write('[live]\npath = "%s/.local/state/sn-live/live-context.md"\n' % pw_home)
+    rc, out = b.run("roots", "--codex-dir", codex)
+    check("writable_roots (#109 F2, control): a live dir of its own beside it is accepted",
+          rc == 0 and os.path.join(pw_home, ".local", "state", "sn-live") in out, out)
+
+
+def test_root_refusal(tmp):
+    """#143 N4/N5: the refusal names the setting that is actually wrong, and the containment check
+    ignores case where the filesystem does (macOS)."""
+    sys.path.insert(0, os.path.join(ROOT, "bin"))
+    import importlib
+    sh = importlib.import_module("state_home")
+    base = os.path.join(tmp, "rr")
+    state, live = os.path.join(base, "state"), os.path.join(base, "livedir")
+    grants = os.path.join(state, "consent")
+    shared = os.path.join(base, "elsewhere", "shared")
+    why = sh.root_refusal(state, state, shared, grants)
+    check("root_refusal (#143 N5): the Codex state root holding the grants is told to move state_home, not live.path",
+          why and "merge-consent" in why and "paths.state_home" in why and "live.path" not in why, why)
+    why = sh.root_refusal(live, state, os.path.join(live, "shared"), None)
+    check("root_refusal (#143 N5): the live file's directory is still told to move live.path",
+          why and "live.path" in why and "paths.state_home" not in why, why)
+    why = sh.root_refusal(live, state, shared, os.path.join(live, "consent"))
+    check("root_refusal (#143 N5): the live directory holding the grants is told to move live.path",
+          why and "merge-consent" in why and "live.path" in why, why)
+    check("root_refusal (control): unrelated roots are accepted", sh.root_refusal(live, state, shared, None) is None)
+    upper = os.path.join(base, "State")
+    why = sh.root_refusal(upper, upper, shared, grants)
+    if sys.platform == "darwin":
+        check("root_refusal (#143 N4): a root spelled `State` contains grants under `state` on a case-insensitive disk",
+              bool(why) and "merge-consent" in why, why)
+    else:
+        check("root_refusal (#143 N4, non-macOS): case-sensitive paths stay distinct (printed skip of the macOS case)",
+              why is None, why)
 
 
 def copy_repo(tmp):
@@ -917,7 +967,7 @@ def main():
         for t in (test_fresh, test_upgrade, test_default_layout_upgrade, test_refusals, test_launchd,
                   test_merge, test_conflict_and_leftovers, test_live_file_note, test_exposure,
                   test_explicit_state_dir, test_launchctl_failures, test_config_edit_before_move,
-                  test_seen_merge, test_owner_shaped_roots, test_writable_roots, test_install, test_codex_save,
+                  test_seen_merge, test_owner_shaped_roots, test_writable_roots, test_root_refusal, test_install, test_codex_save,
                   test_lock_wait, test_marker_without_state_home):
             t(tmp)
         test_canary_text()

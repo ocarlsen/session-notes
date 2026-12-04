@@ -16,7 +16,7 @@
 #     bin/shared_store.py global-plan, then enable-global): one [y/N] (default no) with a preview;
 #     --yes never enables it, it prints the enable command; it copies, never moves, the old stores; and, for Claude, a marked block of @import
 #     lines for the global store in ~/.claude/CLAUDE.md (bin/rules_block.py global-import)
-#   - offers the standing rules (rules/core.md, plus an optional private addendum): in
+#   - offers the standing rules (rules/core.md, the opt-in workflow pack when [workflow] enabled, plus an optional private addendum): in
 #     CLAUDE.md as @import lines; for Codex as a marked block in ~/.codex/AGENTS.md that
 #     every install rewrites (bin/rules_block.py)
 #   - with --codex, writes one small launcher (~/.local/bin/session-notes) that every Codex
@@ -73,7 +73,7 @@ while [ $# -gt 0 ]; do
                  [ -n "$2" ] || { echo "install.sh: --git-hooks needs a non-empty repo path" >&2; exit 2; }
                  GITHOOKS="$2"; GITHOOKS_SET=1; shift 2 ;;
     --codex) CODEX=1; shift ;;
-    -h|--help) sed -n '2,51p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,52p' "$0"; exit 0 ;;
     *) echo "install.sh: unknown argument $1" >&2; exit 2 ;;
   esac
 done
@@ -488,7 +488,7 @@ RULE
   echo "Standing rules and session-notes lines for $(tilde "$AG") (read by Codex at every session start):"
   offer "Write the block (keeping a timestamped backup)?" apply --file "$AG"
   offer_global_store
-  # Models are set once, in rules_block.py. Top-level keys go before the first [table].
+  # Models are set once, in config [models] (bin/notes_config.py DEFAULTS), read by rules_block.py. Top-level keys go before the first [table].
   echo
   echo "Default model and effort for $(tilde "$CT"), only where unset:"
   offer "Set them (keeping a timestamped backup)?" codex-defaults --config "$CT"

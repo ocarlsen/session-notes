@@ -12,11 +12,13 @@ still hold the template placeholder, and headings with nothing under them, are d
                  approval_policy, approvals_reviewer and auto_review.policy, where the
                  policy is the pinned bundled Codex policy (templates/) with the entries
                  inserted at the end of its Environment Profile section; plus
-                 <codex_home>/rules/default.rules: a marked block allowing `session_bus.py send`.
+                 <codex_home>/rules/default.rules: a marked block allowing `session_bus.py send`
+                 and, only on opt-in, the fixed wrapper bin/make_check.py (which refuses any
+                 argument).
 
     environment_render.py render [--target claude|codex] [--diff]
     environment_render.py diff [--target claude|codex|all]    silent rc 0 when equal, rc 1 + diff
-    environment_render.py apply [--target ...] [--yes] [--allow-worktree]
+    environment_render.py apply [--target ...] [--yes] [--allow-worktree] [--make-check yes|no]
                                                               confirm, back up, atomic write
                                                               (codex: refuses from a linked git worktree)
     environment_render.py check                               drift check (nightly_check runs it)
@@ -86,6 +88,8 @@ class Ctx(object):
     def __init__(self, source, claude_home, codex_home, bin_dirs=None):
         self.source, self.claude_home, self.codex_home = source, claude_home, codex_home
         self.bin_dirs = bin_dirs
+        self.make_check = None          # None: keep what the installed rules block has
+        self.repo_root = os.path.dirname(BIN)
         self.policy_path = POLICY_PATH
         self.policy_sha = POLICY_SHA256
 
@@ -483,9 +487,42 @@ def read_codex_block(text, where):
     return settings, policy, inner, inside
 
 
+def make_rule(ctx):
+    """The opt-in rule names the fixed wrapper, never `make` itself: a prefix rule allows any
+    trailing argv, and the wrapper refuses every argument."""
+    return ('prefix_rule(pattern=["python3", %s], decision="allow")'
+            % json.dumps(os.path.join(ctx.repo_root, "bin", "make_check.py")))
+
+
+def installed_make_lines(ctx):
+    """Lines of the installed rules block that are a make-check rule (this checkout's or not)."""
+    rt = read_text(ctx.rules)
+    if rt is None:
+        return []
+    return [ln for ln in (read_rules_block(rt, ctx.rules) or [])
+            if "make_check.py" in ln or '"make"' in ln]
+
+
+def make_check_on(ctx):
+    """Is the opt-in `make check` rule wanted? An explicit ctx.make_check wins; otherwise the
+    choice is whatever the installed rules block holds, so diff, check and nightly never flap."""
+    if ctx.make_check is not None:
+        return ctx.make_check
+    return make_rule(ctx) in installed_make_lines(ctx)
+
+
 def rules_inner(ctx):
-    return ["prefix_rule(pattern=[\"python3\", %s, \"send\"], decision=\"allow\")"
-            % json.dumps(os.path.join(d, "session_bus.py")) for d in ctx.send_bin_dirs()]
+    dirs = ctx.send_bin_dirs()
+    out = ["prefix_rule(pattern=[\"python3\", %s, \"send\"], decision=\"allow\")"
+           % json.dumps(os.path.join(d, "session_bus.py")) for d in dirs]
+    # An allowed command runs outside the sandbox with no prompt, in a cwd the caller picks,
+    # and a prefix rule admits any trailing argv. So deliberately absent: `gh` (runs git in the
+    # cwd repo), `git`, `review.py prepare` (its `git fetch` honors the cwd repo's
+    # `.git/config`, e.g. remote.origin.uploadpack, which runs any command), `review.py post`,
+    # and `make`. Only the argument-refusing wrapper below is allowed, and only on opt-in.
+    if make_check_on(ctx):
+        out.append(make_rule(ctx))
+    return out
 
 
 def place_rules_block(text, inner, where):
@@ -697,6 +734,15 @@ def apply_claude(ctx, entries, yes):
 
 
 def apply_codex(ctx, entries, yes):
+    stale = [ln for ln in installed_make_lines(ctx) if ln != make_rule(ctx)]
+    interactive = sys.stdin.isatty() or INPUT is not input
+    if ctx.make_check is None and not yes and interactive:
+        if not make_check_on(ctx):
+            ctx.make_check = confirm("Also allow `python3 %s` without a prompt? It runs the "
+                                     "checked-out repo's tests and leak scan (a PR head's code, "
+                                     "if that is what is checked out) outside the sandbox, and code a Codex session edits "
+                                     "in this checkout then runs unsandboxed without a prompt."
+                                     % os.path.join(ctx.repo_root, "bin", "make_check.py"))
     policy = insert_environment(load_policy(ctx.policy_path, ctx.policy_sha), entries)
     cfg_old = read_text(ctx.config_toml)
     rules_old = read_text(ctx.rules)
@@ -711,6 +757,9 @@ def apply_codex(ctx, entries, yes):
     if not yes and not confirm("Write %s and %s?" % (ctx.config_toml, ctx.rules)):
         emit("codex: not written")
         return
+    gone = [ln for ln in stale if ln not in (read_rules_block(rules_new, ctx.rules) or [])]
+    for ln in gone:
+        emit("codex: dropping a make-check rule that names a different checkout: %s" % ln)
     for path, old, new in ((ctx.config_toml, cfg_old, cfg_new), (ctx.rules, rules_old, rules_new)):
         if old is not None and old == new:
             continue
@@ -742,7 +791,9 @@ def linked_worktree(path):
         cur = os.path.dirname(cur)
 
 
-def cmd_apply(ctx, target, yes, allow_worktree=False):
+def cmd_apply(ctx, target, yes, allow_worktree=False, make_check=None):
+    if make_check is not None:
+        ctx.make_check = (make_check == "yes")
     entries = load_entries(ctx)
     if not entries:
         raise EnvError("%s renders to nothing (an untouched template, or all comments); "
@@ -877,6 +928,9 @@ def main(argv=None):
     a.add_argument("--yes", "-y", action="store_true")
     a.add_argument("--allow-worktree", action="store_true",
                    help="codex target: allow rules naming a linked git worktree's bin")
+    a.add_argument("--make-check", choices=("yes", "no"),
+                   help="codex target: add or drop the opt-in allow rule for `python3 <repo>/bin/make_check.py` "
+                        "(default: keep what is installed; a first apply with --yes means no)")
     sub.add_parser("check")
     u = sub.add_parser("upstream")
     u.add_argument("--codex-version")
@@ -897,7 +951,7 @@ def main(argv=None):
         if args.cmd == "diff":
             return cmd_diff(ctx, args.target)
         if args.cmd == "apply":
-            return cmd_apply(ctx, args.target, args.yes, args.allow_worktree)
+            return cmd_apply(ctx, args.target, args.yes, args.allow_worktree, args.make_check)
         if args.cmd == "check":
             _, rc, text = check()
             sys.stdout.write(text)
@@ -1178,6 +1232,111 @@ def selftest():
               and any(".bak-environment-" in f for f in os.listdir(os.path.dirname(ctx.rules))))
         check("codex diff silent when equal", run(cmd_diff, ctx, "codex") == (0, ""))
         check("codex re-apply is a no-op", "already match" in run(cmd_apply, ctx, "codex", True)[1])
+        # review rules: read-only allows, nothing that writes, make check opt-in and stable
+        rb = read_rules_block(open(ctx.rules).read(), "r")
+        blob = "\n".join(rb)
+        check("rules: no gh rule and no review.py rule (cwd repo config can run commands)",
+              not any(ln.startswith('prefix_rule(pattern=["gh"') for ln in rb)
+              and "review.py" not in blob and '"gh"' not in blob
+              and '"post"' not in blob and '"api"' not in blob and "send-keys" not in blob)
+        check("rules: no rule starts with git (--upload-pack runs a program, fetch rewrites branches)",
+              not any(ln.startswith('prefix_rule(pattern=["git"') for ln in rb) and '"git"' not in blob)
+        check("rules: no rule starts with make (any target or SHELL= would pass)",
+              not any(ln.startswith('prefix_rule(pattern=["make"') for ln in rb) and '"make"' not in blob)
+        check("rules: no make_check line unless opted in", "make_check.py" not in blob)
+        check("a re-apply without the flag changes nothing", "already match" in run(cmd_apply, ctx, "codex", True)[1])
+        run(cmd_apply, ctx, "codex", True, make_check="yes")
+        mk = make_rule(ctx)
+        check("--make-check yes adds exactly one wrapper line for this repo root, argv exactly [python3, wrapper]",
+              mk in read_rules_block(open(ctx.rules).read(), "r") and mk.count(ctx.repo_root) == 1
+              and mk == 'prefix_rule(pattern=["python3", %s], decision="allow")'
+              % json.dumps(os.path.join(ctx.repo_root, "bin", "make_check.py"))
+              and open(ctx.rules).read().count("make_check.py") == 1)
+        ctx_fresh = Ctx(srcf, ctx.claude_home, xh, bin_dirs=[fake_bin, os.path.join(ch, "bin")])
+        check("the choice survives apply/diff/check with no flag (fresh ctx, no flapping)",
+              run(cmd_diff, ctx_fresh, "codex") == (0, "")
+              and "already match" in run(cmd_apply, ctx_fresh, "codex", True)[1]
+              and open(ctx.rules).read().count("make_check.py") == 1)
+        INPUT = lambda q: "n"
+        try:
+            ctx_q = Ctx(srcf, ctx.claude_home, xh, bin_dirs=ctx_fresh.bin_dirs)
+            run(cmd_apply, ctx_q, "codex", False)
+            check("interactive apply keeps an existing make line without asking again",
+                  open(ctx.rules).read().count("make_check.py") == 1)
+        finally:
+            INPUT = input
+        run(cmd_apply, ctx_fresh, "codex", True, make_check="no")
+        check("--make-check no drops the make line and stays dropped",
+              "make_check.py" not in open(ctx.rules).read()
+              and run(cmd_diff, Ctx(srcf, ctx.claude_home, xh, bin_dirs=ctx_fresh.bin_dirs), "codex") == (0, ""))
+        asked = []
+        INPUT = lambda q: asked.append(q) or "y"
+        try:
+            ctx_y = Ctx(srcf, ctx.claude_home, xh, bin_dirs=ctx_fresh.bin_dirs)
+            run(cmd_apply, ctx_y, "codex", False)
+            check("interactive apply asks y/N and a yes adds the make line",
+                  len(asked) == 2 and "make_check.py" in asked[0] and "Write" in asked[1] and open(ctx.rules).read().count("make_check.py") == 1)
+        finally:
+            INPUT = input
+        run(cmd_apply, ctx_fresh, "codex", True, make_check="no")
+        # F4: non-interactive without --yes keeps what is installed; no make question, no error
+        class NoTty:
+            def isatty(self):
+                return False
+        real_stdin, sys.stdin = sys.stdin, NoTty()
+        try:
+            ctx_nt = Ctx(srcf, ctx.claude_home, xh, bin_dirs=ctx_fresh.bin_dirs)
+            rc_nt, out_nt = run(cmd_apply, ctx_nt, "codex", False)
+            check("non-terminal apply without --yes and nothing to change says 'already match', no error",
+                  rc_nt == 0 and "already match" in out_nt)
+            with open(ctx.rules) as fh:
+                keep = fh.read()
+            with open(ctx.rules, "w") as fh:
+                fh.write("\n".join(ln for ln in keep.split("\n") if '"send"' not in ln))
+            err_nt2 = raises(cmd_apply, ctx_nt, "codex", False)
+            check("non-terminal apply with a real change still says 'not a terminal: pass --yes'",
+                  err_nt2 is not None and "not a terminal" in err_nt2)
+        finally:
+            sys.stdin = real_stdin
+        run(cmd_apply, ctx_fresh, "codex", True)
+        # F5: a make line for another checkout is dropped, and apply says so
+        other_rule = ('prefix_rule(pattern=["python3", "/old/place/bin/make_check.py"], '
+                      'decision="allow")')
+        with open(ctx.rules) as fh:
+            keep = fh.read()
+        with open(ctx.rules, "w") as fh:
+            fh.write(keep.replace(RULES_END, other_rule + "\n" + RULES_END))
+        ctx_st = Ctx(srcf, ctx.claude_home, xh, bin_dirs=ctx_fresh.bin_dirs)
+        rc_st, out_st = run(cmd_apply, ctx_st, "codex", True)
+        check("apply drops a make rule naming another checkout and prints that it did",
+              "dropping a make-check rule" in out_st and "/old/place" in out_st
+              and "make_check.py" not in open(ctx.rules).read())
+        two = [('prefix_rule(pattern=["python3", "/old/%s/bin/make_check.py"], decision="allow")' % n)
+               for n in ("one", "two")]
+        with open(ctx.rules) as fh:
+            keep2 = fh.read()
+        with open(ctx.rules, "w") as fh:
+            fh.write(keep2.replace(RULES_END, "\n".join(two) + "\n" + RULES_END))
+        rc_two, out_two = run(cmd_apply, Ctx(srcf, ctx.claude_home, xh, bin_dirs=ctx_fresh.bin_dirs),
+                              "codex", True)
+        check("apply reports every dropped make line, not only the first",
+              sorted(ln.split("/old/")[1].split("/")[0] for ln in out_two.splitlines()
+                     if ln.startswith("codex: dropping a make-check rule")) == ["one", "two"]
+              and "make_check.py" not in open(ctx.rules).read())
+        # F4 (round 2): a declined write must not claim a rule was dropped
+        with open(ctx.rules) as fh:
+            keep = fh.read()
+        with open(ctx.rules, "w") as fh:
+            fh.write(keep.replace(RULES_END, other_rule + "\n" + RULES_END))
+        INPUT = lambda q: "n"
+        try:
+            rc_dn, out_dn = run(cmd_apply, Ctx(srcf, ctx.claude_home, xh, bin_dirs=ctx_fresh.bin_dirs),
+                                "codex", False)
+        finally:
+            INPUT = input
+        check("a declined write does not print the dropping line and leaves the rule",
+              "dropping" not in out_dn and "/old/place" in open(ctx.rules).read())
+        run(cmd_apply, ctx_fresh, "codex", True)
         with open(ctx.config_toml, "a") as fh:
             fh.write('[auto_review]\nx = 1\n')
         check("codex apply refuses a stray [auto_review] table and writes nothing",

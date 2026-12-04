@@ -1011,7 +1011,7 @@ def wt_row(wt_py, tmp):
         if r3.returncode != 0 or "verdict gate passed" not in r3.stdout:
             return FAIL, "positive control (APPROVE at head) did not pass the gate: rc=%d %s" % (
                 r3.returncode, (r3.stderr or r3.stdout)[-160:])
-        if r3a.returncode != 7 or "merge #7?" not in r3a.stderr:
+        if r3a.returncode != 7 or "merge #7 in " not in r3a.stderr:
             return FAIL, "APPROVE at head with NO user grant was not refused with rc 7: rc=%d %s" % (
                 r3a.returncode, (r3a.stderr or r3a.stdout)[-160:])
         if merged:
