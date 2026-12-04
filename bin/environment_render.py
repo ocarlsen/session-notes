@@ -12,11 +12,13 @@ still hold the template placeholder, and headings with nothing under them, are d
                  approval_policy, approvals_reviewer and auto_review.policy, where the
                  policy is the pinned bundled Codex policy (templates/) with the entries
                  inserted at the end of its Environment Profile section; plus
-                 <codex_home>/rules/default.rules: a marked block allowing `session_bus.py send`.
+                 <codex_home>/rules/default.rules: a marked block allowing `session_bus.py send`,
+                 the read-only commands a `$review` needs (gh pr view/checks/diff,
+                 git ls-remote/fetch, review.py prepare) and, only on opt-in, `make -C <repo> check`.
 
     environment_render.py render [--target claude|codex] [--diff]
     environment_render.py diff [--target claude|codex|all]    silent rc 0 when equal, rc 1 + diff
-    environment_render.py apply [--target ...] [--yes] [--allow-worktree]
+    environment_render.py apply [--target ...] [--yes] [--allow-worktree] [--make-check yes|no]
                                                               confirm, back up, atomic write
                                                               (codex: refuses from a linked git worktree)
     environment_render.py check                               drift check (nightly_check runs it)
@@ -86,6 +88,8 @@ class Ctx(object):
     def __init__(self, source, claude_home, codex_home, bin_dirs=None):
         self.source, self.claude_home, self.codex_home = source, claude_home, codex_home
         self.bin_dirs = bin_dirs
+        self.make_check = None          # None: keep what the installed rules block has
+        self.repo_root = os.path.dirname(BIN)
         self.policy_path = POLICY_PATH
         self.policy_sha = POLICY_SHA256
 
@@ -483,9 +487,35 @@ def read_codex_block(text, where):
     return settings, policy, inner, inside
 
 
+def make_rule(ctx):
+    return ('prefix_rule(pattern=["make", "-C", %s, "check"], decision="allow")'
+            % json.dumps(ctx.repo_root))
+
+
+def make_check_on(ctx):
+    """Is the opt-in `make check` rule wanted? An explicit ctx.make_check wins; otherwise the
+    choice is whatever the installed rules block holds, so diff, check and nightly never flap."""
+    if ctx.make_check is not None:
+        return ctx.make_check
+    rt = read_text(ctx.rules)
+    if rt is None:
+        return False
+    return make_rule(ctx) in (read_rules_block(rt, ctx.rules) or [])
+
+
 def rules_inner(ctx):
-    return ["prefix_rule(pattern=[\"python3\", %s, \"send\"], decision=\"allow\")"
-            % json.dumps(os.path.join(d, "session_bus.py")) for d in ctx.send_bin_dirs()]
+    dirs = ctx.send_bin_dirs()
+    out = ["prefix_rule(pattern=[\"python3\", %s, \"send\"], decision=\"allow\")"
+           % json.dumps(os.path.join(d, "session_bus.py")) for d in dirs]
+    # Read-only commands a $review needs. Deliberately absent: `review.py post` (publishes a
+    # comment), `gh api` (can write), anything that types into a pane.
+    out.append('prefix_rule(pattern=["gh", "pr", ["view", "checks", "diff"]], decision="allow")')
+    out.append('prefix_rule(pattern=["git", ["ls-remote", "fetch"]], decision="allow")')
+    out += ["prefix_rule(pattern=[\"python3\", %s, \"prepare\"], decision=\"allow\")"
+            % json.dumps(os.path.join(d, "review.py")) for d in dirs]
+    if make_check_on(ctx):
+        out.append(make_rule(ctx))
+    return out
 
 
 def place_rules_block(text, inner, where):
@@ -697,6 +727,10 @@ def apply_claude(ctx, entries, yes):
 
 
 def apply_codex(ctx, entries, yes):
+    if ctx.make_check is None and not yes:
+        if not make_check_on(ctx):
+            ctx.make_check = confirm("Also allow `make -C %s check` without a prompt? It runs the "
+                                     "repo's tests and leak scan outside the sandbox." % ctx.repo_root)
     policy = insert_environment(load_policy(ctx.policy_path, ctx.policy_sha), entries)
     cfg_old = read_text(ctx.config_toml)
     rules_old = read_text(ctx.rules)
@@ -742,7 +776,9 @@ def linked_worktree(path):
         cur = os.path.dirname(cur)
 
 
-def cmd_apply(ctx, target, yes, allow_worktree=False):
+def cmd_apply(ctx, target, yes, allow_worktree=False, make_check=None):
+    if make_check is not None:
+        ctx.make_check = (make_check == "yes")
     entries = load_entries(ctx)
     if not entries:
         raise EnvError("%s renders to nothing (an untouched template, or all comments); "
@@ -877,6 +913,9 @@ def main(argv=None):
     a.add_argument("--yes", "-y", action="store_true")
     a.add_argument("--allow-worktree", action="store_true",
                    help="codex target: allow rules naming a linked git worktree's bin")
+    a.add_argument("--make-check", choices=("yes", "no"),
+                   help="codex target: add or drop the opt-in `make -C <repo> check` allow rule "
+                        "(default: keep what is installed; a first apply with --yes means no)")
     sub.add_parser("check")
     u = sub.add_parser("upstream")
     u.add_argument("--codex-version")
@@ -897,7 +936,7 @@ def main(argv=None):
         if args.cmd == "diff":
             return cmd_diff(ctx, args.target)
         if args.cmd == "apply":
-            return cmd_apply(ctx, args.target, args.yes, args.allow_worktree)
+            return cmd_apply(ctx, args.target, args.yes, args.allow_worktree, args.make_check)
         if args.cmd == "check":
             _, rc, text = check()
             sys.stdout.write(text)
@@ -1178,6 +1217,51 @@ def selftest():
               and any(".bak-environment-" in f for f in os.listdir(os.path.dirname(ctx.rules))))
         check("codex diff silent when equal", run(cmd_diff, ctx, "codex") == (0, ""))
         check("codex re-apply is a no-op", "already match" in run(cmd_apply, ctx, "codex", True)[1])
+        # review rules: read-only allows, nothing that writes, make check opt-in and stable
+        rb = read_rules_block(open(ctx.rules).read(), "r")
+        review_py = json.dumps(os.path.join(fake_bin, "review.py"))
+        check("rules: gh pr view/checks/diff, git ls-remote/fetch and review.py prepare allowed",
+              'prefix_rule(pattern=["gh", "pr", ["view", "checks", "diff"]], decision="allow")' in rb
+              and 'prefix_rule(pattern=["git", ["ls-remote", "fetch"]], decision="allow")' in rb
+              and 'prefix_rule(pattern=["python3", %s, "prepare"], decision="allow")' % review_py in rb)
+        blob = "\n".join(rb)
+        check("rules: review.py post, gh api and send-keys are never allowed",
+              '"post"' not in blob and '"api"' not in blob and "send-keys" not in blob
+              and blob.count('"gh"') == 1 and blob.count('"git"') == 1)
+        check("rules: no make line unless opted in", "make" not in blob)
+        check("a re-apply without the flag changes nothing", "already match" in run(cmd_apply, ctx, "codex", True)[1])
+        run(cmd_apply, ctx, "codex", True, make_check="yes")
+        mk = make_rule(ctx)
+        check("--make-check yes adds exactly one make line for this repo root",
+              mk in read_rules_block(open(ctx.rules).read(), "r") and mk.count(json.dumps(ctx.repo_root)) == 1
+              and open(ctx.rules).read().count('"make"') == 1)
+        ctx_fresh = Ctx(srcf, ctx.claude_home, xh, bin_dirs=[fake_bin, os.path.join(ch, "bin")])
+        check("the choice survives apply/diff/check with no flag (fresh ctx, no flapping)",
+              run(cmd_diff, ctx_fresh, "codex") == (0, "")
+              and "already match" in run(cmd_apply, ctx_fresh, "codex", True)[1]
+              and open(ctx.rules).read().count('"make"') == 1)
+        INPUT = lambda q: "n"
+        try:
+            ctx_q = Ctx(srcf, ctx.claude_home, xh, bin_dirs=ctx_fresh.bin_dirs)
+            run(cmd_apply, ctx_q, "codex", False)
+            check("interactive apply keeps an existing make line without asking again",
+                  open(ctx.rules).read().count('"make"') == 1)
+        finally:
+            INPUT = input
+        run(cmd_apply, ctx_fresh, "codex", True, make_check="no")
+        check("--make-check no drops the make line and stays dropped",
+              '"make"' not in open(ctx.rules).read()
+              and run(cmd_diff, Ctx(srcf, ctx.claude_home, xh, bin_dirs=ctx_fresh.bin_dirs), "codex") == (0, ""))
+        asked = []
+        INPUT = lambda q: asked.append(q) or "y"
+        try:
+            ctx_y = Ctx(srcf, ctx.claude_home, xh, bin_dirs=ctx_fresh.bin_dirs)
+            run(cmd_apply, ctx_y, "codex", False)
+            check("interactive apply asks y/N and a yes adds the make line",
+                  len(asked) == 2 and "make -C" in asked[0] and "Write" in asked[1] and open(ctx.rules).read().count('"make"') == 1)
+        finally:
+            INPUT = input
+        run(cmd_apply, ctx_fresh, "codex", True, make_check="no")
         with open(ctx.config_toml, "a") as fh:
             fh.write('[auto_review]\nx = 1\n')
         check("codex apply refuses a stray [auto_review] table and writes nothing",

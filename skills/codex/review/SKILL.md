@@ -9,7 +9,9 @@ description: "Run the contract review on a pull request in Codex: a fresh-contex
 
 Run this once and use the path it prints, as a literal absolute path, everywhere this skill or the
 adapter says `$SESSION_NOTES`. Put `SESSION_NOTES_AGENT=codex` in front of every helper call
-except `codex_save.py commit`, which must run with exactly its own text.
+except `codex_save.py commit`, which must run with exactly its own text, and except `review.py
+prepare` (below): its allow rule matches only plain argv, and the Codex shell policy already
+sets `SESSION_NOTES_AGENT=codex`.
 
 ```bash
 python3 -c "import os; p=os.path.realpath(os.path.expanduser(os.environ.get('CODEX_HOME','~/.codex')+'/skills/review')); print(p.rsplit('/skills/codex/',1)[0])"
@@ -35,12 +37,19 @@ be an older version without the Codex code. If neither works, stop and say so.
      `codex --no-daemon exec -m <m> -c 'model_reasoning_effort="<e>"' ...` with the prompt file on stdin (`--no-daemon`
      goes before `exec`), and its final message is the reply.
    - If spawning the reviewer fails because its model is unavailable, rerun
-     `SESSION_NOTES_AGENT=codex review.py prepare <PR> --unavailable <model>` (repeatable) and
+     `python3 <absolute checkout>/bin/review.py prepare <PR> --unavailable <model>` (repeatable) and
      spawn what it prints; never pick a model by hand. No model left: stop and report.
      If the fallback lands on the docs tier for a PR that changes code, tell the user and offer to
      run the review in Claude Code instead.
    - `review.py post` adds the `Reviewer: tier=... model=...` line to the verdict (Step 4 of the shared skill).
-   - Every `review.py` call keeps `SESSION_NOTES_AGENT=codex` in front, like the other helpers.
+   - Run `review.py prepare` as `python3 <absolute checkout>/bin/review.py prepare <PR>`: the path
+     the first step printed written out literally, no `$SESSION_NOTES`, no env prefix, no `cd`.
+     Codex's allow rules match the exact argv, so any other spelling prompts for approval. Run
+     `review.py post` the same way as the other helpers (with `SESSION_NOTES_AGENT=codex` in
+     front); it publishes a comment, so it is meant to prompt.
+   - Read the PR with plain argv: `gh pr view <PR> ...`, `gh pr checks <PR>`, `gh pr diff <PR>`.
+     Run the repo checks as `make -C <absolute checkout> check`. No `cd`, pipes into the command,
+     or variables in front: those make the allow rules miss.
    - If `review.py` fails, stop and report the error. Never patch it, wrap it in a copy, or
      run a modified version from `/tmp` or anywhere else.
    - There is no memory-store write in this skill, so nothing goes through `codex_save.py`.

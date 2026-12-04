@@ -258,6 +258,29 @@ prefix_rule(pattern=["tmux", "capture-pane", "-p"], decision="allow")
 prefix_rule(pattern=["python3", "<bin>/session_bus.py", ["inbox","peers"]], decision="allow")
 ```
 
+The marked block that `environment_render.py apply --target codex` writes also allows the
+read-only commands a `$review` needs, so a review runs without a prompt per command. Matching
+is an exact argv prefix, so the skill writes each call as plain argv (no `cd`, no
+`FOO=1 cmd`, no `$VAR`):
+
+- `gh pr view|checks|diff ...`
+- `git ls-remote ...` and `git fetch ...`
+- `python3 <bin>/review.py prepare ...` (absolute `<bin>`, same directories as the send rule)
+
+Deliberately NOT allowed: `review.py post` (it publishes the verdict comment, so a human
+approval stays in the loop), `gh api` (it can write to GitHub), and anything that types into
+a pane. The shell policy that `install.sh --codex` sets supplies `SESSION_NOTES_AGENT=codex`,
+which is why the skills no longer prefix it on these calls.
+
+**`make check` opt-in.** Running the repo's tests and leak scan outside the sandbox is a
+bigger grant, so it is off by default. `apply --target codex` asks a y/N question (default
+no) when it runs in a terminal and the block has no such rule yet; `--make-check yes` adds
+`prefix_rule(pattern=["make", "-C", "<repo root>", "check"], decision="allow")` and
+`--make-check no` removes it, for non-interactive use. With `--yes` and no flag, an
+existing choice is kept and a first apply means no. The choice lives in the installed block
+itself (no config key), so later `apply`, `diff`, `check` and the nightly check treat the
+line as wanted when present and never report drift over it.
+
 ## Auto-review
 
 Codex can route approval prompts to an automatic reviewer instead of you. Its `[auto_review]
@@ -281,7 +304,7 @@ entries of your environment file added at the end of its `## Environment Profile
   outside the block; resolve that by hand. It also keeps one marked block in
   `<codex_home>/rules/default.rules` with `prefix_rule(pattern=["python3",
   "<bin>/session_bus.py", "send"], decision="allow")` for this repo's `bin` (and
-  `<claude_home>/bin` when it resolves to the same file). Lines outside the blocks are never
+  `<claude_home>/bin` when it resolves to the same file), plus the review rules above. Lines outside the blocks are never
   touched. Every write takes a `.bak-environment-<timestamp>` copy first.
 - **Worktrees:** `apply --target codex` refuses when this repo's `bin` is in a linked git
   worktree, because the allow rules would name a directory that is deleted when its branch
