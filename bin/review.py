@@ -573,16 +573,24 @@ def cmd_prepare(args, cfg):
     prev, prior_url = last_review_point(comments, login, sha)
     if prev:
         check_output += "\n\n" + since_last_review(main, num, prev, sha, prior_url, globs)
+    prior = last_own_verdict(comments, login, sha)
+    unavail = set(args.unavailable or ())
+    configured = [cfg["models"][cfg["agent"]["kind"]]["reviewer_" + t]["model"] for t in TIER_ORDER]
+    stray = sorted(u for u in unavail if u not in configured)
+    if stray:
+        print("note: --unavailable %s matches no configured reviewer model for agent %s "
+              "(configured: %s); it changes nothing"
+              % (", ".join(stray), cfg["agent"]["kind"], ", ".join(sorted(set(configured)))),
+              file=sys.stderr)
+    # Choose first: a refusal (no tier left) must not touch the review directory.
+    tier, reason, model, effort, agent, fix_from, fallback_from = reviewer_choice(
+        cfg, view.get("files"), diff, fix=(prior, main, num, sha), unavailable=unavail)
     os.makedirs(d, exist_ok=True)
     diff_path = None
     if len(diff.encode("utf-8")) > DIFF_INLINE_CAP:
         diff_path = os.path.join(d, "diff.patch")
         with open(diff_path, "w", encoding="utf-8") as fh:
             fh.write(diff)
-    prior = last_own_verdict(comments, login, sha)
-    tier, reason, model, effort, agent, fix_from, fallback_from = reviewer_choice(
-        cfg, view.get("files"), diff, fix=(prior, main, num, sha),
-        unavailable=set(args.unavailable or ()))
     prompt = build_prompt(check_output, contract, view.get("title") or "", view.get("body"),
                           main, sha, diff, diff_path,
                           findings=findings_section(prior) if fix_from else None)
@@ -1767,6 +1775,21 @@ def selftest():
               rc == 1 and "no reviewer model is left" in err and "reviewer:" not in "".join(lines)
               and open(os.path.join(sdir, "meta.json")).read() == old_meta
               and open(os.path.join(sdir, "prompt.md")).read() == old_prompt, (rc, err))
+        with open(os.path.join(sdir, "diff.patch"), "w") as fh:
+            fh.write("OLD DIFF\n")
+        bigdiff = D(*risky) + "+" + "z" * (DIFF_INLINE_CAP + 10) + "\n"
+        rc, lines, err, mt = prep_un(risky, bigdiff, "--unavailable", "fable",
+                                     "--unavailable", "opus", "--unavailable", "sonnet")
+        check("fallback: a refusal leaves an existing diff.patch untouched (nothing written)",
+              rc == 1 and open(os.path.join(sdir, "diff.patch")).read() == "OLD DIFF\n", (rc, err))
+        rc, lines, err, mt = prep_un(risky, D(*risky), "--unavailable", "Fable")
+        check("fallback: an --unavailable value matching no reviewer model gets a stderr note, exit 0",
+              rc == 0 and "note: --unavailable Fable matches no configured reviewer model" in err
+              and "fable" in err and "opus" in err and "sonnet" in err
+              and lines[0].startswith("reviewer: tier=large model=fable "), (rc, err, lines))
+        rc, lines, err, mt = prep_un(risky, D(*risky), "--unavailable", "fable")
+        check("fallback: a matching --unavailable value prints no such note",
+              rc == 0 and "matches no configured" not in err, (rc, err))
         shutil.rmtree(sdir, ignore_errors=True)
         rc, lines, err, mt = prep_un(risky, D(*risky), "--unavailable", "fable",
                                      "--unavailable", "opus", "--unavailable", "sonnet")

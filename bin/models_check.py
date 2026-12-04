@@ -3,7 +3,9 @@
 
 Reads the [models] table (defaults plus your overrides, via notes_config) and checks each
 EXACT id against the vendor's model list: Anthropic's for Claude Code ids that start with
-`claude-`, OpenAI's for every Codex id. Claude Code aliases (`fable`, `opus`, `sonnet`,
+`claude-`, OpenAI's for every Codex id. A trailing bracketed suffix on a Claude id
+(`claude-opus-4-6[1m]`, the long-context marker) is stripped for the lookup; the report still
+names the id as configured. Claude Code aliases (`fable`, `opus`, `sonnet`,
 anything on the claude side without a `claude-` prefix) are skipped: Claude Code resolves
 those itself.
 
@@ -18,18 +20,23 @@ Output lines:
     FYI <agent>.<role>[, ...]: <id> has a newer sibling <id2>             (not a finding)
     <vendor>: skipped, no key                                             (a note)
     <vendor>: could not check (<ExceptionType | HTTP nnn>)                (a note)
+    <vendor>: key rejected (HTTP 401 | HTTP 403)                          (a warning)
     claude: aliases not checked: fable, opus                              (a note)
 
 A vendor that cannot be reached is a note, not a finding, the way nightly_check treats
 environment_render's "could not check": the report shows it, the exit code stays 0, and
-the nightly record stays clean. The exception's message is never printed (it can echo input).
+the nightly record stays clean. The one exception is a rejected key (HTTP 401 or 403): that
+fails the same way every night, so it is also returned as a warning, which the nightly record
+carries and the status line shows. Key headers are never re-sent on a redirect: any 3xx is
+"could not check (HTTP 3xx)". The exception's message is never printed (it can echo input).
 
 Family rule for FYI (conservative; when unsure it says nothing). Split an id on "-"; drop one
-trailing 8-digit date token; every token that is all digits (dots allowed, so `6.2`) is a
+trailing 8-digit date token, or a trailing YYYY-MM-DD triple; every token that is all digits (dots allowed, so `6.2`) is a
 version slot, replaced by "#". Two ids are in the same family when these templates are equal
 (`claude-opus-4-5` -> `claude-opus-#-#`, `gpt-6.2-astra` -> `gpt-#-astra`). A sibling is newer
-when its version tuple is strictly higher. Ids with dated snapshots, `4o`-style tokens, or
-different shapes never match, so they never produce an FYI.
+when its version tuple is strictly higher. Ids with `4o`-style tokens (so
+`gpt-4o-2024-08-06` and its dashed-date siblings), or different shapes, never match, so they
+never produce an FYI.
 
 Exit codes: 0 clean, 3 findings, 1 crash.
 """
@@ -57,6 +64,12 @@ VENDORS = {
 }
 _NUM = re.compile(r"^\d+(\.\d+)*$")
 _DATE = re.compile(r"^\d{8}$")
+_SUFFIX = re.compile(r"\[[^\]]*\]$")
+
+
+def strip_suffix(mid):
+    """`claude-opus-4-6[1m]` -> `claude-opus-4-6` (the lookup id)."""
+    return _SUFFIX.sub("", mid)
 
 
 def split_ids(models):
@@ -87,6 +100,9 @@ def family(mid):
     toks = mid.split("-")
     if len(toks) > 1 and _DATE.match(toks[-1]):
         toks = toks[:-1]
+    elif (len(toks) > 3 and re.match(r"^\d{4}$", toks[-3]) and re.match(r"^\d{2}$", toks[-2])
+          and re.match(r"^\d{2}$", toks[-1])):
+        toks = toks[:-3]
     tmpl, ver = [], []
     for t in toks:
         if _NUM.match(t):
@@ -114,6 +130,18 @@ def newer_sibling(mid, listed):
 
 class CouldNotCheck(Exception):
     """Carries only a short label, never the underlying message."""
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse every redirect so a key header is never re-sent to another host: the 3xx
+    surfaces as an HTTPError, which _get_json turns into "could not check (HTTP 3xx)"."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def default_opener(req, timeout=None):
+    return urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout)
 
 
 def _get_json(opener, url, headers, timeout):
@@ -161,9 +189,9 @@ LISTERS = {"anthropic": list_anthropic, "openai": list_openai}
 
 def run_check(models, env, opener=None, timeout=TIMEOUT):
     """-> {"findings": [...], "fyi": [...], "notes": [...], "queried": [vendor, ...]}."""
-    opener = opener or urllib.request.urlopen
+    opener = opener or default_opener
     vendor_ids, aliases = split_ids(models)
-    out = {"findings": [], "fyi": [], "notes": [], "queried": []}
+    out = {"findings": [], "fyi": [], "notes": [], "warnings": [], "queried": []}
     for agent in sorted(aliases):
         out["notes"].append("%s: aliases not checked: %s" % (agent, ", ".join(sorted(aliases[agent]))))
     for vendor in ("anthropic", "openai"):
@@ -180,12 +208,15 @@ def run_check(models, env, opener=None, timeout=TIMEOUT):
             listed = LISTERS[vendor](key, opener, timeout)
         except CouldNotCheck as exc:
             out["notes"].append("%s: could not check (%s)" % (vendor, exc))
+            if str(exc) in ("HTTP 401", "HTTP 403"):
+                out["warnings"].append("%s: key rejected (%s)" % (vendor, exc))
             continue
         for mid in sorted(ids):
             who = ", ".join(ids[mid])
-            if mid not in listed:
+            lookup = strip_suffix(mid)
+            if lookup not in listed:
                 out["findings"].append("MISSING %s: %s is not in %s's model list" % (who, mid, label))
-            sib = newer_sibling(mid, listed)
+            sib = newer_sibling(lookup, listed)
             if sib:
                 out["fyi"].append("FYI %s: %s has a newer sibling %s" % (who, mid, sib))
     return out
@@ -264,6 +295,20 @@ def selftest():
           and newer_sibling("claude-opus-4-5", {"claude-opus-4-5-20251101"}) is None
           and newer_sibling("gpt-6.2-astra", {"gpt-6.2-astra"}) is None)
 
+    # N1: bracketed suffix
+    op = _fake({A: [data("claude-opus-4-6")]})
+    r = run_check(mt(claude={"session": "claude-opus-4-6[1m]"}), keys, op)
+    check("a [1m] suffix is stripped for the lookup: clean", not r["findings"] and render(r) == "")
+    op = _fake({A: [data("claude-opus-4-5")]})
+    r = run_check(mt(claude={"session": "claude-opus-4-6[1m]"}), keys, op)
+    check("a missing suffixed id is reported under the configured id",
+          r["findings"] == ["MISSING claude.session: claude-opus-4-6[1m] is not in Anthropic's model list"])
+
+    # N2: dashed dates
+    check("dashed-date snapshots never give an FYI; a trailing date triple is dropped",
+          newer_sibling("gpt-4o-2024-08-06", {"gpt-4o-2024-11-20"}) is None
+          and family("claude-opus-4-5-2025-01-01") == ("claude-opus-#-#", ((4,), (5,))))
+
     # aliases skipped
     m = mt(claude={"session": "opus", "builder": "sonnet"}, codex={"session": "gpt-6.2-astra"})
     op = _fake({O: [data("gpt-6.2-astra")]})
@@ -326,6 +371,14 @@ def selftest():
     check("HTTP error: status only, not a finding, message and key never printed",
           r["notes"] == ["anthropic: could not check (HTTP 401)"] and not r["findings"]
           and "secret" not in render(r) and "TESTKEY" not in render(r))
+    check("a 401 is also a warning row (key rejected); a 500 is only a note",
+          r["warnings"] == ["anthropic: key rejected (HTTP 401)"])
+    herr5 = urllib.error.HTTPError(A, 500, "x", {}, None)
+    r5 = run_check(mt(claude={"session": "claude-opus-4-5"}), keys, _fake({A: [herr5]}))
+    check("HTTP 500: note only, no warning", r5["warnings"] == [] and len(r5["notes"]) == 1)
+    herr3 = urllib.error.HTTPError(A, 403, "x", {}, None)
+    r3 = run_check(mt(codex={"session": "gpt-6.2-astra"}), keys, _fake({O: [herr3]}))
+    check("HTTP 403 warns too", r3["warnings"] == ["openai: key rejected (HTTP 403)"])
     r = run_check(mt(codex={"session": "gpt-6.2-astra"}), keys,
                   _fake({O: [socket.timeout("echoed input sk-TESTKEY")]}))
     check("timeout: exception TYPE only, not a finding",
@@ -340,6 +393,41 @@ def selftest():
                   _fake({A: [herr], O: [data("gpt-6.2-astra")]}))
     check("one vendor down does not stop the other", r["queried"] == ["anthropic", "openai"]
           and not r["findings"] and len(r["notes"]) == 1)
+
+    # N4: the default opener refuses redirects (local server, no external network)
+    import http.server
+    import threading
+
+    class _H(http.server.BaseHTTPRequestHandler):
+        seen = []
+
+        def do_GET(self):
+            _H.seen.append((self.path, self.headers.get("x-api-key")))
+            if self.path == "/start":
+                self.send_response(302)
+                self.send_header("Location", "/next")
+                self.end_headers()
+            else:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"data": []}')
+
+        def log_message(self, *a):
+            pass
+    srv = http.server.HTTPServer(("127.0.0.1", 0), _H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        url = "http://127.0.0.1:%d/start" % srv.server_address[1]
+        try:
+            _get_json(default_opener, url, {"x-api-key": "k"}, 5)
+            msg = None
+        except CouldNotCheck as exc:
+            msg = str(exc)
+        check("default opener: a 302 is could-not-check (HTTP 302), the target is never requested",
+              msg == "HTTP 302" and [p for p, _ in _H.seen] == ["/start"])
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
     # real defaults: shape check only, never a network call
     import tempfile

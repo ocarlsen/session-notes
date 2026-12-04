@@ -565,6 +565,10 @@ def _resolve(cfg, base=None, env=None):
     rd = cfg["review"]["rereview_downgrade"]
     if type(rd) is not bool:
         raise ConfigError("review.rereview_downgrade must be true or false, got %r" % (rd,))
+    # The deprecated [review] aliases: a non-empty value is the reviewer_large model.
+    for agent, key in (("claude", "model"), ("codex", "codex_model")):
+        if cfg["review"][key]:
+            cfg["models"][agent]["reviewer_large"]["model"] = cfg["review"][key]
     for agent, table in cfg["models"].items():
         for role, mt in table.items():
             where = "models.%s.%s" % (agent, role)
@@ -575,10 +579,11 @@ def _resolve(cfg, base=None, env=None):
             if mt["effort"] not in EFFORTS:
                 raise ConfigError("%s.effort must be one of %s, got %r"
                                   % (where, "/".join(EFFORTS), mt["effort"]))
-    # The deprecated [review] aliases: a non-empty value is the reviewer_large model.
-    for agent, key in (("claude", "model"), ("codex", "codex_model")):
-        if cfg["review"][key]:
-            cfg["models"][agent]["reviewer_large"]["model"] = cfg["review"][key]
+            # These values are written inside TOML double quotes (Codex config and profiles).
+            for k in ("model", "effort"):
+                if any(c in '"\\' or ord(c) < 32 or ord(c) == 127 for c in mt[k]):
+                    raise ConfigError("%s.%s must not contain a double quote, backslash or "
+                                      "control character, got %r" % (where, k, mt[k]))
     w["root"] = _abs(w["root"], base) if w["root"].strip() else ""
     w["public_repos"] = [_abs(x, base) for x in w["public_repos"]]
     w["leak_terms"] = _abs(w["leak_terms"], base)
@@ -1221,7 +1226,11 @@ store = "/tmp/beta-store"
                 ('[review]\nlarge_min_lines = -5\n', "review.large_min_lines"),
                 ('[review]\nlarge_min_lines = "80"\n', "review.large_min_lines"),
                 ('[review]\nrereview_downgrade = "no"\n', "review.rereview_downgrade"),
-                ('[review]\nrereview_downgrade = 1\n', "review.rereview_downgrade")):
+                ('[review]\nrereview_downgrade = 1\n', "review.rereview_downgrade"),
+                ('[models.codex.builder]\nmodel = "a\\\\b"\n', "models.codex.builder.model"),
+                ('[models.codex.builder]\nmodel = "a\\tb"\n', "models.codex.builder.model"),
+                ('[models.codex.builder]\neffort = "a\\u0001"\n', "models.codex.builder.effort"),
+                ('[review]\ncodex_model = "a\\\\b"\n', "models.codex.reviewer_large.model")):
             with open(f, "w") as fh:
                 fh.write(body)
             try:
@@ -1229,6 +1238,27 @@ store = "/tmp/beta-store"
                 check("refused: %s" % body.replace("\n", " "), False)
             except ConfigError as exc:
                 check("refused: %s" % body.replace("\n", " "), key in str(exc), str(exc))
+    # --model argument errors (the CLI, run as a subprocess in a throwaway HOME).
+    import subprocess
+    with tempfile.TemporaryDirectory() as hd:
+        envs = dict(os.environ, HOME=hd, SESSION_NOTES_CONFIG="")
+        envs.pop("SESSION_NOTES_AGENT", None)
+
+        def cli(*args):
+            r = subprocess.run([sys.executable, os.path.realpath(__file__)] + list(args),
+                               env=envs, capture_output=True, text=True, timeout=60)
+            return r.returncode, r.stdout + r.stderr
+        rc, txt = cli("--model", "builder", "--agent")
+        check("--model builder --agent (no value) fails with a clear message",
+              rc != 0 and "--agent needs a value" in txt, (rc, txt))
+        rc, txt = cli("--model", "--agent", "codex")
+        check("--model --agent codex fails: --model needs a role",
+              rc != 0 and "--model needs a role" in txt, (rc, txt))
+        rc, txt = cli("--model", "builder", "--agent", "--model")
+        check("--agent followed by another flag fails", rc != 0 and "--agent needs a value" in txt, (rc, txt))
+        rc, txt = cli("--model", "builder", "--agent", "codex")
+        check("--model builder --agent codex still works",
+              rc == 0 and txt.startswith("builder: model=") and "(agent=codex)" in txt, (rc, txt))
     # The subset parser itself (the only one on Python < 3.11): dotted table headers.
     got = _parse_mini('[a.b.c]\nx = 1\n[a.b]\ny = "z"\n[a.d]\nw = true\n')
     check("mini parser: dotted table headers nest",
@@ -1351,7 +1381,14 @@ if __name__ == "__main__":
             i = sys.argv.index("--model") + 1
             if i >= len(sys.argv):
                 raise ConfigError("--model needs a role")
-            a = sys.argv[sys.argv.index("--agent") + 1] if "--agent" in sys.argv[:-1] else None
+            if sys.argv[i].startswith("--"):
+                raise ConfigError("--model needs a role, got %r" % sys.argv[i])
+            a = None
+            if "--agent" in sys.argv:
+                j = sys.argv.index("--agent") + 1
+                if j >= len(sys.argv) or sys.argv[j].startswith("--"):
+                    raise ConfigError("--agent needs a value (%s)" % "/".join(AGENTS))
+                a = sys.argv[j]
             print(model_line(sys.argv[i], a))
             sys.exit(0)
         if "--live-path" in sys.argv:
