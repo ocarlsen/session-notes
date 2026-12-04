@@ -305,11 +305,10 @@ UNMERGED = ("DD", "AU", "UD", "UA", "DU", "AA", "UU")
 def paths_would_lose(tree, operands, conflict, index_sourced=False, strict=False):
     """The ONE predicate for path-form checkout/restore: run `git status` once over the
     operands (git does the glob, directory and `.` matching) and refuse unless it is safe.
-    `index_sourced` is a form that copies from the INDEX (`git checkout -- p`, `git restore p`,
-    and every --ours/--theirs/--merge form): it can only lose a change that is in the work tree
-    and not in the index, so a staged-only line (`M `) and a work-tree deletion (` D`) lose
-    nothing. Any other form (a commit source, `restore --staged --worktree`) rewrites the index
-    too, so every line counts.
+    `index_sourced` (only the recursive-`rm` check passes it) ignores a staged-only line (`M `)
+    and a work-tree deletion (` D`), which lose nothing there. git checkout/restore never pass it:
+    a plain `git checkout <paths>` / `git restore <paths>` counts EVERY status line, staged or not.
+    --ours/--theirs ignore those two kinds of line (they only rewrite the conflicted path).
     `strict` (-m, --merge, --conflict=<style>: they recreate the conflict for every matching path,
     even a resolved and staged one) keeps the older rule: safe only if every line is unmerged.
     Plain: safe only if git succeeded and printed no losing line. Conflict resolution (--ours,
@@ -674,13 +673,9 @@ def _is_commit(d, tok):
 
 
 def _checkout_operands(d, args):
-    """(pathspec operands, names a source) of `git checkout`. With `--`, everything after it is a
-    path and every bare operand before it is a source, whether or not the guard can resolve it
-    (`$BASE`, an unknown ref, `HEAD^{tree}`). Without `--`, a bare operand that is a commit-ish is
-    the source and any other is a path. The values of -b/-B/--orphan are names, not paths."""
-    ops, skip, dd, source = [], False, False, False
-    has_dd = "--" in args
-    bare, first = 0, None  # bare operands before any `--`; the first one's slot in ops, if a path
+    """Pathspec operands of `git checkout`: everything after `--`, plus bare operands before it
+    that are not a commit-ish. The values of -b/-B/--orphan are names, not paths."""
+    ops, skip, dd = [], False, False
     for t in args:
         if skip:
             skip = False
@@ -692,23 +687,9 @@ def _checkout_operands(d, args):
             skip = True
         elif t.startswith("-") and len(t) > 1:
             continue
-        elif has_dd or _is_commit(d, t):
-            source = True
-            bare += 1
-        else:
-            bare += 1
-            if bare == 1:
-                first = len(ops)
+        elif not _is_commit(d, t):
             ops.append(t)
-    # No `--`, two or more bare operands, and the first is not a commit the guard can resolve: if
-    # it is unreadable or not an existing path, it may well be the source (`git checkout "$BASE"
-    # a.txt`), which rewrites the index, so it is not a pathspec.
-    if not has_dd and bare >= 2 and first == 0 and ops:
-        t = ops[0]
-        if "$" in t or "`" in t or not os.path.lexists(os.path.join(d, t)):
-            del ops[0]
-            source = True
-    return ops, source
+    return ops
 
 
 def _restore_operands(args):
@@ -741,15 +722,12 @@ def git_verdict(sub, args, tree):
         recreate = bool(longs & {"--merge", "--conflict"}) or _has_short(args, "m")
         conflict = side or recreate
         if sub == "checkout":
-            ops, source = _checkout_operands(d, args)
-            index_sourced = not source
+            ops = _checkout_operands(d, args)
         else:
             if ("--staged" in longs or "S" in shorts) and not (
                     "--worktree" in longs or "W" in shorts):
                 return None  # only unstages
             ops = _restore_operands(args)
-            index_sourced = not ("--source" in longs or "s" in shorts
-                                 or "--staged" in longs or "S" in shorts)
         # An operand the guard cannot read (a $-substitution, a backtick, a list in a file) could
         # name any path: judge the whole tree under the same predicate. Only operands that are
         # certainly paths count: everything after `--`, and every `git restore` operand (a bare
@@ -764,7 +742,7 @@ def git_verdict(sub, args, tree):
         if sub == "checkout" and ("--force" in longs or "f" in shorts):
             return "git checkout -f" if tree_dirty(d, False) else None
         if ops:
-            return "git %s (paths)" % sub if paths_would_lose(d, ops, False, index_sourced) else None
+            return "git %s (paths)" % sub if paths_would_lose(d, ops, False) else None
         if sub == "restore":  # no operand we can read: whole tree
             return "git restore" if tree_dirty(d, False) else None
         return None
@@ -2757,7 +2735,8 @@ def selftest():
                     "git checkout HEAD -- a.txt", "git restore -s nosuchref a.txt"):
             check("B1 refuse (staged-only path, source before --): " + cmd, refused(bash(cmd, b1)), cmd)
         for cmd in ("git checkout -- a.txt", "git checkout a.txt", "git restore a.txt"):
-            check("B1 pass (control, index-sourced): " + cmd, passed(bash(cmd, b1)), cmd)
+            check("B1 refuse (control, plain form over a staged-only path): " + cmd,
+                  refused(bash(cmd, b1)), cmd)
         # #145 review round 3 B1: the same without `--`; an unresolvable first operand of two or
         # more is a possible source, so the staged-only `M ` line counts
         for cmd in ('git checkout "$BASE" a.txt', "git checkout $BASE a.txt",
@@ -2765,9 +2744,19 @@ def selftest():
                     "git checkout HEAD: a.txt", 'git checkout -q "$BASE" a.txt',
                     'git -C . checkout "$BASE" a.txt'):
             check("B1r3 refuse (staged-only path, source without --): " + cmd, refused(bash(cmd, b1)), cmd)
-        for cmd in ("git checkout $BRANCH", "git checkout somebranch", "git checkout a.txt b.txt"):
-            check("B1r3 pass (control, single operand or two existing paths): " + cmd,
+        for cmd in ("git checkout $BRANCH", "git checkout somebranch"):
+            check("B1r3 pass (control, a single operand is a branch switch): " + cmd,
                   passed(bash(cmd, b1)), cmd)
+        check("B1r3 refuse (control, two existing paths, one staged-only): git checkout a.txt b.txt",
+              refused(bash("git checkout a.txt b.txt", b1)))
+        # #145 shrink: the round-3 holes. A plain checkout/restore counts every status line, so a
+        # clean path or a "$f" next to the dirty one cannot hide it, and a mid-merge --theirs with
+        # an unreadable first operand still sees the modified path
+        r3 = mkrepo("r3", ("a.txt", "b.txt", "c.md"))
+        touch(r3, "a.txt", "dirty\n")                            #  M a.txt
+        for cmd in ("git checkout *.txt c.md", "git checkout :/a.txt c.md", "git checkout a.txt c.md",
+                    "git restore *.txt c.md"):
+            check("R3 refuse (modified path beside a clean one): " + cmd, refused(bash(cmd, r3)), cmd)
         # a rebase in progress counts too
         rbs = mkrepo("rbs", ("a.txt", "b.txt"))
         sh(rbs, "git", "checkout", "-q", "-b", "other")
@@ -2792,7 +2781,8 @@ def selftest():
         sh(gone, "git", "mv", "c.txt", "c2.txt")                # R  c.txt -> c2.txt (staged)
         for cmd in ("git restore a.txt", "git checkout -- a.txt", "git checkout a.txt",
                     "git restore c2.txt", "git checkout -- c2.txt", "git restore --worktree a.txt"):
-            check("G pass (deleted or staged-only, index-sourced): " + cmd, passed(bash(cmd, gone)), cmd)
+            check("G refuse (deleted or staged-only: any status line counts, as on main): " + cmd,
+                  refused(bash(cmd, gone)), cmd)
         for cmd in ("git restore b.txt", "git checkout -- b.txt", "git restore .", "git checkout .",
                     "git restore a.txt b.txt", "git restore --staged --worktree c2.txt",
                     "git checkout HEAD -- c2.txt", "git restore --source=HEAD c2.txt",
@@ -2802,7 +2792,7 @@ def selftest():
         mmr = mkrepo("mmr", ("a.txt",))
         touch(mmr, "a.txt", "staged\n")
         sh(mmr, "git", "add", "a.txt")
-        check("G pass (staged only): git restore a.txt", passed(bash("git restore a.txt", mmr)))
+        check("G refuse (staged only): git restore a.txt", refused(bash("git restore a.txt", mmr)))
         touch(mmr, "a.txt", "staged then edited\n")
         check("G refuse (staged and edited again, MM): git restore a.txt",
               refused(bash("git restore a.txt", mmr)))
@@ -2827,6 +2817,9 @@ def selftest():
               passed(bash("git checkout --theirs \"$f\"", mrg)))
         check("V refuse (mid-merge, a modified path): --theirs \"$f\"",
               refused(bash("git checkout --theirs \"$f\"", mrg_mod)))
+        for cmd in ('git checkout --theirs "$f" a.txt', "git restore --theirs $f a.txt"):
+            check("R3 refuse (mid-merge UU a.txt + M c.txt, unreadable operand first): " + cmd,
+                  refused(bash(cmd, mrg_mod)), cmd)
 
         # #61 item 10: --pathspec-from-file names paths in a file the guard does not read
         for cmd in ("git checkout --pathspec-from-file=paths.txt", "git checkout --pathspec-from-file paths.txt",

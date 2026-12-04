@@ -332,22 +332,16 @@ is read, so they are never mistaken for a path operand.
 
 **One predicate for path forms.** For `git checkout` and `git restore` with paths, the hook runs
 `git status --porcelain --untracked-files=no -- <operands>` once and lets git do the glob,
-directory and `.` matching. A plain checkout or restore is allowed only if git succeeded and
-no line that loses work. A form that copies from the INDEX (`git checkout -- p`, `git checkout p`,
-`git restore p`) loses only work-tree changes that are not in the index, so a staged-only path
-(`M `) and a path deleted in the work tree (` D`) pass; a form with a commit source
-(`git checkout HEAD -- p`, `git restore --source=X`, `git restore --staged --worktree`) rewrites
-the index too, so every status line counts. Conflict resolution with `--ours` or `--theirs` is allowed only if git succeeded, printed
+directory and `.` matching. A plain `git checkout <paths>` or `git restore <paths>` is allowed only if git succeeded and
+printed nothing: it is refused when any matching path has uncommitted changes, staged or not (a
+staged-only `M ` or a work-tree deletion ` D` counts), as on main. Only `--ours` and `--theirs`
+ignore staged-only lines: they are allowed only if git succeeded, printed
 at least one unmerged line (`UU`, `AA`, `DD`, `AU`, `UA`, `DU`, `UD`), and every other line has
 its work tree equal to the index (a clean merge result such as `M ` is fine), so a pathspec that
 also matches a merely modified path (` M`, or `MM`) is refused. `--merge`, `--conflict=<style>`
 and `-m` (checkout and restore) recreate the conflict for every matching path, even one already
-resolved and staged, so they are allowed only if every matching line is unmerged. With `--` in
-`git checkout`, every operand before it is a source, whether or not it resolves to a commit
-(`$BASE`, an unknown ref, `HEAD^{tree}`), so the form rewrites the index and every status line
-counts. Without `--`, a first operand that is not a commit the guard can resolve counts as a possible source
-too when two or more operands follow the flags and it is unreadable (`$`, a backtick) or not an existing path,
-so `git checkout "$BASE" a.txt` is judged like the `--` form; two existing paths stay index-sourced. An operand the guard cannot read
+resolved and staged, so they are allowed only if every matching line is unmerged. An operand the
+guard cannot read
 (`$VAR`, `$(...)`, a backtick, or `--pathspec-from-file`) judges the whole repository under the
 same predicate; a bare `git checkout $BRANCH` (no `--`) is still read as a branch switch. A
 refusal while a merge, rebase, cherry-pick or revert is in progress does not offer a WIP commit
