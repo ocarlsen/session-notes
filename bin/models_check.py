@@ -5,7 +5,9 @@ Reads the [models] table (defaults plus your overrides, via notes_config) and ch
 EXACT id against the vendor's model list: Anthropic's for Claude Code ids that start with
 `claude-`, OpenAI's for every Codex id. A trailing bracketed suffix on a Claude id
 (`claude-opus-4-6[1m]`, the long-context marker) is stripped for the lookup; the report still
-names the id as configured. Claude Code aliases (`fable`, `opus`, `sonnet`,
+names the id as configured. An Anthropic id also counts as present when the list has it only in
+dated form (`claude-opus-4-5` for a listed `claude-opus-4-5-20251101`: the id plus `-` and an
+8-digit date, nothing looser). Claude Code aliases (`fable`, `opus`, `sonnet`,
 anything on the claude side without a `claude-` prefix) are skipped: Claude Code resolves
 those itself.
 
@@ -187,6 +189,15 @@ def list_openai(key, opener, timeout=TIMEOUT):
 LISTERS = {"anthropic": list_anthropic, "openai": list_openai}
 
 
+_DATED = re.compile(r"-\d{8}$")
+
+
+def _dated_listed(mid, listed):
+    """True when the list has `mid` followed by `-` and an 8-digit date (Anthropic accepts the
+    undated id; its list may carry only the dated one). Exact prefix + date only."""
+    return any(x.startswith(mid + "-") and _DATED.fullmatch(x[len(mid):]) for x in listed)
+
+
 def run_check(models, env, opener=None, timeout=TIMEOUT):
     """-> {"findings": [...], "fyi": [...], "notes": [...], "queried": [vendor, ...]}."""
     opener = opener or default_opener
@@ -214,7 +225,7 @@ def run_check(models, env, opener=None, timeout=TIMEOUT):
         for mid in sorted(ids):
             who = ", ".join(ids[mid])
             lookup = strip_suffix(mid) if vendor == "anthropic" else mid
-            if lookup not in listed:
+            if lookup not in listed and not (vendor == "anthropic" and _dated_listed(lookup, listed)):
                 out["findings"].append("MISSING %s: %s is not in %s's model list" % (who, mid, label))
             sib = newer_sibling(lookup, listed)
             if sib:
@@ -307,6 +318,26 @@ def selftest():
     r = run_check(mt(codex={"session": "gpt-6.2-astra[x]"}), keys, op)
     check("a bracketed suffix on a Codex id is not stripped: reported missing",
           r["findings"] == ["MISSING codex.session: gpt-6.2-astra[x] is not in OpenAI's model list"])
+
+    # N1 (#204): an undated Anthropic id is present when the list carries only its dated form
+    op = _fake({A: [data("claude-opus-4-5-20251101")]})
+    r = run_check(mt(claude={"session": "claude-opus-4-5"}), keys, op)
+    check("undated anthropic id present via the dated listing: clean", not r["findings"])
+    op = _fake({A: [data("claude-opus-4-5-20251101")]})
+    r = run_check(mt(claude={"session": "claude-opus-4-5[1m]"}), keys, op)
+    check("undated id with a [1m] suffix present via the dated listing: clean", not r["findings"])
+    op = _fake({A: [data("claude-opus-4-5-20251101")]})
+    r = run_check(mt(claude={"session": "claude-sonnet-4-5"}), keys, op)
+    check("an id whose dated form is absent is still MISSING",
+          r["findings"] == ["MISSING claude.session: claude-sonnet-4-5 is not in Anthropic's model list"])
+    op = _fake({A: [data("claude-opus-4-5-20251101")]})
+    r = run_check(mt(claude={"session": "claude-opus-4"}), keys, op)
+    check("a prefix collision (claude-opus-4 vs claude-opus-4-5-20251101) is still MISSING",
+          r["findings"] == ["MISSING claude.session: claude-opus-4 is not in Anthropic's model list"])
+    op = _fake({O: [data("gpt-6.2-astra-20251101")]})
+    r = run_check(mt(codex={"session": "gpt-6.2-astra"}), keys, op)
+    check("the dated-form rule is Anthropic only: an OpenAI id stays exact",
+          r["findings"] == ["MISSING codex.session: gpt-6.2-astra is not in OpenAI's model list"])
 
     # N2: dashed dates
     check("dashed-date snapshots never give an FYI; a trailing date triple is dropped",
