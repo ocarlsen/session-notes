@@ -305,8 +305,9 @@ UNMERGED = ("DD", "AU", "UD", "UA", "DU", "AA", "UU")
 def paths_would_lose(tree, operands, conflict, index_sourced=False, strict=False):
     """The ONE predicate for path-form checkout/restore: run `git status` once over the
     operands (git does the glob, directory and `.` matching) and refuse unless it is safe.
-    `index_sourced` (only the recursive-`rm` check passes it) ignores a staged-only line (`M `)
-    and a work-tree deletion (` D`), which lose nothing there. git checkout/restore never pass it:
+    `index_sourced` ignores a staged-only line (`M `) and a work-tree deletion (` D`). The
+    recursive-`rm` check passes it, and so does --ours/--theirs (where `conflict` already does the
+    same). A plain checkout/restore never passes it:
     a plain `git checkout <paths>` / `git restore <paths>` counts EVERY status line, staged or not.
     --ours/--theirs ignore those two kinds of line (they only rewrite the conflicted path).
     `strict` (-m, --merge, --conflict=<style>: they recreate the conflict for every matching path,
@@ -2737,8 +2738,8 @@ def selftest():
         for cmd in ("git checkout -- a.txt", "git checkout a.txt", "git restore a.txt"):
             check("B1 refuse (control, plain form over a staged-only path): " + cmd,
                   refused(bash(cmd, b1)), cmd)
-        # #145 review round 3 B1: the same without `--`; an unresolvable first operand of two or
-        # more is a possible source, so the staged-only `M ` line counts
+        # the same without `--`: a plain form counts every status line, so the staged-only `M `
+        # line refuses whatever the first operand is
         for cmd in ('git checkout "$BASE" a.txt', "git checkout $BASE a.txt",
                     'git checkout "$(git merge-base HEAD main)" a.txt', "git checkout HEAD^{tree} a.txt",
                     "git checkout HEAD: a.txt", 'git checkout -q "$BASE" a.txt',
@@ -2774,7 +2775,7 @@ def selftest():
               refused(r) and "WIP commit is fine" not in r.stderr and "in progress" in r.stderr,
               r.stderr)
 
-        # #61 items 1 and 4: index-sourced plain forms lose only work-tree changes
+        # #61 items 1 and 4 stay open: a plain form over ` D` or a staged-only path refuses, as on main
         gone = mkrepo("gone", ("a.txt", "b.txt", "c.txt"))
         os.unlink(os.path.join(gone, "a.txt"))                  #  D a.txt
         touch(gone, "b.txt", "mod\n")                          #  M b.txt

@@ -47,7 +47,7 @@ be an older version without the Codex code. If neither works, stop and say so.
      then start a new Codex session.
    - Write every `review.py` call with the absolute checkout path the first step printed, never
      `$SESSION_NOTES` or `cd`, and keep `SESSION_NOTES_AGENT=codex` in front. Codex asks for
-     approval on `review.py prepare` and `review.py post`; press 1 (allow once), never 2.
+     approval on `review.py prepare` and `review.py post`; answer `y` (Yes, proceed), never `p`.
    - Run the repo checks as `python3 <absolute checkout>/bin/make_check.py` (no prefix, no arguments; it
      runs `make -C <repo> check` and refuses anything else). Do not run `git ls-remote` or
      `git fetch` as a review step: `review.py prepare` fetches itself.
