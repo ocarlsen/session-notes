@@ -344,9 +344,9 @@ resolved and staged, so they are allowed only if every matching line is unmerged
 guard cannot read
 (`$VAR`, `$(...)`, a backtick, or `--pathspec-from-file`) judges the whole repository under the
 same predicate; a bare `git checkout $BRANCH` (no `--`) is still read as a branch switch. Known
-limit, as on main: without `--`, an unreadable FIRST operand beside a path (`git checkout $f c.md`)
-is not judged, so only the readable paths are checked; write `git checkout -- $f c.md` to have
-the whole repository judged. A
+limit, as on main: without `--`, an unreadable operand of a plain `git checkout`, in any position
+(`git checkout $f c.md`, `git checkout c.md $f`), is not judged, so only the readable paths are
+checked; write `git checkout -- $f c.md` to have the whole repository judged. A
 refusal while a merge, rebase, cherry-pick or revert is in progress does not offer a WIP commit
 (it would commit conflict markers); it says to resolve, finish or abort the operation instead.
 Operands exclude commit-ish names and the values of `-b`, `-B` and `--orphan`, so

@@ -306,8 +306,8 @@ def paths_would_lose(tree, operands, conflict, index_sourced=False, strict=False
     """The ONE predicate for path-form checkout/restore: run `git status` once over the
     operands (git does the glob, directory and `.` matching) and refuse unless it is safe.
     `index_sourced` ignores a staged-only line (`M `) and a work-tree deletion (` D`). The
-    recursive-`rm` check passes it, and so does --ours/--theirs (where `conflict` already does the
-    same). A plain checkout/restore never passes it:
+    recursive-`rm` check passes it, and so does every conflict form (where `conflict` already does
+    the same, and `strict` returns first). A plain checkout/restore never passes it:
     a plain `git checkout <paths>` / `git restore <paths>` counts EVERY status line, staged or not.
     --ours/--theirs ignore those two kinds of line (they only rewrite the conflicted path).
     `strict` (-m, --merge, --conflict=<style>: they recreate the conflict for every matching path,
