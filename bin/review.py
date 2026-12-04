@@ -16,6 +16,12 @@ here, never restated.
         It first prints one parseable line, `reviewer: tier=<docs|small|large> model=<m>
         effort=<e> (agent=<claude|codex>)`, and a `reason:` line saying which rule picked the tier
         (see TIERS below); the review skills run the reviewer on exactly that model and effort.
+        If spawning the reviewer fails because its model is unavailable (a usage cap), rerun
+        `prepare <PR> --unavailable <model>` (repeatable) and spawn what it prints: the tier steps
+        down large -> small -> docs (after the fix-round choice) to the first whose configured
+        model is not listed, the `reason:` line says so, and meta.json records `fallback_from`
+        (the models skipped, else null). With no tier left it exits 1 and writes no prompt or
+        meta.json (an older meta.json is left as it was).
     review.py post <PR> APPROVE|CHANGES --body-file FILE [--dry-run]
         Post the reviewer's reply as the verdict comment: first line
         `Review verdict: <V> <head sha>`, then the body. Refuses when the PR head moved since
@@ -40,10 +46,14 @@ check (fix round)` section holding the previous CHANGES verdict, when ALL hold: 
 verdict at another head is CHANGES (a push after an APPROVE stays large) and its `Reviewer:` line
 says tier=large (missing or another tier keeps large); `git diff <that head>..<head>` can be
 measured (both commits present, an ancestor, no binary entry, no zero-line code file, no code
-renamed to a prose name); its non-prose lines are under `[review].large_min_lines`; no file in it
-is risky; and `[review].rereview_downgrade` (default true, the kill switch) is not false. The reason line says why it dropped or stayed large;
-meta.json records `fix_round_from`. `post` adds the `Reviewer: tier=... model=... effort=...` line
-from meta.json; a body that starts with a different one is refused.
+renamed to a prose name, no prose renamed to a code or instruction name, a non-empty range); its
+non-prose lines are under `[review].large_min_lines`; no file in it is risky; and
+`[review].rereview_downgrade` (default true, the kill switch) is not false. The reason line says
+why it dropped or stayed large; meta.json records `fix_round_from`. `post` adds the
+`Reviewer: tier=... model=... effort=...` line from meta.json (with a ` (fallback: <m> unavailable)`
+suffix after a fallback); a body that starts with a different one is refused, and so is a body with
+a `Reviewer:` line when meta.json has no tier, model and effort to check it against. The next fix
+round reads the tier from that line, so a stepped tier counts as the round's tier.
 
 The comment is posted with the token from `[wt].token_command` (the account whose verdicts
 `wt merge` trusts). The test-edit check's extra globs come from `[review].test_globs`.
@@ -254,11 +264,18 @@ def pick_tier(files, diff, large_min):
     return "small", "%d changed code lines < %d, no risky path" % (lines, large_min)
 
 
-def reviewer_choice(cfg, files, diff, fix=None):
-    """(tier, reason, model, effort, agent, fix_from) for this PR and the running agent.
+TIER_ORDER = ("large", "small", "docs")   # the fallback walks down this list, never up
+
+
+def reviewer_choice(cfg, files, diff, fix=None, unavailable=()):
+    """(tier, reason, model, effort, agent, fix_from, fallback_from) for this PR and the agent.
 
     `fix` is None, or (prior, repo, num, head) for the fix-round rule (see fix_round_choice);
-    `fix_from` is the previous reviewed head when the tier dropped, else None."""
+    `fix_from` is the previous reviewed head when the tier dropped, else None.
+    `unavailable` is the set of model names the session could not use (a usage cap): after the
+    fix-round choice the tier steps down large -> small -> docs to the first whose configured
+    model is not in it. `fallback_from` lists the models skipped (None when nothing stepped).
+    Raises wt.Die when no tier is left."""
     agent = cfg["agent"]["kind"]
     large_min = cfg["review"]["large_min_lines"]
     tier, reason = pick_tier(files, diff, large_min)
@@ -268,8 +285,23 @@ def reviewer_choice(cfg, files, diff, fix=None):
         tier, reason, fix_from = fix_round_choice(
             tier, reason, prior, repo, num, head, large_min,
             cfg["review"]["rereview_downgrade"])
-    m = cfg["models"][agent]["reviewer_" + tier]
-    return tier, reason, m["model"], m["effort"], agent, fix_from
+    skipped, chosen, first = [], None, tier
+    for t in TIER_ORDER[TIER_ORDER.index(tier):]:
+        m = cfg["models"][agent]["reviewer_" + t]
+        if m["model"] in unavailable:
+            if m["model"] not in skipped:
+                skipped.append(m["model"])
+            continue
+        chosen = (t, m)
+        break
+    if chosen is None:
+        raise wt.Die(1, "no reviewer model is left for tier %s and below: unavailable: %s. "
+                        "Nothing was prepared; wait for the cap to lift or ask the user"
+                        % (first, ", ".join(sorted(unavailable))))
+    t, m = chosen
+    if skipped:
+        reason += " (fallback: %s unavailable, stepped %s -> %s)" % (", ".join(skipped), first, t)
+    return t, reason, m["model"], m["effort"], agent, fix_from, (skipped or None)
 
 
 # ------------------------------------------------------------------ prepare
@@ -432,18 +464,27 @@ def fix_round_choice(tier, reason, prior, repo, num, head, large_min, enabled):
         return kept("%d code lines since %s >= %d" % (lines, prev[:10], large_min))
     if not rows:
         return kept("no file changes since %s" % prev[:10])
-    if rows:
-        # The same "odd is large" rules as the whole-PR tier: one copy, in pick_tier.
-        files = [{"path": path, "additions": a, "deletions": d} for a, d, path, _o in rows]
-        hdr = "".join("diff --git a/%s b/%s\n" % (old or path, path) for _a, _d, path, old in rows)
-        t, r = pick_tier(files, hdr, large_min)
-        if t == "large":
-            return kept("the range since %s is not measurable as small: %s" % (prev[:10], r))
+    # The same "odd is large" rules as the whole-PR tier: one copy, in pick_tier.
+    files = [{"path": path, "additions": a, "deletions": d} for a, d, path, _o in rows]
+    hdr = "".join("diff --git a/%s b/%s\n" % (old or path, path) for _a, _d, path, old in rows)
+    t, r = pick_tier(files, hdr, large_min)
+    if t == "large":
+        return kept("the range since %s is not measurable as small: %s" % (prev[:10], r))
     return ("small", "fix round: %d code lines since %s < %d, no risky path (was large: %s)"
             % (lines, prev[:10], large_min, reason), prev)
 
 
-_REVIEWER_LINE = re.compile(r"^Reviewer: tier=(\S+) model=(\S+) effort=(\S+)$")
+_REVIEWER_LINE = re.compile(
+    r"^Reviewer: tier=(\S+) model=(\S+) effort=(\S+)(?: \(fallback: .+ unavailable\))?$")
+
+
+def reviewer_line(meta):
+    """The `Reviewer:` line for a verdict comment, from prepare's meta.json."""
+    line = "Reviewer: tier=%s model=%s effort=%s" % (meta["tier"], meta["model"], meta["effort"])
+    fb = meta.get("fallback_from")
+    if isinstance(fb, list) and fb and all(isinstance(x, str) and x for x in fb):
+        line += " (fallback: %s unavailable)" % ", ".join(fb)
+    return line
 
 
 def prior_round_tier(body):
@@ -539,8 +580,9 @@ def cmd_prepare(args, cfg):
         with open(diff_path, "w", encoding="utf-8") as fh:
             fh.write(diff)
     prior = last_own_verdict(comments, login, sha)
-    tier, reason, model, effort, agent, fix_from = reviewer_choice(
-        cfg, view.get("files"), diff, fix=(prior, main, num, sha))
+    tier, reason, model, effort, agent, fix_from, fallback_from = reviewer_choice(
+        cfg, view.get("files"), diff, fix=(prior, main, num, sha),
+        unavailable=set(args.unavailable or ()))
     prompt = build_prompt(check_output, contract, view.get("title") or "", view.get("body"),
                           main, sha, diff, diff_path,
                           findings=findings_section(prior) if fix_from else None)
@@ -548,7 +590,8 @@ def cmd_prepare(args, cfg):
     with open(prompt_path, "w", encoding="utf-8") as fh:
         fh.write(prompt)
     meta = {"owner_repo": orp, "pr": str(num), "head_sha": sha, "prepared_at": _now(),
-            "tier": tier, "model": model, "effort": effort, "fix_round_from": fix_from}
+            "tier": tier, "model": model, "effort": effort, "fix_round_from": fix_from,
+            "fallback_from": fallback_from}
     with open(os.path.join(d, "meta.json"), "w", encoding="utf-8") as fh:
         json.dump(meta, fh, indent=2)
         fh.write("\n")
@@ -638,7 +681,7 @@ def cmd_post(args, cfg):
                         "tier/model/effort, so it cannot be checked; run `review.py prepare` "
                         "again and re-post" % first.rstrip())
     if have_meta:
-        want = "Reviewer: tier=%s model=%s effort=%s" % (meta["tier"], meta["model"], meta["effort"])
+        want = reviewer_line(meta)
         if first.startswith("Reviewer: tier="):
             if first.rstrip() != want:
                 raise wt.Die(1, "the body's first line %r disagrees with what prepare recorded "
@@ -689,6 +732,8 @@ def build_parser():
     sub = ap.add_subparsers(dest="cmd")
     p = sub.add_parser("prepare", help="write the reviewer prompt for a PR")
     p.add_argument("pr")
+    p.add_argument("--unavailable", action="append", default=[], metavar="MODEL",
+                   help="a reviewer model that could not be used (repeatable); steps the tier down")
     q = sub.add_parser("post", help="post the reviewer's verdict on a PR")
     q.add_argument("pr")
     q.add_argument("verdict", choices=(wt.APPROVE, wt.CHANGES))
@@ -1121,14 +1166,14 @@ def selftest():
         prior_body = (wt.verdict_line(wt.CHANGES, c2) + "\n\nReviewer: tier=large model=fable "
                       "effort=medium\n\nFinding A: bin/big.py:3 `y = 1` breaks on empty input.")
 
-        def fix_prepare(head, comments, files=None, diff=None):
+        def fix_prepare(head, comments, files=None, diff=None, extra=()):
             shutil.rmtree(sdir, ignore_errors=True)
             put("pr_view.json", {"number": 7, "headRefOid": head, "state": "OPEN",
                                  "url": "https://github.com/example/proj/pull/7",
                                  "title": "t", "body": "b", "files": files or big_files})
             put("diff.patch", diff or big_diff)
             put("comments.json", comments)
-            rc_, out_, err_ = run("prepare", "7")
+            rc_, out_, err_ = run("prepare", "7", *extra)
             lines_ = out_.splitlines() or ["(no output, rc=%s) %s" % (rc_, err_)]
             pt_ = prompt_text() if os.path.exists(os.path.join(sdir, "prompt.md")) else ""
             mt_ = json.load(open(os.path.join(sdir, "meta.json"))) \
@@ -1325,6 +1370,7 @@ def selftest():
         rc, lines, pt, mt = fix_prepare(f_p2s, [p1_cm])
         check("fix round F1: docs/guide.md renamed to skills/foo/SKILL.md keeps large",
               lines[0].startswith("reviewer: tier=large ") and "fix round kept large" in lines[1]
+              and "prose renamed to a code or instruction name" in lines[1]
               and mt["fix_round_from"] is None, lines)
         # F3: an empty range keeps large
         rc, lines, pt, mt = fix_prepare(f_empty, [p1_cm])
@@ -1669,6 +1715,127 @@ def selftest():
         txt = open(posted).read()
         check("post: an old meta.json without tier keys still posts, with no Reviewer line",
               rc == 0 and "Reviewer:" not in txt and "Fine." in txt, (rc, err, txt))
+
+        # ---- model-unavailable fallback (#147 section 1)
+        def prep_un(files, diff, *extra, **kw):
+            view_files(files)
+            put("diff.patch", diff)
+            put("comments.json", [])
+            saved = {k: os.environ.get(k) for k in (kw.get("env") or {})}
+            os.environ.update(kw.get("env") or {})
+            try:
+                rc_, out_, err_ = run("prepare", "7", *extra)
+            finally:
+                for k, v in saved.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+            mt_ = json.load(open(os.path.join(sdir, "meta.json"))) \
+                if os.path.exists(os.path.join(sdir, "meta.json")) else {}
+            return rc_, (out_.splitlines() or ["(no output, rc=%s) %s" % (rc_, err_)]), err_, mt_
+
+        rc, lines, err, mt = prep_un(risky, D(*risky), "--unavailable", "fable")
+        check("fallback: large with fable unavailable steps down to small, says why, records it",
+              rc == 0 and lines[0] == "reviewer: tier=small model=opus effort=medium (agent=claude)"
+              and "(fallback: fable unavailable, stepped large -> small)" in lines[1]
+              and mt["tier"] == "small" and mt["model"] == "opus"
+              and mt["fallback_from"] == ["fable"], (lines, mt))
+        rc, lines, err, mt = prep_un(risky, D(*risky), "--unavailable", "fable",
+                                     "--unavailable", "opus")
+        check("fallback: two tiers (fable and opus unavailable) steps large to docs",
+              rc == 0 and lines[0] == "reviewer: tier=docs model=sonnet effort=medium (agent=claude)"
+              and "stepped large -> docs" in lines[1]
+              and mt["fallback_from"] == ["fable", "opus"], (lines, mt))
+        rc, lines, err, mt = prep_un(code, D(*code), "--unavailable", "opus")
+        check("fallback: a small PR with opus unavailable steps small to docs",
+              lines[0].startswith("reviewer: tier=docs model=sonnet ")
+              and "stepped small -> docs" in lines[1] and mt["fallback_from"] == ["opus"], lines)
+        rc, lines, err, mt = prep_un(risky, D(*risky), "--unavailable", "sonnet",
+                                     "--unavailable", "no-such-model")
+        check("fallback: unavailable models that are not the chosen one are a no-op",
+              rc == 0 and lines[0] == "reviewer: tier=large model=fable effort=medium (agent=claude)"
+              and "fallback" not in lines[1] and mt["fallback_from"] is None, (lines, mt))
+        rc, lines, err, mt = prep_un(risky, D(*risky))
+        check("fallback: no --unavailable leaves fallback_from null",
+              rc == 0 and "fallback_from" in mt and mt["fallback_from"] is None, mt)
+        old_meta = open(os.path.join(sdir, "meta.json")).read()
+        old_prompt = open(os.path.join(sdir, "prompt.md")).read()
+        rc, lines, err, mt = prep_un(risky, D(*risky), "--unavailable", "fable",
+                                     "--unavailable", "opus", "--unavailable", "sonnet")
+        check("fallback: none left refuses (exit 1, clear message, meta.json and prompt untouched)",
+              rc == 1 and "no reviewer model is left" in err and "reviewer:" not in "".join(lines)
+              and open(os.path.join(sdir, "meta.json")).read() == old_meta
+              and open(os.path.join(sdir, "prompt.md")).read() == old_prompt, (rc, err))
+        shutil.rmtree(sdir, ignore_errors=True)
+        rc, lines, err, mt = prep_un(risky, D(*risky), "--unavailable", "fable",
+                                     "--unavailable", "opus", "--unavailable", "sonnet")
+        check("fallback: none left on a fresh review writes no prompt and no meta.json",
+              rc == 1 and not os.path.exists(os.path.join(sdir, "meta.json"))
+              and not os.path.exists(os.path.join(sdir, "prompt.md")), (rc, err))
+        rc, lines, err, mt = prep_un(risky, D(*risky), "--unavailable", "gpt-6.2-astra",
+                                     env={"SESSION_NOTES_AGENT": "codex"})
+        check("fallback: codex large and small share a model, so one cap steps over both",
+              lines[0] == "reviewer: tier=docs model=gpt-6.2-sol effort=medium (agent=codex)"
+              and "(fallback: gpt-6.2-astra unavailable, stepped large -> docs)" in lines[1], lines)
+
+        # fix round + fallback: the fix-round drop first, then the step-down
+        rc, lines, pt, mt = fix_prepare(f_small, [prior_cm()], extra=("--unavailable", "opus"))
+        check("fallback: applied after the fix-round drop (large -> small by round, small -> docs "
+              "by cap), the Findings section and fix_round_from stay",
+              rc == 0 and lines[0] == "reviewer: tier=docs model=sonnet effort=medium (agent=claude)"
+              and "fix round: 12 code lines" in lines[1] and "stepped small -> docs" in lines[1]
+              and "## Findings to check (fix round)" in pt and mt["fix_round_from"] == c2
+              and mt["fallback_from"] == ["opus"], (lines, mt))
+        rc, lines, pt, mt = fix_prepare(f_big, [prior_cm()], extra=("--unavailable", "fable"))
+        check("fallback: a fix round kept large still steps down when its model is unavailable",
+              lines[0].startswith("reviewer: tier=small model=opus ")
+              and "fix round kept large" in lines[1] and "stepped large -> small" in lines[1], lines)
+
+        # the Reviewer line: suffix parsed by the next round, written and checked by post
+        fb_line = "Reviewer: tier=small model=opus effort=medium (fallback: fable unavailable)"
+        check("fallback: prior_round_tier parses a Reviewer line with the fallback suffix",
+              prior_round_tier("Review verdict: CHANGES x\n\n" + fb_line + "\nF") == "small"
+              and prior_round_tier("Review verdict: CHANGES x\n\nReviewer: tier=large model=a "
+                                   "effort=medium (fallback: b, c unavailable)\nF") == "large"
+              and prior_round_tier("Review verdict: CHANGES x\n\nReviewer: tier=large model=a "
+                                   "effort=medium (fallback: b\nF") is None, "")
+        prior_fb = prior_cm()
+        prior_fb["body"] = (wt.verdict_line(wt.CHANGES, c2) + "\n\n" + fb_line + "\n\nFinding A.")
+        rc, lines, pt, mt = fix_prepare(f_small, [prior_fb])
+        check("fallback: a fix round after a stepped (small) round stays large, tier is the "
+              "stepped tier",
+              lines[0].startswith("reviewer: tier=large ")
+              and "the prior round ran at tier small" in lines[1], lines)
+        rc, lines, err, mt = prep_un(risky, D(*risky), "--unavailable", "fable")
+        write_body("Fine.\nVERDICT: APPROVE\n")
+        os.path.exists(posted) and os.remove(posted)
+        rc, out, err = run("post", "7", wt.APPROVE, "--body-file", body)
+        txt = open(posted).read() if os.path.exists(posted) else ""
+        check("fallback: post writes the Reviewer line with the fallback suffix",
+              rc == 0 and txt.split("\n")[2] == fb_line, (rc, err, txt))
+        write_body(fb_line + "\nFine.\nVERDICT: APPROVE\n")
+        os.path.exists(posted) and os.remove(posted)
+        rc, out, err = run("post", "7", wt.APPROVE, "--body-file", body)
+        txt = open(posted).read() if os.path.exists(posted) else ""
+        check("fallback: post agreement check keeps a matching line with the suffix, once",
+              rc == 0 and txt.count("Reviewer: tier=") == 1 and fb_line in txt, (rc, err, txt))
+        write_body("Reviewer: tier=small model=opus effort=medium\nFine.\nVERDICT: APPROVE\n")
+        os.path.exists(posted) and os.remove(posted)
+        rc, out, err = run("post", "7", wt.APPROVE, "--body-file", body)
+        check("fallback: post refuses a hand-written line that drops the suffix",
+              rc != 0 and "disagrees" in err and not os.path.exists(posted), (rc, err))
+        write_body("Reviewer: tier=small model=haiku effort=medium (fallback: fable unavailable)\n"
+                   "Fine.\nVERDICT: APPROVE\n")
+        rc, out, err = run("post", "7", wt.APPROVE, "--body-file", body)
+        check("fallback: post refuses a suffixed line with the wrong model",
+              rc != 0 and "disagrees" in err and not os.path.exists(posted), (rc, err))
+        rc, lines, err, mt = prep_un(risky, D(*risky))
+        write_body(fb_line + "\nFine.\nVERDICT: APPROVE\n")
+        rc, out, err = run("post", "7", wt.APPROVE, "--body-file", body)
+        check("fallback: post refuses a suffixed line when prepare recorded no fallback",
+              rc != 0 and "disagrees" in err and not os.path.exists(posted), (rc, err))
+
 
         # ---- reviewer tiers: config overrides take effect
         base_cfg = open(cfgfile).read()
