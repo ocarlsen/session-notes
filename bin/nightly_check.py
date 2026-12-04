@@ -15,6 +15,10 @@ for Claude, agent.codex_home for Codex.
     python3 launch_agents.py install nightly-check   # run it every night (macOS)
     python3 nightly_check.py --selftest
 
+It also runs `models_check.py` once in-process: the exact model ids in config [models] against
+the vendors' model lists, only when ANTHROPIC_API_KEY or OPENAI_API_KEY is in the environment
+(a missing id is a finding; an unreachable vendor is a could-not-check note, never a finding).
+
 Every run records itself in paths.last_check (default <state_dir>/last-check.json):
 when it ran, the exit code, each check's outcome and the report. `status` reads that
 file and prints at most one line, so a brief or prompt can show it: nothing when the
@@ -110,14 +114,15 @@ def write_status(path, rc, checks, report, now):
         raise
 
 
-def run_all(env=None, run=None, out=None, now=None):
-    """Run every check for every installed agent, record the run, return the exit code."""
+def run_all(env=None, run=None, out=None, now=None, models_opener=None):
+    """Run every check for every installed agent, record the run, return the exit code.
+    models_opener replaces urllib's urlopen for the models check (tests only)."""
     env = dict(os.environ if env is None else env)
     out = out or sys.stdout
     now = now or (lambda: datetime.now(timezone.utc))
     log = _Tee(out)
     checks = []
-    rc = _run_checks(env, run or subprocess.run, log, checks)
+    rc = _run_checks(env, run or subprocess.run, log, checks, models_opener)
     path = last_check_path(env)
     if path:
         try:
@@ -140,7 +145,7 @@ class _Tee(object):
         self.out.write(s)
 
 
-def _run_checks(env, run, out, checks):
+def _run_checks(env, run, out, checks, models_opener=None):
     def cfg_for(kind):
         return notes_config.load(env=dict(env, SESSION_NOTES_AGENT=kind))
 
@@ -196,7 +201,8 @@ def _run_checks(env, run, out, checks):
                 worst = 1
             elif worst != 1:
                 worst = EXIT_FINDINGS
-    return max_rc(worst, _environment_check(env, out, checks))
+    worst = max_rc(worst, _environment_check(env, out, checks))
+    return max_rc(worst, _models_check(env, out, checks, models_opener))
 
 
 def max_rc(a, b):
@@ -230,6 +236,42 @@ def _environment_check(env, out, checks):
     checks.append({"agent": "all", "check": "environment_render", "status": "findings",
                    "findings": findings})
     out.write("== all: environment_render (findings) ==\n%s\n" % text.rstrip())
+    return EXIT_FINDINGS
+
+
+def _models_check(env, out, checks, opener=None):
+    """models_check.py's vendor-list check, run in-process once (it covers both agents' [models]).
+    With no API key in the environment nothing is queried: nothing is printed or recorded.
+    An unreachable vendor is a could-not-check note in the report, never a finding, like
+    environment_render's. Returns 0, 1 or 3."""
+    try:
+        import models_check
+        models = notes_config.load(env=dict(env))["models"]
+        res = models_check.run_check(models, dict(env), opener)
+    except Exception as exc:  # a crash of THIS check; the others already ran
+        checks.append({"agent": "all", "check": "models_check", "status": "crashed", "findings": 0})
+        out.write("== all: models_check (CRASHED %s) ==\n" % type(exc).__name__)
+        return 1
+    if not res["queried"]:
+        return 0
+    # Only could-not-check notes reach the report; "aliases not checked" and "no key" are
+    # routine and stay in the standalone CLI output.
+    notes = [n for n in res["notes"] if "could not check" in n]
+    if not res["findings"]:
+        row = {"agent": "all", "check": "models_check", "status": "clean", "findings": 0}
+        if res.get("warnings"):   # a rejected key: recorded so the status line surfaces it
+            row["warnings"] = list(res["warnings"])
+        checks.append(row)
+        text = "\n".join(res["fyi"] + notes)
+        if text:
+            out.write("== all: models_check (note) ==\n%s\n" % text)
+        return 0
+    row = {"agent": "all", "check": "models_check", "status": "findings",
+           "findings": len(res["findings"])}
+    if res.get("warnings"):
+        row["warnings"] = list(res["warnings"])
+    checks.append(row)
+    out.write("== all: models_check (findings) ==\n%s\n" % "\n".join(res["findings"] + res["fyi"] + notes))
     return EXIT_FINDINGS
 
 
@@ -405,6 +447,65 @@ def selftest():
               nrc == 0 and "could not check" in nbuf.text
               and nchecks == [{"agent": "all", "check": "environment_render", "status": "clean",
                                "findings": 0}])
+
+        # --- models_check: in-process, opener injected, no network
+        import models_check as mc
+        import urllib.error
+        mkeys = dict(env, ANTHROPIC_API_KEY="k1", OPENAI_API_KEY="k2")
+
+        def opener_for(openai_ids, boom=None):
+            def op(req, timeout=None):
+                if boom is not None:
+                    raise boom
+                return mc._Resp({"data": [{"id": i} for i in openai_ids]})
+            return op
+        run, _ = fake({})
+        mbuf, mchecks = _Buf(), []
+        mrc = _run_checks(mkeys, run, mbuf, mchecks, opener_for(["gpt-6.2-astra", "gpt-6.2-sol"]))
+        check("models_check: all ids listed: rc 0, recorded clean, silent",
+              mrc == 0 and mbuf.text == "" and {"agent": "all", "check": "models_check",
+                                                "status": "clean", "findings": 0} in mchecks)
+        mbuf, mchecks = _Buf(), []
+        mrc = _run_checks(mkeys, run, mbuf, mchecks, opener_for(["gpt-6.2-sol"]))
+        check("models_check: a missing id is rc 3, counted, '== all: models_check (findings) =='",
+              mrc == 3 and "== all: models_check (findings) ==" in mbuf.text
+              and {"agent": "all", "check": "models_check", "status": "findings", "findings": 1}
+              in mchecks)
+        mbuf, mchecks = _Buf(), []
+        mrc = _run_checks(mkeys, run, mbuf, mchecks, opener_for([], boom=OSError("echo k1")))
+        check("models_check: unreachable vendor is a note: rc 0, clean row, no message text",
+              mrc == 0 and "openai: could not check (OSError)" in mbuf.text and "echo" not in mbuf.text
+              and {"agent": "all", "check": "models_check", "status": "clean", "findings": 0} in mchecks)
+        mbuf, mchecks = _Buf(), []
+        mrc = _run_checks(mkeys, run, mbuf, mchecks,
+                          opener_for([], boom=urllib.error.HTTPError("u", 401, "x", {}, None)))
+        wrow = [c for c in mchecks if c["check"] == "models_check"]
+        check("models_check: a rejected key (401) is rc 0 with a warnings row, still status clean",
+              mrc == 0 and wrow and wrow[0]["status"] == "clean"
+              and wrow[0]["warnings"] == ["openai: key rejected (HTTP 401)"])
+        wpath2 = os.path.join(d, "wk.json")
+        with open(wpath2, "w") as fh:
+            json.dump({"timestamp": datetime.now(timezone.utc).isoformat(), "rc": 0,
+                       "checks": wrow}, fh)
+        check("models_check: the status line surfaces the rejected-key warning",
+              "1 warning" in status_line(wpath2))
+        rbuf, rchecks = _Buf(), []
+        check("models_check: no key means nothing printed or recorded",
+              _run_checks(env, run, rbuf, rchecks, opener_for([])) == 0 and rbuf.text == ""
+              and all(c["check"] != "models_check" for c in rchecks))
+        mbuf = _Buf()
+        check("models_check: run_all threads the opener and exits 3 on a finding",
+              run_all(mkeys, run, mbuf, models_opener=opener_for(["gpt-6.2-sol"])) == 3
+              and "models_check (findings)" in mbuf.text)
+        saved_run_check = mc.run_check
+        mc.run_check = lambda *a, **k: 1 / 0
+        try:
+            cbuf, cchecks = _Buf(), []
+            crc = _models_check(mkeys, cbuf, cchecks)
+        finally:
+            mc.run_check = saved_run_check
+        check("models_check: a crash is rc 1, recorded crashed",
+              crc == 1 and cchecks[0]["status"] == "crashed" and "CRASHED ZeroDivisionError" in cbuf.text)
 
         # --- the status record ---
         status_file = os.path.join(d, "state", "last-check.json")
