@@ -12,10 +12,9 @@ still hold the template placeholder, and headings with nothing under them, are d
                  approval_policy, approvals_reviewer and auto_review.policy, where the
                  policy is the pinned bundled Codex policy (templates/) with the entries
                  inserted at the end of its Environment Profile section; plus
-                 <codex_home>/rules/default.rules: a marked block allowing `session_bus.py send`,
-                 the commands a `$review` needs that neither write nor run a program of the
-                 caller's choosing (gh pr view/checks/diff, review.py prepare) and, only on
-                 opt-in, the fixed wrapper bin/make_check.py (which refuses any argument).
+                 <codex_home>/rules/default.rules: a marked block allowing `session_bus.py send`
+                 and, only on opt-in, the fixed wrapper bin/make_check.py (which refuses any
+                 argument).
 
     environment_render.py render [--target claude|codex] [--diff]
     environment_render.py diff [--target claude|codex|all]    silent rc 0 when equal, rc 1 + diff
@@ -516,16 +515,11 @@ def rules_inner(ctx):
     dirs = ctx.send_bin_dirs()
     out = ["prefix_rule(pattern=[\"python3\", %s, \"send\"], decision=\"allow\")"
            % json.dumps(os.path.join(d, "session_bus.py")) for d in dirs]
-    # Commands a $review needs. A prefix rule allows ANY trailing argv and an allowed command
-    # runs outside the sandbox with no prompt, so each rule must be safe for every argument.
-    # Deliberately absent: `review.py post` (publishes a comment), `gh api` (can write), any
-    # `git` (`--upload-pack=<cmd>` runs a program; `fetch` rewrites branches), `make` (any
-    # target or `SHELL=`), anything that types into a pane. `gh pr view|checks|diff` neither
-    # write nor execute a program (checked against `gh pr <cmd> --help`); `--web` opens a
-    # browser and `--watch` blocks, which is accepted.
-    out.append('prefix_rule(pattern=["gh", "pr", ["view", "checks", "diff"]], decision="allow")')
-    out += ["prefix_rule(pattern=[\"python3\", %s, \"prepare\"], decision=\"allow\")"
-            % json.dumps(os.path.join(d, "review.py")) for d in dirs]
+    # An allowed command runs outside the sandbox with no prompt, in a cwd the caller picks,
+    # and a prefix rule admits any trailing argv. So deliberately absent: `gh` (runs git in the
+    # cwd repo), `git`, `review.py prepare` (its `git fetch` honors the cwd repo's
+    # `.git/config`, e.g. remote.origin.uploadpack, which runs any command), `review.py post`,
+    # and `make`. Only the argument-refusing wrapper below is allowed, and only on opt-in.
     if make_check_on(ctx):
         out.append(make_rule(ctx))
     return out
@@ -741,8 +735,6 @@ def apply_claude(ctx, entries, yes):
 
 def apply_codex(ctx, entries, yes):
     stale = [ln for ln in installed_make_lines(ctx) if ln != make_rule(ctx)]
-    if stale and ctx.make_check is not True:
-        emit("codex: dropping a make-check rule that names a different checkout: %s" % stale[0])
     interactive = sys.stdin.isatty() or INPUT is not input
     if ctx.make_check is None and not yes and interactive:
         if not make_check_on(ctx):
@@ -764,6 +756,9 @@ def apply_codex(ctx, entries, yes):
     if not yes and not confirm("Write %s and %s?" % (ctx.config_toml, ctx.rules)):
         emit("codex: not written")
         return
+    gone = [ln for ln in stale if ln not in (read_rules_block(rules_new, ctx.rules) or [])]
+    if gone:
+        emit("codex: dropping a make-check rule that names a different checkout: %s" % gone[0])
     for path, old, new in ((ctx.config_toml, cfg_old, cfg_new), (ctx.rules, rules_old, rules_new)):
         if old is not None and old == new:
             continue
@@ -1238,14 +1233,11 @@ def selftest():
         check("codex re-apply is a no-op", "already match" in run(cmd_apply, ctx, "codex", True)[1])
         # review rules: read-only allows, nothing that writes, make check opt-in and stable
         rb = read_rules_block(open(ctx.rules).read(), "r")
-        review_py = json.dumps(os.path.join(fake_bin, "review.py"))
-        check("rules: gh pr view/checks/diff and review.py prepare allowed",
-              'prefix_rule(pattern=["gh", "pr", ["view", "checks", "diff"]], decision="allow")' in rb
-              and 'prefix_rule(pattern=["python3", %s, "prepare"], decision="allow")' % review_py in rb)
         blob = "\n".join(rb)
-        check("rules: review.py post, gh api and send-keys are never allowed",
-              '"post"' not in blob and '"api"' not in blob and "send-keys" not in blob
-              and blob.count('"gh"') == 1)
+        check("rules: no gh rule and no review.py rule (cwd repo config can run commands)",
+              not any(ln.startswith('prefix_rule(pattern=["gh"') for ln in rb)
+              and "review.py" not in blob and '"gh"' not in blob
+              and '"post"' not in blob and '"api"' not in blob and "send-keys" not in blob)
         check("rules: no rule starts with git (--upload-pack runs a program, fetch rewrites branches)",
               not any(ln.startswith('prefix_rule(pattern=["git"') for ln in rb) and '"git"' not in blob)
         check("rules: no rule starts with make (any target or SHELL= would pass)",
@@ -1299,7 +1291,7 @@ def selftest():
             with open(ctx.rules) as fh:
                 keep = fh.read()
             with open(ctx.rules, "w") as fh:
-                fh.write("\n".join(ln for ln in keep.split("\n") if '"gh"' not in ln))
+                fh.write("\n".join(ln for ln in keep.split("\n") if '"send"' not in ln))
             err_nt2 = raises(cmd_apply, ctx_nt, "codex", False)
             check("non-terminal apply with a real change still says 'not a terminal: pass --yes'",
                   err_nt2 is not None and "not a terminal" in err_nt2)
@@ -1318,6 +1310,20 @@ def selftest():
         check("apply drops a make rule naming another checkout and prints that it did",
               "dropping a make-check rule" in out_st and "/old/place" in out_st
               and "make_check.py" not in open(ctx.rules).read())
+        # F4 (round 2): a declined write must not claim a rule was dropped
+        with open(ctx.rules) as fh:
+            keep = fh.read()
+        with open(ctx.rules, "w") as fh:
+            fh.write(keep.replace(RULES_END, other_rule + "\n" + RULES_END))
+        INPUT = lambda q: "n"
+        try:
+            rc_dn, out_dn = run(cmd_apply, Ctx(srcf, ctx.claude_home, xh, bin_dirs=ctx_fresh.bin_dirs),
+                                "codex", False)
+        finally:
+            INPUT = input
+        check("a declined write does not print the dropping line and leaves the rule",
+              "dropping" not in out_dn and "/old/place" in open(ctx.rules).read())
+        run(cmd_apply, ctx_fresh, "codex", True)
         with open(ctx.config_toml, "a") as fh:
             fh.write('[auto_review]\nx = 1\n')
         check("codex apply refuses a stray [auto_review] table and writes nothing",

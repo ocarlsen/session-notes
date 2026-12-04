@@ -258,39 +258,34 @@ prefix_rule(pattern=["tmux", "capture-pane", "-p"], decision="allow")
 prefix_rule(pattern=["python3", "<bin>/session_bus.py", ["inbox","peers"]], decision="allow")
 ```
 
-The marked block that `environment_render.py apply --target codex` writes also allows the
-commands a `$review` needs that neither write nor run a program of the caller's choosing, so a
-review runs without a prompt per command. Matching is an argv prefix and ANY trailing arguments
-are allowed, and an allowed command runs outside the sandbox with no prompt, so every rule must be
-safe for every possible argument. The skill writes each call as plain argv (no `cd`, no
-`FOO=1 cmd`, no `$VAR`):
+The marked block that `environment_render.py apply --target codex` writes allows exactly this:
 
-- `gh pr view|checks|diff ...` (checked against `gh pr <cmd> --help`: no option writes to
-  GitHub or runs a program; `--web` opens a browser and `--watch` blocks, which is accepted)
-- `python3 <bin>/review.py prepare ...` (absolute `<bin>`, same directories as the send rule;
-  it takes only the PR number and `--unavailable`, and does its own fetching)
+- `python3 <bin>/session_bus.py send ...` (the send rule above).
+- Only on opt-in: `python3 <repo root>/bin/make_check.py`. The rule names a fixed wrapper, not
+  `make`: the wrapper refuses every argument (exit 2) and runs only `make -C <repo root> check`,
+  so trailing arguments cannot pick another target. It is opt-in because it runs the checked-out
+  code unsandboxed with no prompt: whatever is checked out in this repo, including a PR head you
+  detached to for a review, runs its tests and leak scan with your full access.
+  `apply --target codex` asks a y/N question (default no) in a terminal when the block has no such
+  rule; `--make-check yes` adds it and `--make-check no` removes it. Without a terminal and
+  without `--yes` or a flag, an existing choice is kept and nothing is asked; with `--yes` and no
+  flag, an existing choice is kept and a first apply means no. If the installed line names a
+  different checkout than the one applying, `apply` says it drops that line when it writes. The
+  choice lives in the installed block (no config key), so `apply`, `diff`, `check` and the
+  nightly check treat the line as wanted when present and never report drift over it.
 
-Deliberately NOT allowed: `review.py post` (it publishes the verdict comment, so a human
-approval stays in the loop), `gh api` (it can write to GitHub), any `git` command
-(`ls-remote` and `fetch` take `--upload-pack=<cmd>`, which runs a program, and `fetch` can
-overwrite local branches), `make` itself (any target, `SHELL=`, `-f`), and anything that types
-into a pane. The shell policy that `install.sh --codex` sets supplies `SESSION_NOTES_AGENT=codex`,
-which is why the skills no longer prefix it on these calls.
+Deliberately NOT allowed: `gh`, `git`, and `review.py prepare` or `post`. A prefix rule admits
+any trailing arguments, an allowed command runs outside the sandbox with no prompt, and it runs
+in a working directory the caller picks. `review.py prepare` runs `git fetch` in the current
+repo, and `gh` also runs git there, so that repo's own `.git/config` (for example
+`remote.origin.uploadpack`) can make an allowed command run any program. `git` takes
+`--upload-pack=<cmd>` itself. `review.py post` publishes a comment, so a human approval stays in
+the loop.
 
-**Repo checks opt-in.** This runs the checked-out code unsandboxed and with no prompt: whatever
-is checked out in this repo, including a PR head you detached to for a review, its tests and
-leak scan run with your full access. That is why it is off by default. The rule names a fixed
-wrapper, `prefix_rule(pattern=["python3", "<repo root>/bin/make_check.py"], decision="allow")`,
-not `make`: the wrapper refuses every argument (exit 2) and runs only `make -C <repo root>
-check`, so trailing arguments cannot pick another target. `apply --target codex` asks a y/N
-question (default no) when it runs in a terminal and the block has no such rule yet;
-`--make-check yes` adds the rule and `--make-check no` removes it, for non-interactive use.
-Without a terminal and without `--yes` or a flag, an existing choice is kept and nothing is
-asked. With `--yes` and no flag, an existing choice is kept and a first apply means no. If the
-installed line names a different checkout than the one applying, `apply` says it drops that
-line. The choice lives in the installed block itself (no config key), so later `apply`,
-`diff`, `check` and the nightly check treat the line as wanted when present and never report
-drift over it.
+So a Codex `$review` still asks for approval on: the `gh pr view`/`gh pr checks`/`gh pr diff`
+reads, `review.py prepare`, `make_check.py` unless you opted in, and `review.py post`. Press 1
+(allow once) on these, never 2: option 2 saves a rule that would allow that command prefix with
+any trailing arguments from then on.
 
 ## Auto-review
 
@@ -315,7 +310,7 @@ entries of your environment file added at the end of its `## Environment Profile
   outside the block; resolve that by hand. It also keeps one marked block in
   `<codex_home>/rules/default.rules` with `prefix_rule(pattern=["python3",
   "<bin>/session_bus.py", "send"], decision="allow")` for this repo's `bin` (and
-  `<claude_home>/bin` when it resolves to the same file), plus the review rules above. Lines outside the blocks are never
+  `<claude_home>/bin` when it resolves to the same file). Lines outside the blocks are never
   touched. Every write takes a `.bak-environment-<timestamp>` copy first.
 - **Worktrees:** `apply --target codex` refuses when this repo's `bin` is in a linked git
   worktree, because the allow rules would name a directory that is deleted when its branch
