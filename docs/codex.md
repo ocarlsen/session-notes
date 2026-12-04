@@ -265,7 +265,12 @@ The marked block that `environment_render.py apply --target codex` writes allows
   `make`: the wrapper refuses every argument (exit 2) and runs only `make -C <repo root> check`,
   so trailing arguments cannot pick another target. It is opt-in because it runs the checked-out
   code unsandboxed with no prompt: whatever is checked out in this repo, including a PR head you
-  detached to for a review, runs its tests and leak scan with your full access.
+  detached to for a review, runs its tests and leak scan with your full access. It also means
+  any edit a Codex session makes in this checkout (to the `Makefile`, a test, a `bin/` script),
+  which its sandbox allows, then runs unsandboxed without a prompt: opting in removes the sandbox
+  for Codex sessions rooted in this checkout. The `session_bus.py send` rule has the same
+  property for `bin/session_bus.py` and what it imports. Leave it off unless that trade is worth
+  one fewer approval per review.
   `apply --target codex` asks a y/N question (default no) in a terminal when the block has no such
   rule; `--make-check yes` adds it and `--make-check no` removes it. Without a terminal and
   without `--yes` or a flag, an existing choice is kept and nothing is asked; with `--yes` and no
