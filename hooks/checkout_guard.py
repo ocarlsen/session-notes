@@ -680,6 +680,7 @@ def _checkout_operands(d, args):
     the source and any other is a path. The values of -b/-B/--orphan are names, not paths."""
     ops, skip, dd, source = [], False, False, False
     has_dd = "--" in args
+    bare, first = 0, None  # bare operands before any `--`; the first one's slot in ops, if a path
     for t in args:
         if skip:
             skip = False
@@ -693,8 +694,20 @@ def _checkout_operands(d, args):
             continue
         elif has_dd or _is_commit(d, t):
             source = True
+            bare += 1
         else:
+            bare += 1
+            if bare == 1:
+                first = len(ops)
             ops.append(t)
+    # No `--`, two or more bare operands, and the first is not a commit the guard can resolve: if
+    # it is unreadable or not an existing path, it may well be the source (`git checkout "$BASE"
+    # a.txt`), which rewrites the index, so it is not a pathspec.
+    if not has_dd and bare >= 2 and first == 0 and ops:
+        t = ops[0]
+        if "$" in t or "`" in t or not os.path.lexists(os.path.join(d, t)):
+            del ops[0]
+            source = True
     return ops, source
 
 
@@ -2745,6 +2758,16 @@ def selftest():
             check("B1 refuse (staged-only path, source before --): " + cmd, refused(bash(cmd, b1)), cmd)
         for cmd in ("git checkout -- a.txt", "git checkout a.txt", "git restore a.txt"):
             check("B1 pass (control, index-sourced): " + cmd, passed(bash(cmd, b1)), cmd)
+        # #145 review round 3 B1: the same without `--`; an unresolvable first operand of two or
+        # more is a possible source, so the staged-only `M ` line counts
+        for cmd in ('git checkout "$BASE" a.txt', "git checkout $BASE a.txt",
+                    'git checkout "$(git merge-base HEAD main)" a.txt', "git checkout HEAD^{tree} a.txt",
+                    "git checkout HEAD: a.txt", 'git checkout -q "$BASE" a.txt',
+                    'git -C . checkout "$BASE" a.txt'):
+            check("B1r3 refuse (staged-only path, source without --): " + cmd, refused(bash(cmd, b1)), cmd)
+        for cmd in ("git checkout $BRANCH", "git checkout somebranch", "git checkout a.txt b.txt"):
+            check("B1r3 pass (control, single operand or two existing paths): " + cmd,
+                  passed(bash(cmd, b1)), cmd)
         # a rebase in progress counts too
         rbs = mkrepo("rbs", ("a.txt", "b.txt"))
         sh(rbs, "git", "checkout", "-q", "-b", "other")

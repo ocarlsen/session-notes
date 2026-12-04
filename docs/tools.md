@@ -345,7 +345,9 @@ and `-m` (checkout and restore) recreate the conflict for every matching path, e
 resolved and staged, so they are allowed only if every matching line is unmerged. With `--` in
 `git checkout`, every operand before it is a source, whether or not it resolves to a commit
 (`$BASE`, an unknown ref, `HEAD^{tree}`), so the form rewrites the index and every status line
-counts. An operand the guard cannot read
+counts. Without `--`, a first operand that is not a commit the guard can resolve counts as a possible source
+too when two or more operands follow the flags and it is unreadable (`$`, a backtick) or not an existing path,
+so `git checkout "$BASE" a.txt` is judged like the `--` form; two existing paths stay index-sourced. An operand the guard cannot read
 (`$VAR`, `$(...)`, a backtick, or `--pathspec-from-file`) judges the whole repository under the
 same predicate; a bare `git checkout $BRANCH` (no `--`) is still read as a branch switch. A
 refusal while a merge, rebase, cherry-pick or revert is in progress does not offer a WIP commit
