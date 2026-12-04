@@ -258,6 +258,35 @@ prefix_rule(pattern=["tmux", "capture-pane", "-p"], decision="allow")
 prefix_rule(pattern=["python3", "<bin>/session_bus.py", ["inbox","peers"]], decision="allow")
 ```
 
+The marked block that `environment_render.py apply --target codex` writes allows exactly this:
+
+- `python3 <bin>/session_bus.py send ...` (the send rule above).
+- Only on opt-in: `python3 <repo root>/bin/make_check.py`. The rule names a fixed wrapper, not
+  `make`: the wrapper refuses every argument (exit 2) and runs only `make -C <repo root> check`,
+  so trailing arguments cannot pick another target. It is opt-in because it runs the checked-out
+  code unsandboxed with no prompt: whatever is checked out in this repo, including a PR head you
+  detached to for a review, runs its tests and leak scan with your full access.
+  `apply --target codex` asks a y/N question (default no) in a terminal when the block has no such
+  rule; `--make-check yes` adds it and `--make-check no` removes it. Without a terminal and
+  without `--yes` or a flag, an existing choice is kept and nothing is asked; with `--yes` and no
+  flag, an existing choice is kept and a first apply means no. If the installed line names a
+  different checkout than the one applying, `apply` says it drops that line when it writes. The
+  choice lives in the installed block (no config key), so `apply`, `diff`, `check` and the
+  nightly check treat the line as wanted when present and never report drift over it.
+
+Deliberately NOT allowed: `gh`, `git`, and `review.py prepare` or `post`. A prefix rule admits
+any trailing arguments, an allowed command runs outside the sandbox with no prompt, and it runs
+in a working directory the caller picks. `review.py prepare` runs `git fetch` in the current
+repo, and `gh` also runs git there, so that repo's own `.git/config` (for example
+`remote.origin.uploadpack`) can make an allowed command run any program. `git` takes
+`--upload-pack=<cmd>` itself. `review.py post` publishes a comment, so a human approval stays in
+the loop.
+
+So a Codex `$review` still asks for approval on: the `gh pr view`/`gh pr checks`/`gh pr diff`
+reads, `review.py prepare`, `make_check.py` unless you opted in, and `review.py post`. Press 1
+(allow once) on these, never 2: option 2 saves a rule that would allow that command prefix with
+any trailing arguments from then on.
+
 ## Auto-review
 
 Codex can route approval prompts to an automatic reviewer instead of you. Its `[auto_review]

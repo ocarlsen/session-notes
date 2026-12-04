@@ -9,6 +9,10 @@ symlink. Do not rely on the environment variable alone: a session started from C
 command center can run without it. Every helper call gets `SESSION_NOTES_AGENT=codex` in front,
 or the helpers resolve Claude's stores. The one exception is `codex_save.py commit` (see Writing
 memory), which sets codex mode itself and must run with exactly its own text. Never run a `bin/` script from the current folder.
+Use the absolute checkout path in every call (`python3 <absolute checkout>/bin/review.py ...`),
+and run the repo checks as `python3 <absolute checkout>/bin/make_check.py` (it takes no
+arguments; it is allowed without a prompt only if the user opted in). Do not run `git fetch` or
+`git ls-remote` as a review step: `review.py prepare` does its own fetching.
 
 ## Two memories, never one
 

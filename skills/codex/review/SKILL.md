@@ -35,12 +35,21 @@ be an older version without the Codex code. If neither works, stop and say so.
      `codex --no-daemon exec -m <m> -c 'model_reasoning_effort="<e>"' ...` with the prompt file on stdin (`--no-daemon`
      goes before `exec`), and its final message is the reply.
    - If spawning the reviewer fails because its model is unavailable, rerun
-     `SESSION_NOTES_AGENT=codex review.py prepare <PR> --unavailable <model>` (repeatable) and
+     `SESSION_NOTES_AGENT=codex python3 <absolute checkout>/bin/review.py prepare <PR> --unavailable <model>` (repeatable) and
      spawn what it prints; never pick a model by hand. No model left: stop and report.
      If the fallback lands on the docs tier for a PR that changes code, tell the user and offer to
      run the review in Claude Code instead.
    - `review.py post` adds the `Reviewer: tier=... model=...` line to the verdict (Step 4 of the shared skill).
-   - Every `review.py` call keeps `SESSION_NOTES_AGENT=codex` in front, like the other helpers.
+   - After `prepare`, read the reviewer line it prints. If it does not say `(agent=codex)`, stop
+     and report: the Codex shell policy that sets `SESSION_NOTES_AGENT=codex` is missing or not
+     applied. Fix it by rerunning `install.sh --codex` and answering yes to its config step,
+     then start a new Codex session.
+   - Write every `review.py` call with the absolute checkout path the first step printed, never
+     `$SESSION_NOTES` or `cd`, and keep `SESSION_NOTES_AGENT=codex` in front. Codex asks for
+     approval on `review.py prepare` and `review.py post`; press 1 (allow once), never 2.
+   - Run the repo checks as `python3 <absolute checkout>/bin/make_check.py` (no arguments; it
+     runs `make -C <repo> check` and refuses anything else). Do not run `git ls-remote` or
+     `git fetch` as a review step: `review.py prepare` fetches itself.
    - If `review.py` fails, stop and report the error. Never patch it, wrap it in a copy, or
      run a modified version from `/tmp` or anywhere else.
    - There is no memory-store write in this skill, so nothing goes through `codex_save.py`.
