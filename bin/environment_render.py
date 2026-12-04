@@ -740,7 +740,8 @@ def apply_codex(ctx, entries, yes):
         if not make_check_on(ctx):
             ctx.make_check = confirm("Also allow `python3 %s` without a prompt? It runs the "
                                      "checked-out repo's tests and leak scan (a PR head's code, "
-                                     "if that is what is checked out) outside the sandbox."
+                                     "if that is what is checked out) outside the sandbox, and code a Codex session edits "
+                                     "in this checkout then runs unsandboxed without a prompt."
                                      % os.path.join(ctx.repo_root, "bin", "make_check.py"))
     policy = insert_environment(load_policy(ctx.policy_path, ctx.policy_sha), entries)
     cfg_old = read_text(ctx.config_toml)
@@ -757,8 +758,8 @@ def apply_codex(ctx, entries, yes):
         emit("codex: not written")
         return
     gone = [ln for ln in stale if ln not in (read_rules_block(rules_new, ctx.rules) or [])]
-    if gone:
-        emit("codex: dropping a make-check rule that names a different checkout: %s" % gone[0])
+    for ln in gone:
+        emit("codex: dropping a make-check rule that names a different checkout: %s" % ln)
     for path, old, new in ((ctx.config_toml, cfg_old, cfg_new), (ctx.rules, rules_old, rules_new)):
         if old is not None and old == new:
             continue
@@ -928,7 +929,7 @@ def main(argv=None):
     a.add_argument("--allow-worktree", action="store_true",
                    help="codex target: allow rules naming a linked git worktree's bin")
     a.add_argument("--make-check", choices=("yes", "no"),
-                   help="codex target: add or drop the opt-in `make -C <repo> check` allow rule "
+                   help="codex target: add or drop the opt-in allow rule for `python3 <repo>/bin/make_check.py` "
                         "(default: keep what is installed; a first apply with --yes means no)")
     sub.add_parser("check")
     u = sub.add_parser("upstream")
@@ -1309,6 +1310,18 @@ def selftest():
         rc_st, out_st = run(cmd_apply, ctx_st, "codex", True)
         check("apply drops a make rule naming another checkout and prints that it did",
               "dropping a make-check rule" in out_st and "/old/place" in out_st
+              and "make_check.py" not in open(ctx.rules).read())
+        two = [('prefix_rule(pattern=["python3", "/old/%s/bin/make_check.py"], decision="allow")' % n)
+               for n in ("one", "two")]
+        with open(ctx.rules) as fh:
+            keep2 = fh.read()
+        with open(ctx.rules, "w") as fh:
+            fh.write(keep2.replace(RULES_END, "\n".join(two) + "\n" + RULES_END))
+        rc_two, out_two = run(cmd_apply, Ctx(srcf, ctx.claude_home, xh, bin_dirs=ctx_fresh.bin_dirs),
+                              "codex", True)
+        check("apply reports every dropped make line, not only the first",
+              sorted(ln.split("/old/")[1].split("/")[0] for ln in out_two.splitlines()
+                     if ln.startswith("codex: dropping a make-check rule")) == ["one", "two"]
               and "make_check.py" not in open(ctx.rules).read())
         # F4 (round 2): a declined write must not claim a rule was dropped
         with open(ctx.rules) as fh:
