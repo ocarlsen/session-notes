@@ -16,7 +16,7 @@ HEAD, anything outside a git repo. Known limit: a program that writes on its own
 as `python3 bin/tool.py`) is not seen: only the listed commands, invoked directly or through
 bash -c/eval/the listed wrappers, are judged (not xargs, gsed, ruby -i, curl, rsync, patch).
 Also not seen: brace expansion (`mv README.md{,.bak}`), BSD `sed -I`, `awk -i inplace`, and a
-`cd` that never runs or runs only in a subshell or condition (`false && cd x`, `(cd x); ...`).
+`cd` that never runs (`false && cd x`).
 `rm -rf <clone>` / `mv <clone> <clone>2` (a checkout's top-level directory) pass.
 
 ARM B, shell commands (Bash, and the Codex shell tools). Refused:
@@ -25,7 +25,10 @@ ARM B, shell commands (Bash, and the Codex shell tools). Refused:
   * on a tree with uncommitted changes: `git checkout -f`, `git checkout -- <paths>`,
     `git checkout .`, `git restore` (except a plain `--staged`), `git reset --hard`, and
     `git clean` with force and -d (the tree counts untracked files for clean). On a clean
-    tree they pass.
+    tree they pass. A recursive `rm` of a tracked file whose work-tree change is not in the index
+    is refused the same way. During a merge, rebase or cherry-pick the refusal does not offer a
+    WIP commit, and `git checkout --theirs|--ours .` passes when every path whose work tree
+    differs from the index is unmerged.
 
 Redirections are stripped before any argument is read. Path-form checkout/restore ask `git
 status` over the operands once (git matches globs, directories and `.`); a git error counts as
@@ -59,6 +62,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import unicodedata
@@ -87,7 +91,7 @@ SHELL_TOOLS = ("shell", "exec_command", "local_shell", "container.exec", "Bash")
 
 SHELLS = ("sh", "bash", "zsh", "dash", "ksh")
 # wrapper -> the flags that take a separate value
-WRAPPERS = {"command": (), "env": ("-u", "-C", "-S"), "time": (), "nohup": (), "exec": ("-a",),
+WRAPPERS = {"command": (), "env": ("-u", "-C", "-S"), "time": ("-f", "-o", "--format", "--output"), "nohup": (), "exec": ("-a",),
             "sudo": ("-u", "-g", "-h", "-p", "-U", "-C", "-D", "-R", "-T"),
             "builtin": (), "noglob": (), "nice": ("-n",),
             "timeout": ("-s", "-k", "--signal", "--kill-after")}
@@ -214,6 +218,20 @@ def is_tracked(top, real):
 _PATHSPEC_MAX = 50  # above this many candidates one whole-repo listing beats a long pathspec
 
 
+def _git_bool(conf, key):
+    """A git config boolean as git reads it: True for true/yes/on and any nonzero integer, and
+    for a key written with no value; False for false/no/off/0 and the empty string; None when
+    the key is unset."""
+    if key not in conf:
+        return None
+    v = conf[key]
+    if v is None or v in ("true", "yes", "on"):
+        return True
+    if v.lstrip("+-").isdigit():
+        return int(v) != 0
+    return False
+
+
 def _name_folding(top):
     """The function that makes an on-disk name comparable with an index name: lower-cased when
     core.ignorecase, NFC when core.precomposeunicode (or on macOS, where git stores names
@@ -223,11 +241,11 @@ def _name_folding(top):
         r = _git(top, "config", "--get-regexp", r"^core\.(ignorecase|precomposeunicode)$")
         conf = {}
         for ln in r.stdout.splitlines():
-            k, _, v = ln.partition(" ")
-            conf[k.lower()] = v.strip().lower()
-        ic = conf.get("core.ignorecase") == "true"
-        uni = conf.get("core.precomposeunicode") == "true" or (
-            sys.platform == "darwin" and conf.get("core.precomposeunicode") != "false")
+            k, sep, v = ln.partition(" ")
+            conf[k.lower()] = v.strip().lower() if sep else None  # a key with no value is true
+        ic = _git_bool(conf, "core.ignorecase") is True
+        pu = _git_bool(conf, "core.precomposeunicode")
+        uni = pu is True or (sys.platform == "darwin" and pu is not False)
         if ic or uni:
             def fold(x, ic=ic, uni=uni):
                 if uni:
@@ -268,11 +286,15 @@ def tracked_paths(top, reals):
 
 def tree_dirty(tree, untracked):
     """True when the repo at `tree` has uncommitted changes. FAIL SAFE: a `git status` that
-    errors inside a repo counts as dirty, never clean. Not a repo = False (nothing to lose)."""
+    errors or times out inside a repo counts as dirty, never clean. Not a repo = False
+    (nothing to lose)."""
     d = _nearest_dir(tree)
     if repo_info(d) is None:
         return False
-    r = _git(d, "status", "--porcelain", "--untracked-files=" + ("normal" if untracked else "no"))
+    try:
+        r = _git(d, "status", "--porcelain", "--untracked-files=" + ("normal" if untracked else "no"))
+    except subprocess.TimeoutExpired:
+        return True
     return r.returncode != 0 or bool(r.stdout.strip())
 
 
@@ -280,22 +302,41 @@ def tree_dirty(tree, untracked):
 UNMERGED = ("DD", "AU", "UD", "UA", "DU", "AA", "UU")
 
 
-def paths_would_lose(tree, operands, conflict):
+def paths_would_lose(tree, operands, conflict, index_sourced=False, strict=False):
     """The ONE predicate for path-form checkout/restore: run `git status` once over the
     operands (git does the glob, directory and `.` matching) and refuse unless it is safe.
-    Plain: safe only if git succeeded and printed nothing. Conflict resolution (--ours,
-    --theirs, --merge): safe only if git succeeded, printed something, and every line is an
-    unmerged code. A git error is never safe. Not a repo = safe (git itself will fail)."""
+    `index_sourced` (only the recursive-`rm` check passes it) ignores a staged-only line (`M `)
+    and a work-tree deletion (` D`), which lose nothing there. git checkout/restore never pass it:
+    a plain `git checkout <paths>` / `git restore <paths>` counts EVERY status line, staged or not.
+    --ours/--theirs ignore those two kinds of line (they only rewrite the conflicted path).
+    `strict` (-m, --merge, --conflict=<style>: they recreate the conflict for every matching path,
+    even a resolved and staged one) keeps the older rule: safe only if every line is unmerged.
+    Plain: safe only if git succeeded and printed no losing line. Conflict resolution (--ours,
+    --theirs, --merge): safe only if git succeeded, printed at least one unmerged line, and every
+    other line loses nothing. A git error or timeout is never safe. Not a repo = safe (git
+    itself will fail)."""
     d = _nearest_dir(tree)
     if repo_info(d) is None:
         return False
-    r = _git(d, "status", "--porcelain", "--untracked-files=no", "--", *operands)
+    try:
+        r = _git(d, "status", "--porcelain", "--untracked-files=no", "--", *operands)
+    except subprocess.TimeoutExpired:
+        return True
     if r.returncode != 0:
         return True
     lines = [ln for ln in r.stdout.splitlines() if ln.strip()]
-    if conflict:
+    quiet = (" ", "D") if (index_sourced or conflict) else ()
+    if strict:  # -m/--merge/--conflict: every matching line must be unmerged
         return not (lines and all(ln[:2] in UNMERGED for ln in lines))
-    return bool(lines)
+
+    def loses(ln):
+        if conflict and ln[:2] in UNMERGED:
+            return False  # the conflicted path is what a --ours/--theirs resolution rewrites
+        return ln[1:2] not in quiet
+    if conflict:
+        return not (any(ln[:2] in UNMERGED for ln in lines)
+                    and not any(loses(ln) for ln in lines))
+    return any(loses(ln) for ln in lines)
 
 
 def wt_command():
@@ -417,7 +458,7 @@ def _redirect(cmd, i):
         if ch.isspace() or ch in ";&|<>()`":
             break
         k += 1
-    raw = cmd[j:k]
+    raw = _ansi_c(cmd[j:k])
     try:
         parts = shlex.split(raw)
         word = parts[0] if parts else ""
@@ -438,8 +479,8 @@ def split_segments(cmd, stdin=None):
     text and their write targets returned: a list of (text, write targets, sub) per segment.
     `sub` is True when the segment may run in a subshell, so a `cd` in it need not move the shell:
     inside ( ) or backticks, or on either side of a single `|`, or before a single `&`.
-    When `stdin` is a list, it gets one list per returned segment of that segment's `<<` and
-    `<<<` operators as (op, word)."""
+    When `stdin` is a list, it gets one list per returned segment of that segment's `<<`, `<<<`
+    and `<` operators as (op, word)."""
     segs, buf, writes, q, i, n = [], [], [], None, 0, len(cmd)
     ins, carry = [], []
     st = {"depth": 0, "bt": False, "prev": ""}
@@ -492,7 +533,7 @@ def split_segments(cmd, stdin=None):
             if m and not amp:  # an fd number in front: `2>x`
                 del buf[len(pre) - len(m.group(1)):]
             op, word, i = _redirect(cmd, i + 1 if amp else i)
-            if op in ("<<", "<<<"):
+            if op in ("<<", "<<<") or (op == "<" and word):
                 ins.append((op, word))
             if _is_write_redirect(op, word, amp) and word:
                 writes.append(word)
@@ -502,6 +543,8 @@ def split_segments(cmd, stdin=None):
             if c in "&|" and i + 1 < n and cmd[i + 1] == c:  # `&&` / `||`: plain sequencing
                 sep = ""
                 i += 1
+            if c == "`" and not st["bt"]:
+                buf.append(" $__BT__")  # the outer command keeps a word where the substitution was
             flush(sep)
             if c == "(":
                 st["depth"] += 1
@@ -538,6 +581,36 @@ def strip_prefix(argv, chdir=None):
         else:
             break
     return argv
+
+
+_IN_PROGRESS = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply")
+
+
+def op_in_progress(tree):
+    """True while a merge, rebase, cherry-pick or revert is in progress in `tree`'s repo."""
+    d = _nearest_dir(tree)
+    try:
+        for name in _IN_PROGRESS:
+            r = _git(d, "rev-parse", "--git-path", name)
+            if r.returncode == 0:
+                p = r.stdout.strip()
+                if os.path.exists(p if os.path.isabs(p) else os.path.join(d, p)):
+                    return True
+    except Exception:
+        return False
+    return False
+
+
+def _destroy_msg(verb, tree):
+    head = "checkout_guard: `%s` would destroy uncommitted changes: the tree at %s has " % (verb, tree)
+    if op_in_progress(tree):
+        return (head + "uncommitted changes and a merge, rebase or cherry-pick is in progress. "
+                "Do not make a WIP commit: it would commit the conflict markers. Resolve the "
+                "unmerged paths (`git checkout --theirs|--ours -- <path>` is allowed when every "
+                "changed path under it is unmerged; or edit and `git add`), or finish or abort "
+                "the operation, or save a copy, then retry.")
+    return (head + "uncommitted changes. Commit them first (a WIP commit is fine) or save a "
+            "copy, then retry.")
 
 
 def _skip_gh_flags(args, i):
@@ -578,6 +651,21 @@ def _flags(args):
         else:
             pos.append(t)
     return longs, shorts, pos, dd
+
+
+def _has_short(args, letter):
+    """True when a real `-<letter>` flag is present: alone or in a cluster of single-letter flags
+    with no attached value (`-s<rev>`, `-smain` carry a value, so their letters are not flags)."""
+    for t in args:
+        if t == "--":
+            return False
+        if t.startswith("-") and not t.startswith("--") and len(t) > 1:
+            for c in t[1:]:
+                if c == letter:
+                    return True
+                if c == "s":
+                    break  # `-s<rev>`: the rest of the token is the value
+    return False
 
 
 def _is_commit(d, tok):
@@ -628,8 +716,11 @@ def git_verdict(sub, args, tree):
     longs, shorts, pos, dd = _flags(args)
     d = _nearest_dir(tree)
     if sub in ("checkout", "restore"):
-        conflict = bool(longs & {"--ours", "--theirs", "--merge"}) or (
-            sub == "checkout" and "m" in shorts)
+        # --ours/--theirs leave a stage-0 path alone; -m/--merge/--conflict recreate the conflict
+        # for EVERY matching path, even a resolved and staged one.
+        side = bool(longs & {"--ours", "--theirs"})
+        recreate = bool(longs & {"--merge", "--conflict"}) or _has_short(args, "m")
+        conflict = side or recreate
         if sub == "checkout":
             ops = _checkout_operands(d, args)
         else:
@@ -637,13 +728,22 @@ def git_verdict(sub, args, tree):
                     "--worktree" in longs or "W" in shorts):
                 return None  # only unstages
             ops = _restore_operands(args)
+        # An operand the guard cannot read (a $-substitution, a backtick, a list in a file) could
+        # name any path: judge the whole tree under the same predicate. Only operands that are
+        # certainly paths count: everything after `--`, and every `git restore` operand (a bare
+        # `git checkout $BRANCH` is usually a branch).
+        tail = ops if (sub == "restore" or longs & {"--ours", "--theirs"}) else (
+            args[args.index("--") + 1:] if "--" in args else [])
+        if "--pathspec-from-file" in longs or any("$" in t or "`" in t for t in tail):
+            ops = [":/"]  # the whole repository, whatever the cwd
         if ops and conflict:
-            return "git %s (paths)" % sub if paths_would_lose(d, ops, True) else None
+            return "git %s (paths)" % sub if paths_would_lose(
+                d, ops, True, True, strict=recreate and not side) else None
         if sub == "checkout" and ("--force" in longs or "f" in shorts):
             return "git checkout -f" if tree_dirty(d, False) else None
         if ops:
             return "git %s (paths)" % sub if paths_would_lose(d, ops, False) else None
-        if sub == "restore":  # no operand we can read (e.g. --pathspec-from-file): whole tree
+        if sub == "restore":  # no operand we can read: whole tree
             return "git restore" if tree_dirty(d, False) else None
         return None
     if sub == "switch":
@@ -816,11 +916,21 @@ def _write_targets(argv, writes, cwd):
                     os.path.isdir(d if os.path.isabs(d) else os.path.join(cwd, d)):
                 # expand a glob source and a glob destination directory, then join the names
                 dests = _expand(d, cwd, True) if _GLOB_CHARS.search(d) else [d]
+                rec = name == "cp" and any(
+                    t in ("--recursive", "--archive") or (
+                        t.startswith("-") and not t.startswith("--") and any(c in t for c in "rRa"))
+                    for t in a if t.startswith("-"))
                 for t in srcs:
                     for x in _expand(t, cwd, True):
                         base = os.path.basename(x.rstrip("/"))
-                        if base:
+                        contents = rec and (x.endswith("/") or base == ".") and os.path.isdir(x)
+                        if base and not (contents and base == "."):
                             cands += [(os.path.join(dd, base), False, False) for dd in dests]
+                        if contents:
+                            # BSD `cp -r src/ dest` (and `src/.`) copies the CONTENTS of src
+                            # into dest: each file lands at dest/<its path in src>
+                            for rel in _tree_files(x):
+                                cands += [(os.path.join(dd, rel), False, False) for dd in dests]
             else:
                 cands.append((dest, True, False))
         elif name in ("rm", "truncate", "unlink"):
@@ -828,6 +938,60 @@ def _write_targets(argv, writes, cwd):
         elif name == "dd":
             cands += [(t[3:], False, False) for t in a if t.startswith("of=")]
     return cands
+
+
+def _substitutions(text):
+    """The command texts inside `$( ... )` and backticks in a segment, outside single quotes. The
+    splitter keeps a double-quoted `"$(gh pr merge 3)"` as one word, so its body is judged on its
+    own; one that is not quoted was already split into a segment."""
+    out, i, n, q = [], 0, len(text), None
+    while i < n:
+        c = text[i]
+        if c == "\\" and q != "'" and i + 1 < n:
+            i += 2
+            continue
+        if q == "'":
+            q = None if c == "'" else q
+        elif c == "'" and q is None:
+            q = "'"
+        elif c == '"':
+            q = None if q == '"' else '"'
+        elif c == "$" and text.startswith("$(", i):
+            depth, j, sq = 1, i + 2, None
+            while j < n and depth:
+                ch = text[j]
+                if sq:
+                    sq = None if ch == sq else sq
+                elif ch in "'\"":
+                    sq = ch
+                elif ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                j += 1
+            out.append(text[i + 2:j - 1 if depth == 0 else j])
+            i = j
+            continue
+        elif c == "`" and q == '"':
+            j = text.find("`", i + 1)
+            j = n if j < 0 else j
+            out.append(text[i + 1:j])
+            i = j + 1
+            continue
+        i += 1
+    return out
+
+
+def _tree_files(top, limit=5000):
+    """Relative paths of the files under directory `top` (at most `limit`; a bigger tree yields
+    "." so the destination directory itself is judged)."""
+    out = []
+    for root, _dirs_, files in os.walk(top):
+        for f in files:
+            out.append(os.path.relpath(os.path.join(root, f), top))
+            if len(out) > limit:
+                return ["."]
+    return out
 
 
 def _config_write(argv, writes, cwd, protected):
@@ -905,6 +1069,113 @@ def _literal_dir(arg, cwd):
     return d if os.path.isdir(d) else None
 
 
+_ANSI_C = re.compile(r"\$'((?:[^'\\]|\\.)*)'", re.S)
+_ANSI_ESC = re.compile(r"\\(x[0-9a-fA-F]{1,2}|[0-7]{1,3}|u[0-9a-fA-F]{1,4}|U[0-9a-fA-F]{1,8}|.)", re.S)
+_ANSI_SIMPLE = {"n": "\n", "t": "\t", "r": "\r", "a": "\a", "b": "\b", "e": "\x1b",
+                "E": "\x1b", "f": "\f", "v": "\v"}
+_VAR_REF = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
+
+
+def _ansi_c(seg):
+    """Rewrite bash `$'...'` words to plain quoted words (`rm $'README.md'` is `rm README.md`),
+    which shlex does not understand. Escapes: \\n \\t ... \\xHH \\NNN \\uXXXX."""
+    def esc(m):
+        e = m.group(1)
+        if e[0] in "xuU" and len(e) > 1:
+            return chr(int(e[1:], 16))
+        if e[0].isdigit():
+            return chr(int(e, 8) & 0xFF)
+        return _ANSI_SIMPLE.get(e, e)
+
+    def word(m):
+        return shlex.quote(_ANSI_ESC.sub(esc, m.group(1)))
+    return _ANSI_C.sub(word, seg)
+
+
+def _subst_vars(argv, known):
+    """Expand `$name` / `${name}` in each word from the plain assignments seen so far in this
+    command (`ap=rm; $ap README.md`, `f=README.md; rm $f`). An unknown name is left alone."""
+    if not known:
+        return argv
+    def one(m):
+        return known.get(m.group(1) or m.group(2), m.group(0))
+    return [_VAR_REF.sub(one, t) for t in argv]
+
+
+def _patch_file_paths(path, cwd, limit=4 << 20):
+    """The target paths named in a patch file given on stdin (`apply_patch < file`); [] when it
+    does not exist or cannot be opened. None when it cannot be judged safely: not a regular file
+    (a FIFO or device would block or never end) or longer than `limit` (it would be cut short)."""
+    p = os.path.expanduser(path)
+    p = p if os.path.isabs(p) else os.path.join(cwd, p)
+    fd = None
+    try:
+        fd = os.open(p, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
+            return None
+        with os.fdopen(fd, "r", errors="replace") as fh:
+            fd = None
+            text = fh.read(limit + 1)
+        return None if len(text) > limit else patch_paths(text)
+    except OSError:
+        return []
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _unjudged_patch_msg(path, d, cfg):
+    """Refusal for a patch file that cannot be read safely, when `d` is in a guarded checkout."""
+    info = repo_info(d)
+    if not info or cfg is None or repo_exempt(cfg, info[0]) or guarded_branch(*info) is None:
+        return None
+    return ("checkout_guard: %s is not a regular file within the read limit, so the files an "
+            "apply_patch would edit cannot be judged in %s: write the patch to a regular file "
+            "or run it in a worktree (%s new <name>)." % (path, info[0], wt_command()))
+
+
+def _recursive_rm(args):
+    for t in args:
+        if t == "--":
+            break
+        if t in ("--recursive",) or (t.startswith("-") and not t.startswith("--")
+                                    and ("r" in t or "R" in t)):
+            return True
+    return False
+
+
+def _rm_loses(args, dirs, cfg):
+    """The first operand (a real path) of a recursive `rm` that is, or lies inside, a checkout and
+    holds a tracked file with uncommitted work-tree changes, else None. `.` and `..` are
+    skipped (rm itself refuses them). A glob is expanded like the shell does. Staged-only and
+    already-deleted paths lose nothing; untracked files are not counted."""
+    ops, dd = [], False
+    for t in args:
+        if dd:
+            ops.append(t)
+        elif t == "--":
+            dd = True
+        elif not t.startswith("-"):
+            ops.append(t)
+    for d in dirs:
+        by_top = {}  # one `git status` per repository, however many operands a glob gave
+        for t in ops:
+            if os.path.basename(t.rstrip("/")) in (".", ".."):
+                continue
+            for x in _expand(t, d, True):
+                if not os.path.lexists(x) or os.path.islink(x):
+                    continue
+                info = repo_info(x)
+                if info is None or repo_exempt(cfg, info[0]):
+                    continue
+                by_top.setdefault(info[0], []).append(x)
+        for top, xs in by_top.items():
+            if paths_would_lose(top, [":(literal)" + x for x in xs], False, True):
+                return xs[0] if len(xs) == 1 else top
+    return None
+
+
 def check_command(cmd, cwd, cfg, protected, depth=0, base_cwd=None, reliable=True):
     """Refusal text for a shell command, or None. cfg None (config failed to parse) leaves only
     the config-file protection active. `reliable` is False once the cd-tracked directory may not
@@ -912,6 +1183,7 @@ def check_command(cmd, cwd, cfg, protected, depth=0, base_cwd=None, reliable=Tru
     wt = wt_command()
     base_cwd = base_cwd or cwd  # the directory the tool call started in (the payload cwd)
     oldpwd, saved = None, None  # the previous directory (for `cd -`); state outside a subshell
+    known = {}  # plain `name=value` assignments seen so far, for `$name` words
     hd_seen = 0  # heredoc operators in the segments before this one
     all_ins = []
     segments = split_segments(strip_heredocs(cmd), stdin=all_ins)
@@ -923,18 +1195,33 @@ def check_command(cmd, cwd, cfg, protected, depth=0, base_cwd=None, reliable=Tru
             cwd, reliable, oldpwd = saved
             saved = None
         dirs = _dirs(cwd, base_cwd, reliable)
+        writes = [_subst_vars([w], known)[0] for w in writes]
         msg = _config_write([], writes, cwd, protected) \
             or _shell_write([], writes, dirs, cfg, None if reliable else base_cwd)
         if msg:
             return msg
+        if depth < 3:
+            for inner in _substitutions(seg):
+                r = check_command(inner, cwd, cfg, protected, depth + 1, base_cwd, reliable)
+                if r:
+                    return r
         try:
-            argv = shlex.split(seg)
+            argv = shlex.split(_ansi_c(seg))
         except ValueError:
             if cfg is not None and _MERGE_FALLBACK_RE.match(seg) and not _exempt_cwd(cfg, cwd):
                 return _merge_msg(wt)
             continue
         chdir = []
-        argv = strip_prefix(argv, chdir)
+        if argv and all(_ASSIGN_RE.match(t) for t in argv):  # a bare `name=value`: remember it
+            for t in argv:
+                k, _, v = t.partition("=")
+                known[k] = v
+            continue
+        if argv and argv[0] == "export" and len(argv) > 1 and all(
+                _ASSIGN_RE.match(t) for t in argv[1:]):
+            known.update(t.partition("=")[::2] for t in argv[1:])
+            continue
+        argv = _subst_vars(strip_prefix(argv, chdir), known)
         msg = _config_write(argv, [], cwd, protected) \
             or _shell_write(argv, [], _dirs(cwd, base_cwd, reliable, chdir), cfg,
                             None if reliable else base_cwd)
@@ -974,6 +1261,15 @@ def check_command(cmd, cwd, cfg, protected, depth=0, base_cwd=None, reliable=Tru
             # An apply_patch run through the shell is an edit too, judged like a shell write.
             pp = patch_paths(cmd)
             for d in _dirs(cwd, base_cwd, reliable, chdir):
+                for f in [w for op, w in ins if op == "<"]:  # `apply_patch < file`: read its paths
+                    got = _patch_file_paths(f, d)
+                    if got is None:
+                        r = _unjudged_patch_msg(f, d, cfg)
+                        if r:
+                            return r
+                        got = []
+                    pp = pp + got
+            for d in _dirs(cwd, base_cwd, reliable, chdir):
                 for p in pp:
                     if is_protected(p, d, protected):
                         return _config_msg(os.path.realpath(os.path.join(d, os.path.expanduser(p))))
@@ -991,6 +1287,10 @@ def check_command(cmd, cwd, cfg, protected, depth=0, base_cwd=None, reliable=Tru
             return _consent_exec_msg()
         if cfg is None:
             continue
+        if name == "rm" and _recursive_rm(argv[1:]):
+            lost = _rm_loses(argv[1:], _dirs(cwd, base_cwd, reliable, chdir), cfg)
+            if lost:
+                return _destroy_msg("rm -r", lost)
         if name == "gh":
             if is_gh_pr_merge(argv[1:]) and not _exempt_cwd(cfg, cwd):
                 return _merge_msg(wt)
@@ -1001,9 +1301,7 @@ def check_command(cmd, cwd, cfg, protected, depth=0, base_cwd=None, reliable=Tru
             verb = git_verdict(sub_cmd, args, tree) if sub_cmd else None
             if not verb or _exempt_cwd(cfg, tree):
                 continue
-            return ("checkout_guard: `%s` would destroy uncommitted changes: the tree at %s has "
-                    "uncommitted changes. Commit them first (a WIP commit is fine) or save a "
-                    "copy, then retry." % (verb, tree))
+            return _destroy_msg(verb, tree)
     return None
 
 
@@ -1384,16 +1682,35 @@ def selftest():
               passed(edit("Edit", os.path.join(devmain, "a.txt"))))
         check("A refuse: tracked file in a non-exempt subdirectory",
               refused(edit("Edit", os.path.join(main_repo, "pkg", "inner", "m.py"))))
-        wtrepo = mkrepo("wtrepo", ("a.txt",))
-        r = edit("Edit", os.path.join(wtrepo, "a.txt"))
-        m = re.search(r"run (.+?) new <name>", r.stderr)
-        check("A refuse: wtrepo (origin-backed) refused with a command", refused(r) and m, r.stderr)
+        # The command the refusal prints is run as printed, from a PATH the test controls (a
+        # different `wt` on the machine's own PATH must not decide the outcome).
         wt_py = os.path.join(BIN, "wt.py")
-        r2 = subprocess.run([sys.executable, wt_py, "new", "probe"], cwd=wtrepo, env=env,
-                            capture_output=True, text=True, timeout=60)
-        check("A refuse: the printed `wt new` actually works in that repo (rc 0)",
-              r2.returncode == 0 and os.path.isdir(r2.stdout.strip() or "/nonexistent"),
-              r2.stdout + r2.stderr)
+        ctl = os.path.join(tmp, "ctl")
+        shim = os.path.join(tmp, "shim")
+        for d_ in (ctl, shim):
+            os.makedirs(d_)
+        for tool, real in (("git", shutil.which("git")), ("python3", sys.executable)):
+            os.symlink(real, os.path.join(ctl, tool))
+        with open(os.path.join(shim, "wt"), "w") as fh:
+            fh.write('#!/bin/sh\nexec "%s" "%s" "$@"\n' % (sys.executable, wt_py))
+        os.chmod(os.path.join(shim, "wt"), 0o755)
+        for label, path, want in (("wt on PATH", shim + os.pathsep + ctl + ":/usr/bin:/bin", r"wt"),
+                                  ("no wt on PATH", ctl + ":/usr/bin:/bin", r"python3 \S*wt\.py")):
+            penv = dict(env, PATH=path)
+            wtrepo = mkrepo("wtrepo_" + label.split()[0], ("a.txt",))
+            r = subprocess.run([sys.executable, os.path.realpath(__file__)], env=penv, cwd=wtrepo,
+                               input=json.dumps({"tool_name": "Edit", "cwd": wtrepo,
+                                                 "tool_input": {"file_path": os.path.join(wtrepo, "a.txt")}}),
+                               capture_output=True, text=True, timeout=30)
+            m = re.search(r"run (.+?) new <name>", r.stderr)
+            check("A refuse (%s): refused with a command" % label, refused(r) and m, r.stderr)
+            check("A refuse (%s): the command is the expected spelling" % label,
+                  bool(m) and re.fullmatch(want, m.group(1)) is not None, r.stderr)
+            r2 = subprocess.run((m.group(1) if m else "false") + " new probe", shell=True, cwd=wtrepo,
+                                env=penv, capture_output=True, text=True, timeout=60)
+            check("A refuse (%s): the printed `wt new` actually works in that repo (rc 0)" % label,
+                  r2.returncode == 0 and os.path.isdir(r2.stdout.strip() or "/nonexistent"),
+                  r2.stdout + r2.stderr)
         check("A pass: unknown tool name", passed(run({"tool_name": "Read",
               "tool_input": {"file_path": os.path.join(main_repo, "a.txt")}, "cwd": tmp})))
 
@@ -2325,6 +2642,373 @@ def selftest():
                   refused(r) and "README.md" in r.stderr, r.stderr)
         else:
             print("skip U: cannot create a Latin-1 file name here")
+
+        # ---- guard-gaps: #54 time value flags, #52/#61 conflict-aware checkout/restore, #87 gaps
+        # #54: GNU `time -f FMT` / `-o FILE` take a value, so the command comes after it
+        for cmd in ("time -f %e git reset --hard", "time -f '%e %M' git reset --hard",
+                    "time -o /tmp/gg-time git reset --hard", "time --format=%e git reset --hard",
+                    "time --format %e git reset --hard", "time --output=/tmp/gg-time git reset --hard",
+                    "time -a -o /tmp/gg-time git reset --hard", "time -p -f %e git reset --hard",
+                    "time -f %e git checkout ."):
+            check("T refuse (dirty): " + cmd, refused(bash(cmd, dirty_repo)), cmd)
+        for cmd in ("time -f %e gh pr merge 1", "time -o /tmp/gg-time gh pr merge 1",
+                    "time --format=%e gh pr merge 1"):
+            check("T refuse: " + cmd, refused(bash(cmd, nongit)), cmd)
+        for cmd in ("time -f %e git status", "time -p git diff", "time -o /tmp/gg-time make test",
+                    "time -f '%e' ls", "time --format=%e git log -1", "time -p ls -f"):
+            check("T pass (dirty, nothing destructive): " + cmd, passed(bash(cmd, dirty_repo)), cmd)
+        check("T pass (untracked-only tree): time -f %e git reset --hard",
+              passed(bash("time -f %e git reset --hard", untr_repo)))
+
+        # #52 / #61: a conflict resolution is allowed when every path whose work tree differs from
+        # the index is unmerged. A staged-only path (`M `, a clean merge result) loses nothing.
+        mrg = mkrepo("mrg2", ("a.txt", "b.txt", "c.txt"))
+        sh(mrg, "git", "checkout", "-q", "-b", "other")
+        touch(mrg, "a.txt", "theirs\n")
+        touch(mrg, "b.txt", "newb\n")
+        sh(mrg, "git", "commit", "-q", "-am", "o")
+        sh(mrg, "git", "checkout", "-q", "main")
+        touch(mrg, "a.txt", "ours\n")
+        sh(mrg, "git", "commit", "-q", "-am", "m")
+        subprocess.run(["git", "merge", "other"], cwd=mrg, env=gitenv, capture_output=True)
+        st = subprocess.run(["git", "status", "--porcelain"], cwd=mrg, env=gitenv,
+                            capture_output=True, text=True).stdout
+        check("M fixture: a.txt unmerged and b.txt staged-only", "UU a.txt" in st and "M  b.txt" in st, st)
+        for cmd in ("git checkout --theirs .", "git checkout --ours -- .", "git restore --theirs .",
+                    "git restore --ours .", "git checkout --theirs a.txt b.txt",
+                    "git checkout --theirs -- 'a.txt'", "git checkout -m a.txt", "git restore -m a.txt",
+                    "git checkout --conflict=diff3 a.txt", "git restore --conflict=zdiff3 a.txt",
+                    "git checkout --theirs \"$f\"", "git restore --theirs `echo a.txt`"):
+            check("M pass (mid-merge, staged clean-merge path present): " + cmd,
+                  passed(bash(cmd, mrg)), cmd)
+        # near-misses: ONE path whose work tree differs from the index and is not unmerged
+        mrg_mod = os.path.join(tmp, "mrg_mod")
+        shutil.copytree(mrg, mrg_mod, symlinks=True)
+        touch(mrg_mod, "c.txt", "dirty\n")                     #  M c.txt
+        mrg_mm = os.path.join(tmp, "mrg_mm")
+        shutil.copytree(mrg, mrg_mm, symlinks=True)
+        touch(mrg_mm, "b.txt", "edited again\n")               # MM b.txt
+        mrg_del = os.path.join(tmp, "mrg_del")
+        shutil.copytree(mrg, mrg_del, symlinks=True)
+        os.unlink(os.path.join(mrg_del, "c.txt"))               #  D c.txt (nothing to lose)
+        for where, label in ((mrg_mod, "a non-conflicted modified path"),
+                             (mrg_mm, "a staged path modified again")):
+            for cmd in ("git checkout --theirs .", "git restore --theirs .",
+                        "git checkout --ours -- .", "git checkout --theirs \"$f\""):
+                r = bash(cmd, where)
+                check("M refuse (mid-merge, %s): %s" % (label, cmd),
+                      refused(r) and "uncommitted" in r.stderr, r.stderr)
+        check("M pass (mid-merge, a path deleted in the work tree only): --theirs .",
+              passed(bash("git checkout --theirs .", mrg_del)))
+        r = bash("git checkout --theirs .", mrg_mod)
+        check("M refusal mid-merge gives no WIP-commit advice and says what to do",
+              "WIP commit is fine" not in r.stderr and "in progress" in r.stderr
+              and "conflict markers" in r.stderr, r.stderr)
+        r = bash("git reset --hard", mrg_mod)
+        check("M refusal text is conflict-aware for whole-tree verbs too",
+              refused(r) and "WIP commit is fine" not in r.stderr and "in progress" in r.stderr, r.stderr)
+        r = bash("git checkout -- a.txt", dirty_repo)
+        check("M refusal outside a merge still offers the WIP commit",
+              refused(r) and "WIP commit is fine" in r.stderr and "in progress" not in r.stderr, r.stderr)
+        # #145 review round 1 B2: -m/--merge/--conflict recreate the conflict for EVERY matching
+        # path, so a resolved and staged path (`M `) in the pathspec is lost; only --ours/--theirs
+        # may ignore it. N4: `-smain` is a source, not -m.
+        for cmd in ("git checkout -m .", "git checkout --merge -- .", "git checkout --conflict=diff3 .",
+                    "git restore -m .", "git checkout -m a.txt b.txt", "git restore --merge .",
+                    "git restore -m a.txt b.txt"):
+            check("B2 refuse (mid-merge, resolved staged path matched): " + cmd,
+                  refused(bash(cmd, mrg)), cmd)
+        check("B2 pass (control): git checkout --theirs .", passed(bash("git checkout --theirs .", mrg)))
+        check("N4 refuse: git restore -smain a.txt is a source form, not -m",
+              refused(bash("git restore -smain a.txt", mrg)))
+        check("N4 refuse: git restore --source=main a.txt", refused(bash("git restore --source=main a.txt", mrg)))
+        check("N4 unit: -smain is not -m", not _has_short(["-smain", "a.txt"], "m"))
+        check("N4 unit: -m, -fm and -Wm are -m", all(_has_short([t, "a.txt"], "m") for t in ("-m", "-fm", "-Wm")))
+        check("N4 unit: a letter after -- is a path", not _has_short(["--", "-m"], "m"))
+        # B1: with `--`, every operand before it is a source, resolvable or not
+        b1 = mkrepo("b1", ("a.txt", "b.txt"))
+        touch(b1, "a.txt", "staged\n")
+        sh(b1, "git", "add", "a.txt")                          # M  a.txt (staged only)
+        for cmd in ('git checkout "$BASE" -- a.txt', "git checkout $BASE -- a.txt",
+                    'git checkout "$(git merge-base HEAD main)" -- a.txt', "git checkout nosuchref -- a.txt",
+                    "git checkout HEAD^{tree} -- a.txt", "git checkout HEAD: -- a.txt",
+                    "git checkout HEAD -- a.txt", "git restore -s nosuchref a.txt"):
+            check("B1 refuse (staged-only path, source before --): " + cmd, refused(bash(cmd, b1)), cmd)
+        for cmd in ("git checkout -- a.txt", "git checkout a.txt", "git restore a.txt"):
+            check("B1 refuse (control, plain form over a staged-only path): " + cmd,
+                  refused(bash(cmd, b1)), cmd)
+        # #145 review round 3 B1: the same without `--`; an unresolvable first operand of two or
+        # more is a possible source, so the staged-only `M ` line counts
+        for cmd in ('git checkout "$BASE" a.txt', "git checkout $BASE a.txt",
+                    'git checkout "$(git merge-base HEAD main)" a.txt', "git checkout HEAD^{tree} a.txt",
+                    "git checkout HEAD: a.txt", 'git checkout -q "$BASE" a.txt',
+                    'git -C . checkout "$BASE" a.txt'):
+            check("B1r3 refuse (staged-only path, source without --): " + cmd, refused(bash(cmd, b1)), cmd)
+        for cmd in ("git checkout $BRANCH", "git checkout somebranch"):
+            check("B1r3 pass (control, a single operand is a branch switch): " + cmd,
+                  passed(bash(cmd, b1)), cmd)
+        check("B1r3 refuse (control, two existing paths, one staged-only): git checkout a.txt b.txt",
+              refused(bash("git checkout a.txt b.txt", b1)))
+        # #145 shrink: the round-3 holes. A plain checkout/restore counts every status line, so a
+        # clean path or a "$f" next to the dirty one cannot hide it, and a mid-merge --theirs with
+        # an unreadable first operand still sees the modified path
+        r3 = mkrepo("r3", ("a.txt", "b.txt", "c.md"))
+        touch(r3, "a.txt", "dirty\n")                            #  M a.txt
+        for cmd in ("git checkout *.txt c.md", "git checkout :/a.txt c.md", "git checkout a.txt c.md",
+                    "git restore *.txt c.md"):
+            check("R3 refuse (modified path beside a clean one): " + cmd, refused(bash(cmd, r3)), cmd)
+        # a rebase in progress counts too
+        rbs = mkrepo("rbs", ("a.txt", "b.txt"))
+        sh(rbs, "git", "checkout", "-q", "-b", "other")
+        touch(rbs, "a.txt", "theirs\n")
+        sh(rbs, "git", "commit", "-q", "-am", "o")
+        sh(rbs, "git", "checkout", "-q", "main")
+        touch(rbs, "a.txt", "ours\n")
+        sh(rbs, "git", "commit", "-q", "-am", "m")
+        subprocess.run(["git", "rebase", "other"], cwd=rbs, env=gitenv, capture_output=True)
+        check("M pass (mid-rebase, only the conflicted path differs): --theirs a.txt",
+              passed(bash("git checkout --theirs a.txt", rbs)))
+        touch(rbs, "b.txt", "dirty\n")
+        r = bash("git checkout --theirs .", rbs)
+        check("M refuse (mid-rebase, a modified path): text names the operation, no WIP advice",
+              refused(r) and "WIP commit is fine" not in r.stderr and "in progress" in r.stderr,
+              r.stderr)
+
+        # #61 items 1 and 4: index-sourced plain forms lose only work-tree changes
+        gone = mkrepo("gone", ("a.txt", "b.txt", "c.txt"))
+        os.unlink(os.path.join(gone, "a.txt"))                  #  D a.txt
+        touch(gone, "b.txt", "mod\n")                          #  M b.txt
+        sh(gone, "git", "mv", "c.txt", "c2.txt")                # R  c.txt -> c2.txt (staged)
+        for cmd in ("git restore a.txt", "git checkout -- a.txt", "git checkout a.txt",
+                    "git restore c2.txt", "git checkout -- c2.txt", "git restore --worktree a.txt"):
+            check("G refuse (deleted or staged-only: any status line counts, as on main): " + cmd,
+                  refused(bash(cmd, gone)), cmd)
+        for cmd in ("git restore b.txt", "git checkout -- b.txt", "git restore .", "git checkout .",
+                    "git restore a.txt b.txt", "git restore --staged --worktree c2.txt",
+                    "git checkout HEAD -- c2.txt", "git restore --source=HEAD c2.txt",
+                    "git restore -s HEAD c2.txt"):
+            check("G refuse (a real loss, or a form that rewrites the index): " + cmd,
+                  refused(bash(cmd, gone)), cmd)
+        mmr = mkrepo("mmr", ("a.txt",))
+        touch(mmr, "a.txt", "staged\n")
+        sh(mmr, "git", "add", "a.txt")
+        check("G refuse (staged only): git restore a.txt", refused(bash("git restore a.txt", mmr)))
+        touch(mmr, "a.txt", "staged then edited\n")
+        check("G refuse (staged and edited again, MM): git restore a.txt",
+              refused(bash("git restore a.txt", mmr)))
+
+        # #61 item 6: an operand the guard cannot read judges the whole tree
+        for cmd in ("git checkout -- $(git ls-files -m)", "git checkout -- `git ls-files -m`",
+                    "git checkout -- \"$f\"", "git restore \"$f\"", "git restore $(git ls-files -m)",
+                    "git checkout -f -- \"$f\""):
+            check("V refuse (dirty tree, unreadable operand): " + cmd,
+                  refused(bash(cmd, dirty_repo)), cmd)
+        for cmd in ("git checkout -- $(git ls-files -m)", "git restore \"$f\"",
+                    "git checkout -- \"$f\""):
+            check("V pass (untracked-only tree, unreadable operand): " + cmd,
+                  passed(bash(cmd, untr_repo)), cmd)
+        for cmd in ("git checkout $BRANCH", "git checkout -b \"$NAME\"", "git checkout \"$BR\"",
+                    "git restore --staged \"$f\"", "git switch \"$BR\"",
+                    "git checkout -b feat/$(date +%Y)", "git log -- \"$f\"", "git diff -- $(pwd)"):
+            check("V pass (dirty tree, a branch switch or a read): " + cmd,
+                  passed(bash(cmd, dirty_repo)), cmd)
+        # the substitution form follows the conflict predicate mid-merge
+        check("V pass (mid-merge, only conflicted/staged paths): --theirs \"$f\"",
+              passed(bash("git checkout --theirs \"$f\"", mrg)))
+        check("V refuse (mid-merge, a modified path): --theirs \"$f\"",
+              refused(bash("git checkout --theirs \"$f\"", mrg_mod)))
+        for cmd in ('git checkout --theirs "$f" a.txt', "git restore --theirs $f a.txt"):
+            check("R3 refuse (mid-merge UU a.txt + M c.txt, unreadable operand first): " + cmd,
+                  refused(bash(cmd, mrg_mod)), cmd)
+
+        # #61 item 10: --pathspec-from-file names paths in a file the guard does not read
+        for cmd in ("git checkout --pathspec-from-file=paths.txt", "git checkout --pathspec-from-file paths.txt",
+                    "git restore --pathspec-from-file=paths.txt"):
+            check("F refuse (dirty tree): " + cmd, refused(bash(cmd, dirty_repo)), cmd)
+            check("F pass (untracked-only tree): " + cmd, passed(bash(cmd, untr_repo)), cmd)
+        check("F pass (mid-merge, only conflicted paths): checkout --theirs --pathspec-from-file",
+              passed(bash("git checkout --theirs --pathspec-from-file=p.txt", mrg)))
+
+        # #61 item 7: a `git status` that times out is never read as clean
+        import subprocess as _sp
+        dtop = repo_info(dirty_repo)[0]
+        real_git = globals()["_git"]
+
+        def slow_git(cwd, *args):
+            raise _sp.TimeoutExpired("git", 8)
+        globals()["_git"] = slow_git
+        try:
+            check("X fail safe: tree_dirty counts a status timeout as dirty", tree_dirty(dtop, False))
+            check("X fail safe: paths_would_lose counts a status timeout as a loss",
+                  paths_would_lose(dtop, ["a.txt"], False) and paths_would_lose(dtop, ["a.txt"], True))
+        finally:
+            globals()["_git"] = real_git
+
+        # #61 item 9: a substitution inside a quoted word is judged as a command
+        for cmd in ("out=\"$(gh pr merge 3)\"", "out=\"`gh pr merge 3`\"",
+                    "echo \"done: $(gh pr merge 3 --squash)\"",
+                    "echo \"$(cd x; gh pr merge 3)\""):
+            check("S refuse (quoted substitution): " + cmd, refused(bash(cmd, nongit)), cmd)
+        check("S refuse (quoted substitution): a destructive git verb",
+              refused(bash("x=\"$(git reset --hard)\"", dirty_repo)))
+        for cmd in ("echo '$(gh pr merge 3)'", "echo \"$(gh pr view 3)\"", "x=\"$(git rev-parse HEAD)\"",
+                    "echo \"cost: $(( 1 + 2 ))\"", "echo \"a (b) c\"", "echo \"$(date)\" && git status",
+                    "echo \"`date`\""):
+            check("S pass (substitution of a harmless command): " + cmd, passed(bash(cmd, nongit)), cmd)
+
+        # #87: ANSI-C quoting, a variable-held command or operand, `apply_patch < file`
+        sw3 = mkrepo("sw3", ("README.md", "sub/f.txt"))
+        sw3_wt = os.path.join(tmp, "sw3_wt")
+        sh(sw3, "git", "worktree", "add", "-q", "-b", "sw3feat", sw3_wt)
+        for cmd in ("rm $'README.md'", "rm $'README\\x2emd'", "rm $'README\\056md'",
+                    "echo x > $'README.md'", "sed -i '' s/x/y/ $'README.md'", "cp /tmp/x $'README.md'"):
+            check("Q refuse (ANSI-C quoted target): " + cmd, refused(bash(cmd, sw3)), cmd)
+        for cmd in ("echo $'a\\nb'", "rm $'brand_new.txt'", "echo x > $'new.txt'", "ls $'README.md'",
+                    "printf %s $'tab\\there'"):
+            check("Q pass: " + cmd, passed(bash(cmd, sw3)), cmd)
+        check("Q pass (linked worktree): rm $'README.md'", passed(bash("rm $'README.md'", sw3_wt)))
+        for cmd in ("ap=rm; $ap README.md", "ap=rm\n$ap README.md", "ap=rm && ${ap} README.md",
+                    "f=README.md; rm $f", "f=README.md; rm \"$f\"", "f=README.md; echo x > $f",
+                    "export f=README.md; rm \"$f\"", "f=README.md; tee -a $f", "d=sub; rm $d/f.txt",
+                    "cd sub; f=../README.md; rm $f", "ap=rm; f=README.md; $ap $f"):
+            r = bash(cmd, sw3)
+            check("W refuse (variable-held command or operand): " + cmd.replace("\n", "\\n"),
+                  refused(r) and "worktree" in r.stderr, r.stderr)
+        for cmd in ("ap=ls; $ap README.md", "f=new.txt; rm $f", "f=README.md; echo $f",
+                    "f=README.md; cat $f", "rm $UNSET_NAME", "FOO=1 echo hi", "f=README.md; f=new.txt; rm $f",
+                    "f=sub; ls $f", "f=README.md; git diff -- $f"):
+            check("W pass: " + cmd, passed(bash(cmd, sw3)), cmd)
+        check("W pass (linked worktree): f=README.md; rm $f", passed(bash("f=README.md; rm $f", sw3_wt)))
+        pf = os.path.join(tmp, "upd.patch")
+        with open(pf, "w") as fh:
+            fh.write("*** Begin Patch\n*** Update File: README.md\n@@\n-x\n+y\n*** End Patch\n")
+        pnew = os.path.join(tmp, "new.patch")
+        with open(pnew, "w") as fh:
+            fh.write("*** Begin Patch\n*** Add File: brand_new.txt\n+x\n*** End Patch\n")
+        for cmd in ("apply_patch < " + pf, "apply_patch <" + pf, "applypatch < " + pf,
+                    "cd %s && apply_patch < %s" % (sw3, pf), "apply_patch 0< " + pf):
+            check("H refuse (apply_patch fed from a file): " + cmd, refused(bash(cmd, sw3)), cmd)
+        check("H refuse (relative patch file): apply_patch < ../upd.patch",
+              refused(bash("apply_patch < %s" % os.path.relpath(pf, sw3), sw3)))
+        for cmd in ("apply_patch < " + pnew, "apply_patch < /nonexistent/x.patch", "sort < " + pf,
+                    "grep Update < " + pf, "wc -l < " + pf):
+            check("H pass: " + cmd, passed(bash(cmd, sw3)), cmd)
+        check("H pass (linked worktree): apply_patch < upd.patch",
+              passed(bash("apply_patch < " + pf, sw3_wt)))
+        # #145 review round 1: a patch file that is not a regular file (FIFO) or exceeds the read
+        # limit is not judged by reading it; in a guarded checkout it is refused, never blocked on.
+        pfifo = os.path.join(tmp, "fifo.patch")
+        os.mkfifo(pfifo)
+        r = bash("apply_patch < " + pfifo, sw3)
+        check("P refuse (patch input is a FIFO, no writer; must not block)",
+              refused(r) and "regular file" in r.stderr, r.stderr)
+        check("P pass (FIFO patch input outside a guarded checkout)",
+              passed(bash("apply_patch < " + pfifo, nongit)))
+        pbig = os.path.join(tmp, "big.patch")
+        with open(pbig, "w") as fh:
+            fh.write("*** Begin Patch\n" + "# pad\n" * (1 << 20) + "*** Update File: README.md\n"
+                     "@@\n-x\n+y\n*** End Patch\n")
+        r = bash("apply_patch < " + pbig, sw3)
+        check("P refuse (oversized patch file is not silently truncated)",
+              refused(r) and "regular file" in r.stderr, r.stderr)
+        check("P unit: oversized file is unreadable (None)", _patch_file_paths(pbig, tmp) is None)
+        check("P unit: FIFO is unreadable (None)", _patch_file_paths(pfifo, tmp) is None)
+        check("P unit: missing file is [] and a normal one is read",
+              _patch_file_paths("/nonexistent/x.patch", tmp) == [] and _patch_file_paths(pf, tmp) == ["README.md"])
+
+        # #87: `cp -r src/ dest` copies the CONTENTS of src on BSD cp
+        pay = os.path.join(tmp, "payload")
+        touch(pay, "README.md", "p\n")
+        touch(pay, "inner/f.txt", "p\n")
+        pay_new = os.path.join(tmp, "payload_new")
+        touch(pay_new, "brand_new.txt", "p\n")
+        touch(pay_new, "inner2/x.txt", "p\n")
+        for cmd in ("cp -r %s/ ." % pay, "cp -R %s/ %s" % (pay, sw3), "cp -a %s/. ." % pay,
+                    "cp -r %s/. %s/" % (pay, sw3), "cp -r %s/* ." % pay, "cp -rp %s/ ." % pay):
+            check("K refuse (cp -r contents over a tracked file): " + cmd, refused(bash(cmd, sw3)), cmd)
+        os.makedirs(os.path.join(sw3, "sub"), exist_ok=True)
+        touch(pay, "sub/f.txt", "p\n")
+        check("K refuse (contents over sub/f.txt): cp -r payload/ sub-less nested path",
+              refused(bash("cp -r %s/ ." % pay, sw3)))
+        for cmd in ("cp -r %s/ ." % pay_new, "cp -R %s/. ." % pay_new, "cp -r %s/ newdir" % pay,
+                    "cp -r %s ." % pay_new, "cp -r %s/ %s" % (pay_new, os.path.join(sw3, "sub"))):
+            check("K pass (nothing tracked is overwritten): " + cmd, passed(bash(cmd, sw3)), cmd)
+        check("K pass (linked worktree): cp -r payload/ .", passed(bash("cp -r %s/ ." % pay, sw3_wt)))
+
+        # #87: core.ignorecase / core.precomposeunicode are git booleans
+        bools = {"true": True, "yes": True, "on": True, "1": True, "2": True, "True": True,
+                 "false": False, "no": False, "off": False, "0": False, "": False, "FALSE": False}
+        for raw, want in bools.items():
+            check("I git boolean %r -> %s" % (raw, want),
+                  _git_bool({"core.ignorecase": raw.strip().lower() if raw else raw},
+                            "core.ignorecase") is want, raw)
+        check("I a key with no value is true", _git_bool({"core.ignorecase": None}, "core.ignorecase") is True)
+        check("I an unset key is None", _git_bool({}, "core.ignorecase") is None)
+        for val in ("yes", "on", "1"):
+            icy = mkrepo("icy_" + val, ("README.md",))
+            sh(icy, "git", "config", "core.ignorecase", val)
+            check("I refuse (core.ignorecase = %s): rm readme.md" % val,
+                  refused(bash("rm readme.md", icy)), val)
+        icb = mkrepo("icy_bare", ("README.md",))
+        with open(os.path.join(icb, ".git", "config"), "a") as fh:
+            fh.write("[core]\n\tignorecase\n")
+        check("I refuse (core.ignorecase written with no value): rm readme.md",
+              refused(bash("rm readme.md", icb)))
+        icn = mkrepo("icy_no", ("README.md",))
+        sh(icn, "git", "config", "core.ignorecase", "no")
+        check("I pass (core.ignorecase = no): rm readme.md names another file",
+              passed(bash("rm readme.md", icn)))
+
+        # #87: a recursive rm that deletes tracked files with uncommitted changes
+        rmr = mkrepo("rmr", ("a.txt", "sub/f.txt", "sub/g.txt", "clean/h.txt", "keep/k.txt"))
+        rmr_wt = os.path.join(tmp, "rmr_wt")
+        sh(rmr, "git", "worktree", "add", "-q", "-b", "rmrfeat", rmr_wt)
+        touch(rmr_wt, "sub/f.txt", "mod\n")                       #  M sub/f.txt
+        touch(rmr_wt, "build/out.o", "o\n")                       # untracked
+        sh(rmr_wt, "git", "mv", "keep/k.txt", "keep/k2.txt")      # staged only
+        for cmd in ("rm -rf sub", "rm -r sub", "rm -fr sub", "rm -Rf sub", "rm --recursive sub",
+                    "rm -rf sub/", "rm -rf sub/*", "rm -rf s*", "rm -rf sub/f.txt", "rm -rf -- sub",
+                    "rm -rf clean sub", "rm -rf %s" % rmr_wt, "rm -rf ./sub", "cd sub && rm -rf ../sub",
+                    "bash -c 'rm -rf sub'", "rm -rf *", "rm -rf ./*", "rm -rf sub clean keep"):
+            r = bash(cmd, rmr_wt)
+            check("D refuse (rm -r over uncommitted changes): " + cmd,
+                  refused(r) and "uncommitted" in r.stderr, r.stderr)
+        check("D refuse (from a subdirectory): rm -rf ../*",
+              refused(bash("rm -rf ../*", os.path.join(rmr_wt, "sub"))))
+        check("D refuse (from a sibling directory): rm -rf ../rmr_wt",
+              refused(bash("rm -rf ../rmr_wt", nongit)))
+        check("D refuse (from outside, absolute): rm -rf <worktree>",
+              refused(bash("rm -rf %s" % rmr_wt, tmp)))
+        for cmd in ("rm -rf clean", "rm -rf build", "rm -rf build/*", "rm -rf keep", "rm -rf keep/k2.txt",
+                    "rm -rf .", "rm -rf nonexistent", "rm -f sub/f.txt", "rm sub/f.txt",
+                    "rm -rf sub/g.txt", "rm -rf clean/h.txt", "ls -R sub", "rm -rf -- build",
+                    "rmdir build/nothing", "rm -rf /tmp/gg-nothing-here"):
+            check("D pass (nothing uncommitted is lost): " + cmd, passed(bash(cmd, rmr_wt)), cmd)
+        check("D pass (main checkout is judged by Arm A only): rm -rf in a clean linked worktree dir",
+              passed(bash("rm -rf %s" % os.path.join(rmr_wt, "clean"), tmp)))
+        touch(exrepo, "b.txt", "mod\n")
+        check("D pass (exempt repo): rm -rf of a dirty path", passed(bash("rm -rf b.txt", exrepo)))
+        check("D pass (non-git dir): rm -rf", passed(bash("rm -rf f.txt", nongit)))
+
+        # #87 test gap: a nested `bash -c` / eval after an unfollowable `cd` is still judged from
+        # the payload cwd (dropping base_cwd from the recursion used to leave every test green)
+        for cmd in ("cd %s; cd \"$X\"; bash -c 'rm README.md'" % nongit,
+                    "cd %s; cd \"$X\"; eval \"rm README.md\"" % nongit,
+                    "cd %s; cd \"$X\"; sh -c \"bash -c 'rm README.md'\"" % nongit,
+                    "cd %s; cd \"$X\"; echo \"$(rm README.md)\"" % nongit):
+            check("Z refuse (nested shell after an unfollowable cd): " + cmd, refused(bash(cmd, sw3)), cmd)
+        check("Z pass (the same chain from a directory with no such file)",
+              passed(bash("cd %s; cd \"$X\"; bash -c 'rm README.md'" % nongit, nongit)))
+
+        # #87 probes that were not reproducible on main: pin them
+        links = os.path.join(tmp, "links")
+        os.symlink(os.path.join(sw3, "sub"), os.path.join(links, "swsub"))
+        check("L refuse (lnk/../ is joined physically, into the checkout): rm links/swsub/../README.md",
+              refused(bash("rm links/swsub/../README.md", tmp)))
+        check("L pass (the same shape that stays outside the checkout): rm links/swsub/../nothing.txt",
+              passed(bash("rm links/swsub/../nothing.txt", tmp)))
+        check("L pass (a heredoc line that looks like a patch marker is not apply_patch)",
+              passed(bash("cat > notes.txt <<'EOF'\n    *** Update File: README.md\nEOF", sw3_wt)))
 
     print("%d failed" % len(fails) if fails else "all ok")
     return 1 if fails else 0
