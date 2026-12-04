@@ -30,13 +30,14 @@ This pack loads only when the config sets `[workflow] enabled = true`.
 - Brief a builder like a peer: the goal, the files, what is ruled out, and the acceptance check.
   Existing tests, fixtures, canaries and guard files are read-only for the builder: if one blocks
   it, it reports to the session instead of changing it to get green.
-- Models come from config `[models]`, never from a rule or from memory. Builder:
-  `python3 $SESSION_NOTES/bin/notes_config.py --model builder` prints
-  `builder: model=<m> effort=<e> (agent=<a>)`. Reviewer: `python3 $SESSION_NOTES/bin/review.py
-  prepare <PR>` prints the tier, model and effort. Check that `(agent=...)` names the agent you
-  are running in (if not, set `SESSION_NOTES_AGENT`; `notes_config.py` also takes `--agent`), then spawn exactly what
-  was printed, passing the model and effort on every sub-agent call: a Codex `spawn_agent` child
-  runs at effort LOW unless its call sets one.
+- Models come from config `[models]`, never from a rule or from memory. `$SESSION_NOTES` is the
+  session-notes checkout. Builder: `python3 $SESSION_NOTES/bin/notes_config.py --model builder`
+  prints `builder: model=<m> effort=<e> (agent=<a>)`. Reviewer:
+  `python3 $SESSION_NOTES/bin/review.py prepare <PR>` prints the tier, model and effort. Check
+  that `(agent=...)` names the agent you are running in (if not, set `SESSION_NOTES_AGENT`;
+  `notes_config.py` also takes `--agent`), then spawn exactly what was printed,
+  passing the model and effort on every sub-agent call: a Codex `spawn_agent` child runs at
+  effort LOW unless its call sets one.
 - Effort is what `[models]` says (medium by default). Go higher only when the user asks.
 - Codex sub-agents: `spawn_agent` with the model and effort on the call, or
   `codex --no-daemon exec -m <model> -c 'model_reasoning_effort="<effort>"'` (`--no-daemon` goes

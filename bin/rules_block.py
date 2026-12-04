@@ -45,6 +45,7 @@ import difflib
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -678,6 +679,38 @@ def cmd_profiles(codex_dir, dry, models=None):
 
 
 def selftest():
+    """Run the selftest pinned to an empty config, so an ambient SESSION_NOTES_CONFIG (which
+    codex_models() reads on the default path) cannot change the results."""
+    with tempfile.TemporaryDirectory() as pin:
+        empty = os.path.join(pin, "empty.toml")
+        open(empty, "w").close()
+        saved = os.environ.get("SESSION_NOTES_CONFIG")
+        os.environ["SESSION_NOTES_CONFIG"] = empty
+        try:
+            rc = _selftest()
+            if not os.environ.get("_RULES_BLOCK_NESTED"):
+                # Positive control: a config overriding [models.codex.session] must not matter.
+                over = os.path.join(pin, "override.toml")
+                with open(over, "w") as fh:
+                    fh.write('[models.codex.session]\nmodel = "other"\neffort = "low"\n')
+                env = dict(os.environ, SESSION_NOTES_CONFIG=over, HOME=pin, _RULES_BLOCK_NESTED="1")
+                r = subprocess.run([sys.executable, os.path.realpath(__file__), "--selftest"],
+                                   env=env, capture_output=True, text=True, timeout=600)
+                ok = r.returncode == 0
+                print(("ok   " if ok else "FAIL ") + "selftest ignores an ambient SESSION_NOTES_CONFIG "
+                      "overriding [models.codex.session]")
+                if not ok:
+                    print(r.stdout[-2000:])
+                    rc = 1
+            return rc
+        finally:
+            if saved is None:
+                os.environ.pop("SESSION_NOTES_CONFIG", None)
+            else:
+                os.environ["SESSION_NOTES_CONFIG"] = saved
+
+
+def _selftest():
     import contextlib
     import io
     fails = []

@@ -258,13 +258,19 @@ def _models_check(env, out, checks, opener=None):
     # routine and stay in the standalone CLI output.
     notes = [n for n in res["notes"] if "could not check" in n]
     if not res["findings"]:
-        checks.append({"agent": "all", "check": "models_check", "status": "clean", "findings": 0})
+        row = {"agent": "all", "check": "models_check", "status": "clean", "findings": 0}
+        if res.get("warnings"):   # a rejected key: recorded so the status line surfaces it
+            row["warnings"] = list(res["warnings"])
+        checks.append(row)
         text = "\n".join(res["fyi"] + notes)
         if text:
             out.write("== all: models_check (note) ==\n%s\n" % text)
         return 0
-    checks.append({"agent": "all", "check": "models_check", "status": "findings",
-                   "findings": len(res["findings"])})
+    row = {"agent": "all", "check": "models_check", "status": "findings",
+           "findings": len(res["findings"])}
+    if res.get("warnings"):
+        row["warnings"] = list(res["warnings"])
+    checks.append(row)
     out.write("== all: models_check (findings) ==\n%s\n" % "\n".join(res["findings"] + res["fyi"] + notes))
     return EXIT_FINDINGS
 
@@ -444,6 +450,7 @@ def selftest():
 
         # --- models_check: in-process, opener injected, no network
         import models_check as mc
+        import urllib.error
         mkeys = dict(env, ANTHROPIC_API_KEY="k1", OPENAI_API_KEY="k2")
 
         def opener_for(openai_ids, boom=None):
@@ -469,6 +476,19 @@ def selftest():
         check("models_check: unreachable vendor is a note: rc 0, clean row, no message text",
               mrc == 0 and "openai: could not check (OSError)" in mbuf.text and "echo" not in mbuf.text
               and {"agent": "all", "check": "models_check", "status": "clean", "findings": 0} in mchecks)
+        mbuf, mchecks = _Buf(), []
+        mrc = _run_checks(mkeys, run, mbuf, mchecks,
+                          opener_for([], boom=urllib.error.HTTPError("u", 401, "x", {}, None)))
+        wrow = [c for c in mchecks if c["check"] == "models_check"]
+        check("models_check: a rejected key (401) is rc 0 with a warnings row, still status clean",
+              mrc == 0 and wrow and wrow[0]["status"] == "clean"
+              and wrow[0]["warnings"] == ["openai: key rejected (HTTP 401)"])
+        wpath2 = os.path.join(d, "wk.json")
+        with open(wpath2, "w") as fh:
+            json.dump({"timestamp": datetime.now(timezone.utc).isoformat(), "rc": 0,
+                       "checks": wrow}, fh)
+        check("models_check: the status line surfaces the rejected-key warning",
+              "1 warning" in status_line(wpath2))
         rbuf, rchecks = _Buf(), []
         check("models_check: no key means nothing printed or recorded",
               _run_checks(env, run, rbuf, rchecks, opener_for([])) == 0 and rbuf.text == ""
