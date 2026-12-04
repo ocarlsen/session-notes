@@ -287,10 +287,17 @@ repo, and `gh` also runs git there, so that repo's own `.git/config` (for exampl
 `--upload-pack=<cmd>` itself. `review.py post` publishes a comment, so a human approval stays in
 the loop.
 
-So a Codex `$review` still asks for approval on: the `gh pr view`/`gh pr checks`/`gh pr diff`
-reads, `review.py prepare`, `make_check.py` unless you opted in, and `review.py post`. Press 1
-(allow once) on these, never 2: option 2 saves a rule that would allow that command prefix with
-any trailing arguments from then on.
+A Codex `$review` asks for approval on these, measured in a live run (Codex 0.172, 2026-12-04):
+
+- `make_check.py`, unless you opted in. It first runs inside the sandbox and fails there,
+  because a self-test opens a loopback socket the sandbox refuses; Codex then asks to rerun it
+  outside.
+- `review.py prepare`, which needs the network to fetch the PR (the `gh` reads run inside it,
+  so they do not prompt on their own).
+- `review.py post`, which publishes the verdict.
+
+The reviewer sub-agent runs without a prompt. Answer `y` (Yes, proceed) on each, never `p`:
+`p` saves a rule that allows that command prefix with any trailing arguments from then on.
 
 ## Auto-review
 
