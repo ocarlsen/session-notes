@@ -241,6 +241,10 @@ def pick_tier(files, diff, large_min):
                      if not is_prose(o) and is_prose(n) and _norm(o) not in kept)
     if renamed:
         return "large", "code renamed to a prose name: %s" % renamed[0]
+    unprosed = sorted(o for o, n in pairs
+                      if is_prose(o) and not is_prose(n) and _norm(o) not in kept)
+    if unprosed:
+        return "large", "prose renamed to a code or instruction name: %s" % unprosed[0]
     if all(is_prose(x) for x in paths):
         return "docs", "all %d changed file(s) are prose or docs media" % len(paths)
     if odd:
@@ -426,6 +430,8 @@ def fix_round_choice(tier, reason, prior, repo, num, head, large_min, enabled):
     lines = sum(a + d for a, d, path, _o in rows if not is_prose(path))
     if lines >= large_min:
         return kept("%d code lines since %s >= %d" % (lines, prev[:10], large_min))
+    if not rows:
+        return kept("no file changes since %s" % prev[:10])
     if rows:
         # The same "odd is large" rules as the whole-PR tier: one copy, in pick_tier.
         files = [{"path": path, "additions": a, "deletions": d} for a, d, path, _o in rows]
@@ -627,6 +633,10 @@ def cmd_post(args, cfg):
     first = body.split("\n", 1)[0]
     have_meta = isinstance(meta, dict) and all(
         isinstance(meta.get(k), str) and meta[k] for k in ("tier", "model", "effort"))
+    if not have_meta and first.startswith("Reviewer: tier="):
+        raise wt.Die(1, "the body has a Reviewer: line (%r) but prepare's meta.json lacks "
+                        "tier/model/effort, so it cannot be checked; run `review.py prepare` "
+                        "again and re-post" % first.rstrip())
     if have_meta:
         want = "Reviewer: tier=%s model=%s effort=%s" % (meta["tier"], meta["model"], meta["effort"])
         if first.startswith("Reviewer: tier="):
@@ -1284,6 +1294,45 @@ def selftest():
               lines[0].startswith("reviewer: tier=large ") and "fix round kept large" in lines[1]
               and "code renamed to a prose name" in lines[1] and mt["fix_round_from"] is None, lines)
 
+        # F1: prose renamed to a code or instruction name keeps large in a fix round
+        p1 = commit_on_c2({"docs/run.txt": "echo hi\n" * 300, "docs/guide.md": "word\n" * 300},
+                          "prose base")
+        git("checkout", "-q", "--detach", p1)
+        git("mv", "docs/run.txt", "lib_run.sh")
+        with open(os.path.join(repo, "lib_run.sh"), "a") as fh:
+            fh.write("echo more\n")
+        git("add", "-A")
+        git("commit", "-q", "-m", "prose to code")
+        f_p2c = head_sha()
+        git("checkout", "-q", "--detach", p1)
+        os.makedirs(os.path.join(repo, "skills", "foo"), exist_ok=True)
+        git("mv", "docs/guide.md", "skills/foo/SKILL.md")
+        with open(os.path.join(repo, "skills", "foo", "SKILL.md"), "a") as fh:
+            fh.write("one more\n")
+        git("add", "-A")
+        git("commit", "-q", "-m", "prose to SKILL.md")
+        f_p2s = head_sha()
+        git("checkout", "-q", "--detach", p1)
+        git("commit", "-q", "--allow-empty", "-m", "empty fix")
+        f_empty = head_sha()
+        git("checkout", "-q", home_branch)
+        p1_cm = prior_cm(sha=p1)
+        rc, lines, pt, mt = fix_prepare(f_p2c, [p1_cm])
+        check("fix round F1: docs/run.txt renamed to a code file plus one line keeps large",
+              lines[0].startswith("reviewer: tier=large ") and "fix round kept large" in lines[1]
+              and "prose renamed to a code or instruction name" in lines[1]
+              and mt["fix_round_from"] is None, lines)
+        rc, lines, pt, mt = fix_prepare(f_p2s, [p1_cm])
+        check("fix round F1: docs/guide.md renamed to skills/foo/SKILL.md keeps large",
+              lines[0].startswith("reviewer: tier=large ") and "fix round kept large" in lines[1]
+              and mt["fix_round_from"] is None, lines)
+        # F3: an empty range keeps large
+        rc, lines, pt, mt = fix_prepare(f_empty, [p1_cm])
+        check("fix round F3: an empty range since the prior head keeps large",
+              lines[0].startswith("reviewer: tier=large ")
+              and "no file changes since %s" % p1[:10] in lines[1]
+              and mt["fix_round_from"] is None, lines)
+
         # N4: the kill switch is named only when the round would otherwise be a fix round
         with open(cfgfile, "w") as fh:
             fh.write(fix_base_cfg.replace("[review]\n", "[review]\nrereview_downgrade = false\n"))
@@ -1493,6 +1542,13 @@ def selftest():
               tier_of(F("docs/tool.md", 0, 0), F("bin/helper.py", 1, 0),
                       diff="diff --git a/bin/tool.py b/docs/tool.md\nsimilarity index 100%\n"
                       "diff --git a/bin/helper.py b/bin/helper.py\n")[0] == "large")
+        check("tier F1: prose renamed to a code name is large",
+              tier_of(F("lib/run.sh", 1, 0), diff="diff --git a/docs/run.txt b/lib/run.sh\n"
+                      "similarity index 99%\n")[0] == "large")
+        check("tier F1: docs/guide.md renamed to skills/foo/SKILL.md is large",
+              tier_of(F("skills/foo/SKILL.md", 1, 0),
+                      diff="diff --git a/docs/guide.md b/skills/foo/SKILL.md\n"
+                      "similarity index 99%\n")[0] == "large")
         for snip in ("AGENTS.snippet.md", "CLAUDE.snippet.md"):
             check("tier: %s is agent instructions, small not docs" % snip,
                   tier_of(F(snip, 3, 1))[0] == "small")
@@ -1598,6 +1654,14 @@ def selftest():
         check("post N5: a Reviewer line that agrees is kept once, not doubled",
               rc == 0 and txt.count("Reviewer: tier=") == 1
               and "Reviewer: tier=small model=opus effort=medium" in txt, (rc, err, txt))
+        # F2: no tier keys in meta.json and a hand-written Reviewer line: refused
+        with open(os.path.join(sdir, "meta.json"), "w") as fh:
+            json.dump({"owner_repo": "example/proj", "pr": "7", "head_sha": sha1}, fh)
+        write_body("Reviewer: tier=large model=hand effort=high\nFine.\nVERDICT: APPROVE\n")
+        os.path.exists(posted) and os.remove(posted)
+        rc, out, err = run("post", "7", wt.APPROVE, "--body-file", body)
+        check("post F2: a Reviewer line with no tier keys in meta.json is refused, nothing posted",
+              rc != 0 and "cannot be checked" in err and not os.path.exists(posted), (rc, err))
         with open(os.path.join(sdir, "meta.json"), "w") as fh:
             json.dump({"owner_repo": "example/proj", "pr": "7", "head_sha": sha1}, fh)
         write_body("Fine.\nVERDICT: APPROVE\n")
