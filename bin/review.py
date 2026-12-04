@@ -37,12 +37,13 @@ Lines count only non-prose files.
 
 FIX ROUNDS. A `large` PR drops to `small` on a fix round, and the prompt gets a `## Findings to
 check (fix round)` section holding the previous CHANGES verdict, when ALL hold: the newest own
-verdict at another head is CHANGES (a push after an APPROVE stays large); `git diff <that
-head>..<head>` can be measured (both commits present, an ancestor, no binary entry); its non-prose
-lines are under `[review].large_min_lines`; no file in it is risky; and `[review].rereview_downgrade`
-(default true, the kill switch) is not false. The reason line says why it dropped or stayed large;
+verdict at another head is CHANGES (a push after an APPROVE stays large) and its `Reviewer:` line
+says tier=large (missing or another tier keeps large); `git diff <that head>..<head>` can be
+measured (both commits present, an ancestor, no binary entry, no zero-line code file, no code
+renamed to a prose name); its non-prose lines are under `[review].large_min_lines`; no file in it
+is risky; and `[review].rereview_downgrade` (default true, the kill switch) is not false. The reason line says why it dropped or stayed large;
 meta.json records `fix_round_from`. `post` adds the `Reviewer: tier=... model=... effort=...` line
-from meta.json unless the body already starts with one.
+from meta.json; a body that starts with a different one is refused.
 
 The comment is posted with the token from `[wt].token_command` (the account whose verdicts
 `wt merge` trusts). The test-edit check's extra globs come from `[review].test_globs`.
@@ -240,6 +241,10 @@ def pick_tier(files, diff, large_min):
                      if not is_prose(o) and is_prose(n) and _norm(o) not in kept)
     if renamed:
         return "large", "code renamed to a prose name: %s" % renamed[0]
+    unprosed = sorted(o for o, n in pairs
+                      if is_prose(o) and not is_prose(n) and _norm(o) not in kept)
+    if unprosed:
+        return "large", "prose renamed to a code or instruction name: %s" % unprosed[0]
     if all(is_prose(x) for x in paths):
         return "docs", "all %d changed file(s) are prose or docs media" % len(paths)
     if odd:
@@ -347,8 +352,9 @@ def last_own_verdict(comments, login, head):
 
 
 def _range_numstat(repo, num, prev, head):
-    """([(added, deleted, path)], None) for `git diff prev..head`, or (None, why it cannot be
-    measured). A binary entry is unmeasurable."""
+    """([(added, deleted, path, old)], None) for `git diff prev..head`, or (None, why it cannot be
+    measured). `old` is the pre-rename path for a rename, else None. A binary entry is
+    unmeasurable."""
     def have(sha):
         rc, _ = _git(repo, "cat-file", "-e", sha + "^{commit}")
         return rc == 0
@@ -362,20 +368,31 @@ def _range_numstat(repo, num, prev, head):
         return None, "the last reviewed head is not an ancestor of this head"
     if rc != 0:
         return None, "git merge-base failed"
-    rc, out = _git(repo, "diff", "--numstat", "--no-renames", "-z", "--no-ext-diff", "--no-color",
+    rc, out = _git(repo, "diff", "--numstat", "-M", "-z", "--no-ext-diff", "--no-color",
                    "--ignore-submodules=none", "%s..%s" % (prev, head))
     if rc != 0:
         return None, "git diff failed"
     rows = []
-    for rec in out.split("\0"):
+    recs = out.split("\0")
+    i = 0
+    while i < len(recs):
+        rec = recs[i]
+        i += 1
         if not rec:
             continue
         parts = rec.split("\t", 2)
-        if len(parts) != 3 or not parts[2]:
+        if len(parts) != 3:
             return None, "unparseable git numstat output"
+        old_path = None
+        path = parts[2]
+        if path == "":   # a rename: the next two NUL fields are the old and the new path
+            if i + 1 >= len(recs) or not recs[i] or not recs[i + 1]:
+                return None, "unparseable git numstat output"
+            old_path, path = recs[i], recs[i + 1]
+            i += 2
         if not (parts[0].isdigit() and parts[1].isdigit()):
-            return None, "%s is binary or has no line counts" % parts[2]
-        rows.append((int(parts[0]), int(parts[1]), parts[2]))
+            return None, "%s is binary or has no line counts" % path
+        rows.append((int(parts[0]), int(parts[1]), path, old_path))
     return rows, None
 
 
@@ -386,29 +403,59 @@ def fix_round_choice(tier, reason, prior, repo, num, head, large_min, enabled):
     reviewed head) when every guard in the module docstring holds; any doubt keeps it large."""
     if tier != "large" or not prior:
         return tier, reason, None
-    verdict, prev, _url, _body, edited = prior
+    verdict, prev, _url, body, edited = prior
 
     def kept(why):
         return "large", "%s (fix round kept large: %s)" % (reason, why), None
 
-    if not enabled:
-        return kept("[review].rereview_downgrade is false")
     if edited:
         return kept("prior verdict was edited")
     if verdict != wt.CHANGES:
         return kept("the newest prior verdict is %s, not CHANGES" % verdict)
+    if not enabled:
+        return kept("[review].rereview_downgrade is false")
+    prior_tier = prior_round_tier(body)
+    if prior_tier is None:
+        return kept("the prior round's tier is not recorded")
+    if prior_tier != "large":
+        return kept("the prior round ran at tier %s" % prior_tier)
     rows, why = _range_numstat(repo, num, prev, head)
     if rows is None:
         return kept("cannot measure the range since %s: %s" % (prev[:10], why))
-    for _a, _d, path in rows:
-        risky = risky_reason(path)
-        if risky:
-            return kept("risky path since %s: %s" % (prev[:10], risky))
-    lines = sum(a + d for a, d, path in rows if not is_prose(path))
+    for _a, _d, path, old in rows:
+        for p in (path, old):
+            risky = risky_reason(p) if p else None
+            if risky:
+                return kept("risky path since %s: %s" % (prev[:10], risky))
+    lines = sum(a + d for a, d, path, _o in rows if not is_prose(path))
     if lines >= large_min:
         return kept("%d code lines since %s >= %d" % (lines, prev[:10], large_min))
+    if not rows:
+        return kept("no file changes since %s" % prev[:10])
+    if rows:
+        # The same "odd is large" rules as the whole-PR tier: one copy, in pick_tier.
+        files = [{"path": path, "additions": a, "deletions": d} for a, d, path, _o in rows]
+        hdr = "".join("diff --git a/%s b/%s\n" % (old or path, path) for _a, _d, path, old in rows)
+        t, r = pick_tier(files, hdr, large_min)
+        if t == "large":
+            return kept("the range since %s is not measurable as small: %s" % (prev[:10], r))
     return ("small", "fix round: %d code lines since %s < %d, no risky path (was large: %s)"
             % (lines, prev[:10], large_min, reason), prev)
+
+
+_REVIEWER_LINE = re.compile(r"^Reviewer: tier=(\S+) model=(\S+) effort=(\S+)$")
+
+
+def prior_round_tier(body):
+    """The tier named by the `Reviewer:` line right after a verdict comment's first line (blank
+    lines may come between), or None when absent or unparseable."""
+    lines = (body or "").splitlines()
+    for ln in lines[1:]:
+        if not ln.strip():
+            continue
+        m = _REVIEWER_LINE.match(ln.rstrip())
+        return m.group(1) if m else None
+    return None
 
 
 def findings_section(prior):
@@ -584,10 +631,21 @@ def cmd_post(args, cfg):
     if not body:
         raise wt.Die(1, "the review body is empty; post the reviewer's findings, not a bare verdict")
     first = body.split("\n", 1)[0]
-    if (not first.startswith("Reviewer: tier=") and isinstance(meta, dict)
-            and all(isinstance(meta.get(k), str) and meta[k] for k in ("tier", "model", "effort"))):
-        body = "Reviewer: tier=%s model=%s effort=%s\n\n%s" % (
-            meta["tier"], meta["model"], meta["effort"], body)
+    have_meta = isinstance(meta, dict) and all(
+        isinstance(meta.get(k), str) and meta[k] for k in ("tier", "model", "effort"))
+    if not have_meta and first.startswith("Reviewer: tier="):
+        raise wt.Die(1, "the body has a Reviewer: line (%r) but prepare's meta.json lacks "
+                        "tier/model/effort, so it cannot be checked; run `review.py prepare` "
+                        "again and re-post" % first.rstrip())
+    if have_meta:
+        want = "Reviewer: tier=%s model=%s effort=%s" % (meta["tier"], meta["model"], meta["effort"])
+        if first.startswith("Reviewer: tier="):
+            if first.rstrip() != want:
+                raise wt.Die(1, "the body's first line %r disagrees with what prepare recorded "
+                                "(%r); remove it and `post` will add the right one"
+                                % (first.rstrip(), want))
+        else:
+            body = "%s\n\n%s" % (want, body)
     comment = "%s\n\n%s\n" % (wt.verdict_line(args.verdict, prepared), body)
     if args.dry_run:
         print("dry run, would post to %s#%s:" % (orp, num))
@@ -1191,6 +1249,102 @@ def selftest():
         check("fix round: a PR that is small anyway is untouched by the rule",
               lines[0].startswith("reviewer: tier=small ") and "fix round" not in lines[1]
               and "## Findings to check" not in pt and mt["fix_round_from"] is None, lines)
+        # N1: the drop needs a prior round that ran at tier large
+        def with_body(cm_, body_):
+            cm_ = dict(cm_)
+            cm_["body"] = body_
+            return cm_
+
+        vline = wt.verdict_line(wt.CHANGES, c2)
+        rc, lines, pt, mt = fix_prepare(f_small, [with_body(prior_cm(), vline + "\n\nFinding A.")])
+        check("fix round N1: a prior verdict with no Reviewer line keeps large, says not recorded",
+              lines[0].startswith("reviewer: tier=large ")
+              and "fix round kept large: the prior round's tier is not recorded" in lines[1]
+              and mt["fix_round_from"] is None, lines)
+        rc, lines, pt, mt = fix_prepare(f_small, [with_body(
+            prior_cm(), vline + "\n\nReviewer: tier=small model=opus effort=medium\n\nFinding A.")])
+        check("fix round N1: a prior round that ran at tier small keeps large",
+              lines[0].startswith("reviewer: tier=large ")
+              and "fix round kept large: the prior round ran at tier small" in lines[1], lines)
+        rc, lines, pt, mt = fix_prepare(f_small, [with_body(
+            prior_cm(), vline + "\n\nFinding A.\nReviewer: tier=large model=fable effort=medium")])
+        check("fix round N1: a Reviewer line that is not right after the verdict is not read",
+              lines[0].startswith("reviewer: tier=large ") and "not recorded" in lines[1], lines)
+        rc, lines, pt, mt = fix_prepare(f_small, [with_body(
+            prior_cm(), vline + "\n\nReviewer: tier=large model=fable\n\nFinding A.")])
+        check("fix round N1: a malformed Reviewer line is not recorded, keeps large",
+              lines[0].startswith("reviewer: tier=large ") and "not recorded" in lines[1], lines)
+
+        # N2: odd range entries keep large, as pick_tier's rules do
+        git("checkout", "-q", "--detach", c2)
+        os.chmod(os.path.join(repo, "data", "x.json"), 0o755)
+        git("commit", "-q", "-a", "-m", "mode only")
+        f_mode = head_sha()
+        git("checkout", "-q", "--detach", c2)
+        git("mv", "data/x.json", "data/x.md")
+        git("commit", "-q", "-m", "rename to prose")
+        f_ren = head_sha()
+        git("checkout", "-q", home_branch)
+        rc, lines, pt, mt = fix_prepare(f_mode, [prior_cm()])
+        check("fix round N2: a mode-only change to a code file is unmeasurable, keeps large",
+              lines[0].startswith("reviewer: tier=large ") and "fix round kept large" in lines[1]
+              and "no changed lines" in lines[1] and mt["fix_round_from"] is None, lines)
+        rc, lines, pt, mt = fix_prepare(f_ren, [prior_cm()])
+        check("fix round N2: code renamed to a prose name keeps large",
+              lines[0].startswith("reviewer: tier=large ") and "fix round kept large" in lines[1]
+              and "code renamed to a prose name" in lines[1] and mt["fix_round_from"] is None, lines)
+
+        # F1: prose renamed to a code or instruction name keeps large in a fix round
+        p1 = commit_on_c2({"docs/run.txt": "echo hi\n" * 300, "docs/guide.md": "word\n" * 300},
+                          "prose base")
+        git("checkout", "-q", "--detach", p1)
+        git("mv", "docs/run.txt", "lib_run.sh")
+        with open(os.path.join(repo, "lib_run.sh"), "a") as fh:
+            fh.write("echo more\n")
+        git("add", "-A")
+        git("commit", "-q", "-m", "prose to code")
+        f_p2c = head_sha()
+        git("checkout", "-q", "--detach", p1)
+        os.makedirs(os.path.join(repo, "skills", "foo"), exist_ok=True)
+        git("mv", "docs/guide.md", "skills/foo/SKILL.md")
+        with open(os.path.join(repo, "skills", "foo", "SKILL.md"), "a") as fh:
+            fh.write("one more\n")
+        git("add", "-A")
+        git("commit", "-q", "-m", "prose to SKILL.md")
+        f_p2s = head_sha()
+        git("checkout", "-q", "--detach", p1)
+        git("commit", "-q", "--allow-empty", "-m", "empty fix")
+        f_empty = head_sha()
+        git("checkout", "-q", home_branch)
+        p1_cm = prior_cm(sha=p1)
+        rc, lines, pt, mt = fix_prepare(f_p2c, [p1_cm])
+        check("fix round F1: docs/run.txt renamed to a code file plus one line keeps large",
+              lines[0].startswith("reviewer: tier=large ") and "fix round kept large" in lines[1]
+              and "prose renamed to a code or instruction name" in lines[1]
+              and mt["fix_round_from"] is None, lines)
+        rc, lines, pt, mt = fix_prepare(f_p2s, [p1_cm])
+        check("fix round F1: docs/guide.md renamed to skills/foo/SKILL.md keeps large",
+              lines[0].startswith("reviewer: tier=large ") and "fix round kept large" in lines[1]
+              and mt["fix_round_from"] is None, lines)
+        # F3: an empty range keeps large
+        rc, lines, pt, mt = fix_prepare(f_empty, [p1_cm])
+        check("fix round F3: an empty range since the prior head keeps large",
+              lines[0].startswith("reviewer: tier=large ")
+              and "no file changes since %s" % p1[:10] in lines[1]
+              and mt["fix_round_from"] is None, lines)
+
+        # N4: the kill switch is named only when the round would otherwise be a fix round
+        with open(cfgfile, "w") as fh:
+            fh.write(fix_base_cfg.replace("[review]\n", "[review]\nrereview_downgrade = false\n"))
+        rc, lines, pt, mt = fix_prepare(f_small, [prior_cm(verdict=wt.APPROVE)])
+        check("fix round N4: switch off + prior APPROVE says APPROVE, not the switch",
+              lines[0].startswith("reviewer: tier=large ") and "is APPROVE, not CHANGES" in lines[1]
+              and "rereview_downgrade" not in lines[1], lines)
+        rc, lines, pt, mt = fix_prepare(f_small, [prior_cm()])
+        check("fix round N4: switch off + prior CHANGES still names the switch",
+              "rereview_downgrade is false" in lines[1], lines)
+        with open(cfgfile, "w") as fh:
+            fh.write(fix_base_cfg)
         shutil.rmtree(sdir, ignore_errors=True)
         put("comments.json", [])
         view(sha1)
@@ -1388,6 +1542,13 @@ def selftest():
               tier_of(F("docs/tool.md", 0, 0), F("bin/helper.py", 1, 0),
                       diff="diff --git a/bin/tool.py b/docs/tool.md\nsimilarity index 100%\n"
                       "diff --git a/bin/helper.py b/bin/helper.py\n")[0] == "large")
+        check("tier F1: prose renamed to a code name is large",
+              tier_of(F("lib/run.sh", 1, 0), diff="diff --git a/docs/run.txt b/lib/run.sh\n"
+                      "similarity index 99%\n")[0] == "large")
+        check("tier F1: docs/guide.md renamed to skills/foo/SKILL.md is large",
+              tier_of(F("skills/foo/SKILL.md", 1, 0),
+                      diff="diff --git a/docs/guide.md b/skills/foo/SKILL.md\n"
+                      "similarity index 99%\n")[0] == "large")
         for snip in ("AGENTS.snippet.md", "CLAUDE.snippet.md"):
             check("tier: %s is agent instructions, small not docs" % snip,
                   tier_of(F(snip, 3, 1))[0] == "small")
@@ -1473,14 +1634,34 @@ def selftest():
               rc == 0 and txt.split("\n")[0] == wt.verdict_line(wt.APPROVE, sha1)
               and txt.split("\n")[2] == "Reviewer: tier=small model=opus effort=medium"
               and "Fine." in txt, (rc, err, txt))
-        write_body("Reviewer: tier=large model=hand effort=high\nFine.\nVERDICT: APPROVE\n")
+        write_body("Reviewer: tier=small model=opus effort=medium\nFine.\nVERDICT: APPROVE\n")
         rc, out, err = run("post", "7", wt.APPROVE, "--body-file", body)
         txt = open(posted).read()
         check("post: an existing Reviewer line is kept, not duplicated",
-              rc == 0 and txt.count("Reviewer: tier=") == 1 and "model=hand" in txt, txt)
+              rc == 0 and txt.count("Reviewer: tier=") == 1 and "model=opus" in txt, txt)
         rc, out, err = run("post", "7", wt.APPROVE, "--body-file", body, "--dry-run")
         check("post: --dry-run shows the added line too",
               "Reviewer: tier=" in out, out)
+        # N5: a hand-written Reviewer line must agree with meta.json
+        write_body("Reviewer: tier=large model=hand effort=high\nFine.\nVERDICT: APPROVE\n")
+        os.path.exists(posted) and os.remove(posted)
+        rc, out, err = run("post", "7", wt.APPROVE, "--body-file", body)
+        check("post N5: a Reviewer line that disagrees with meta.json is refused, nothing posted",
+              rc != 0 and "disagrees" in err and not os.path.exists(posted), (rc, err))
+        write_body("Reviewer: tier=small model=opus effort=medium\nFine.\nVERDICT: APPROVE\n")
+        rc, out, err = run("post", "7", wt.APPROVE, "--body-file", body)
+        txt = open(posted).read() if os.path.exists(posted) else ""
+        check("post N5: a Reviewer line that agrees is kept once, not doubled",
+              rc == 0 and txt.count("Reviewer: tier=") == 1
+              and "Reviewer: tier=small model=opus effort=medium" in txt, (rc, err, txt))
+        # F2: no tier keys in meta.json and a hand-written Reviewer line: refused
+        with open(os.path.join(sdir, "meta.json"), "w") as fh:
+            json.dump({"owner_repo": "example/proj", "pr": "7", "head_sha": sha1}, fh)
+        write_body("Reviewer: tier=large model=hand effort=high\nFine.\nVERDICT: APPROVE\n")
+        os.path.exists(posted) and os.remove(posted)
+        rc, out, err = run("post", "7", wt.APPROVE, "--body-file", body)
+        check("post F2: a Reviewer line with no tier keys in meta.json is refused, nothing posted",
+              rc != 0 and "cannot be checked" in err and not os.path.exists(posted), (rc, err))
         with open(os.path.join(sdir, "meta.json"), "w") as fh:
             json.dump({"owner_repo": "example/proj", "pr": "7", "head_sha": sha1}, fh)
         write_body("Fine.\nVERDICT: APPROVE\n")
