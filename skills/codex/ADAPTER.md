@@ -7,8 +7,9 @@ every substitution below applied. Where a substitution says "skip", skip the ste
 `$SESSION_NOTES` below means the checkout path each Codex SKILL.md resolves first, from its own
 symlink. Do not rely on the environment variable alone: a session started from Codex's agent
 command center can run without it. Every helper call gets `SESSION_NOTES_AGENT=codex` in front,
-or the helpers resolve Claude's stores. The one exception is `codex_save.py commit` (see Writing
-memory), which sets codex mode itself and must run with exactly its own text. Never run a `bin/` script from the current folder.
+or the helpers resolve Claude's stores. The exceptions are `codex_save.py commit` (see Writing
+memory), which sets codex mode itself and must run with exactly its own text, and `make_check.py`
+(below). Never run a `bin/` script from the current folder.
 Use the absolute checkout path in every call (`python3 <absolute checkout>/bin/review.py ...`),
 and run the repo checks as `python3 <absolute checkout>/bin/make_check.py` with no
 `SESSION_NOTES_AGENT=codex` prefix (it takes no arguments, an env prefix stops its allow rule
