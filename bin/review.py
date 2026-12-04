@@ -34,7 +34,8 @@ here, never restated.
 
 TIERS. The tier is computed from the PR's FILE LIST (`gh pr view --json files`), never from
 diff text, and models and efforts come from config `[models]`:
-    docs   every changed file is prose (PROSE_EXT) or a docs/ image, and none is risky
+    docs   every changed file is prose (PROSE_EXT) or a docs/ image, and none is risky; prose that
+           agents follow (skills/, rules/, SKILL.md, CLAUDE*.md, *rules*.md, ...; see is_prose) is code
     small  code under `[review].large_min_lines` changed lines (default 80), no risky path
     large  that many lines or more, OR any RISKY path (one list, RISKY_*, below), OR anything
            unmeasurable or odd (no file list, a truncated list, a list that disagrees with the
@@ -197,16 +198,22 @@ def risky_reason(path):
     return None
 
 
-# Prose that agents FOLLOW is behaviour, not documentation: it tiers like code.
+# Prose that agents FOLLOW (skills/, templates/, rules/, SKILL.md, ADAPTER.md, CLAUDE*.md, AGENTS*.md,
+# *rules*.md, *.snippet.md) is behaviour, not documentation: it tiers like code.
 INSTRUCTION_PREFIXES = ("skills/", "templates/")
-INSTRUCTION_NAMES = ("skill.md", "adapter.md")
+INSTRUCTION_NAMES = ("skill.md", "adapter.md", "claude.md", "agents.md")
+INSTRUCTION_NAME_WORDS = ("rules",)       # a markdown file with `rules` in its name (rules.local.md)
+INSTRUCTION_NAME_STARTS = ("claude.", "agents.")   # CLAUDE.local.md, AGENTS.override.md
 INSTRUCTION_SUFFIXES = (".snippet.md",)   # AGENTS/CLAUDE.snippet.md are installed into agent rules
 
 
 def is_prose(path):
     p = _norm(path)
     if (p.startswith(INSTRUCTION_PREFIXES + ("rules/",)) or p.endswith(INSTRUCTION_SUFFIXES)
-            or posixpath.basename(p) in INSTRUCTION_NAMES):
+            or posixpath.basename(p) in INSTRUCTION_NAMES
+            or (p.endswith((".md", ".markdown"))
+                and (any(w in posixpath.basename(p) for w in INSTRUCTION_NAME_WORDS)
+                     or posixpath.basename(p).startswith(INSTRUCTION_NAME_STARTS)))):
         return False
     return p.endswith(PROSE_EXT) or (p.startswith("docs/") and p.endswith(DOCS_MEDIA_EXT))
 
@@ -1618,6 +1625,19 @@ def selftest():
                       "docs/ADAPTER.md", "x/SKILL.md"):
             check("tier: agent-instruction prose %s is not docs" % instr,
                   tier_of(F(instr, 3, 1))[0] == "small")
+        for instr in ("session-notes/rules.local.md", "rules-foo.md", "CLAUDE.md", "AGENTS.md",
+                      "sub/dir/CLAUDE.md", "deep/AGENTS.md"):
+            check("tier: instruction file %s is not prose" % instr, not is_prose(instr))
+            check("tier: instruction file %s tiers as code (small)" % instr,
+                  tier_of(F(instr, 3, 1))[0] == "small")
+        for instr in ("CLAUDE.local.md", "x/AGENTS.override.md"):
+            check("tier: instruction variant %s is not prose" % instr,
+                  not is_prose(instr) and tier_of(F(instr, 3, 1))[0] == "small")
+        check("tier: docs/claude-notes.md is still prose", is_prose("docs/claude-notes.md"))
+        check("tier: docs/guide.md is still prose", is_prose("docs/guide.md")
+              and tier_of(F("docs/guide.md", 3, 1))[0] == "docs")
+        check("tier: README.md is still prose", is_prose("README.md")
+              and tier_of(F("README.md", 3, 1))[0] == "docs")
         check("tier: a big skills/ edit is large",
               tier_of(F("skills/reflect/SKILL.md", 70, 20))[0] == "large")
         check("tier: skills/review stays risky",

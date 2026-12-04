@@ -565,12 +565,10 @@ def _resolve(cfg, base=None, env=None):
     rd = cfg["review"]["rereview_downgrade"]
     if type(rd) is not bool:
         raise ConfigError("review.rereview_downgrade must be true or false, got %r" % (rd,))
-    # The deprecated [review] aliases: a non-empty value is the reviewer_large model.
-    from_alias = {}
-    for agent, key in (("claude", "model"), ("codex", "codex_model")):
-        if cfg["review"][key]:
-            cfg["models"][agent]["reviewer_large"]["model"] = cfg["review"][key]
-            from_alias[(agent, "reviewer_large", "model")] = "review.%s" % key
+    # Validate every explicit [models] value FIRST: the deprecated alias below overwrites
+    # reviewer_large's model, which would otherwise hide a bad explicit value.
+    def _bad_chars(v):
+        return any(c in '"\\' or ord(c) < 32 or ord(c) == 127 for c in v)
     for agent, table in cfg["models"].items():
         for role, mt in table.items():
             where = "models.%s.%s" % (agent, role)
@@ -583,10 +581,16 @@ def _resolve(cfg, base=None, env=None):
                                   % (where, "/".join(EFFORTS), mt["effort"]))
             # These values are written inside TOML double quotes (Codex config and profiles).
             for k in ("model", "effort"):
-                if any(c in '"\\' or ord(c) < 32 or ord(c) == 127 for c in mt[k]):
-                    name = from_alias.get((agent, role, k)) or "%s.%s" % (where, k)
-                    raise ConfigError("%s must not contain a double quote, backslash or "
-                                      "control character, got %r" % (name, mt[k]))
+                if _bad_chars(mt[k]):
+                    raise ConfigError("%s.%s must not contain a double quote, backslash or "
+                                      "control character, got %r" % (where, k, mt[k]))
+    # The deprecated [review] aliases: a non-empty value is the reviewer_large model.
+    for agent, key in (("claude", "model"), ("codex", "codex_model")):
+        if cfg["review"][key]:
+            if _bad_chars(cfg["review"][key]):
+                raise ConfigError("review.%s must not contain a double quote, backslash or "
+                                  "control character, got %r" % (key, cfg["review"][key]))
+            cfg["models"][agent]["reviewer_large"]["model"] = cfg["review"][key]
     w["root"] = _abs(w["root"], base) if w["root"].strip() else ""
     w["public_repos"] = [_abs(x, base) for x in w["public_repos"]]
     w["leak_terms"] = _abs(w["leak_terms"], base)
@@ -1241,6 +1245,17 @@ store = "/tmp/beta-store"
                 check("refused: %s" % body.replace("\n", " "), False)
             except ConfigError as exc:
                 check("refused: %s" % body.replace("\n", " "), key in str(exc), str(exc))
+    # G2 (#203): a bad explicit reviewer_large model is reported even when the alias is also set.
+    with tempfile.TemporaryDirectory() as td2:
+        f2 = os.path.join(td2, "config.toml")
+        with open(f2, "w") as fh:
+            fh.write('[review]\ncodex_model = "ok"\n[models.codex.reviewer_large]\nmodel = "a\\\\b"\n')
+        try:
+            load(f2)
+            check("G2: bad explicit reviewer_large model with the alias set is refused", False)
+        except ConfigError as exc:
+            check("G2: bad explicit reviewer_large model with the alias set is refused",
+                  "models.codex.reviewer_large.model" in str(exc), str(exc))
     # --model argument errors (the CLI, run as a subprocess in a throwaway HOME).
     import subprocess
     with tempfile.TemporaryDirectory() as hd:
