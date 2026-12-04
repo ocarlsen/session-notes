@@ -34,6 +34,8 @@ uses anything fancier fails loudly instead of being half-read.
     python3 notes_config.py            # print the resolved config as JSON
     python3 notes_config.py --stores [--cwd DIR]   # this folder's stores, as JSON
     python3 notes_config.py --live-path           # the live-context file's path
+    python3 notes_config.py --model ROLE [--agent claude|codex]
+                                                  # `ROLE: model=M effort=E (agent=A)` from [models]
     python3 notes_config.py --selftest
 """
 import copy
@@ -662,6 +664,20 @@ def _git_root(cwd):
     return out.stdout.strip() or None
 
 
+def model_line(role, agent=None, cfg=None):
+    """`<role>: model=<m> effort=<e> (agent=<a>)` from [models]. The agent defaults to the running
+    one (cfg["agent"]["kind"]: $SESSION_NOTES_AGENT, else agent.kind), as bin/review.py picks it."""
+    cfg = cfg or load()
+    agent = agent or cfg["agent"]["kind"]
+    if agent not in AGENTS:
+        raise ConfigError("--agent must be one of %s, got %r" % ("/".join(AGENTS), agent))
+    roles = cfg["models"][agent]
+    if role not in roles:
+        raise ConfigError("unknown role %r; roles are %s" % (role, ", ".join(sorted(roles))))
+    m = roles[role]
+    return "%s: model=%s effort=%s (agent=%s)" % (role, m["model"], m["effort"], agent)
+
+
 def stores_for(cwd, cfg=None):
     """{"agent", "global", "scope", "root", "project"} for a working directory.
 
@@ -1127,6 +1143,41 @@ store = "/tmp/beta-store"
                   ("session", "gpt-6.2-astra")])
         check("models: effort is medium for every role and tier, both agents",
               all(t[r]["effort"] == "medium" for t in (mc, mx) for r in t))
+        check("model_line: every role, claude then codex, matches the table",
+              all(model_line(r, a, dflt) == "%s: model=%s effort=%s (agent=%s)" % (
+                  r, dflt["models"][a][r]["model"], dflt["models"][a][r]["effort"], a)
+                  for a in AGENTS for r in dflt["models"][a]))
+        check("model_line: builder claude and codex",
+              model_line("builder", "claude", dflt) == "builder: model=sonnet effort=medium (agent=claude)"
+              and model_line("builder", "codex", dflt) == "builder: model=gpt-6.2-sol effort=medium (agent=codex)")
+        cxcfg = copy.deepcopy(dflt)
+        cxcfg["agent"]["kind"] = "codex"
+        check("model_line: the agent defaults to the running one",
+              model_line("session", None, cxcfg).endswith("(agent=codex)")
+              and model_line("session", None, dflt).endswith("(agent=claude)"))
+        for bad_role, bad_agent, want in (("nope", "claude", "unknown role"),
+                                          ("builder", "gemini", "--agent")):
+            try:
+                model_line(bad_role, bad_agent, dflt)
+                got = "no error"
+            except ConfigError as exc:
+                got = str(exc)
+            check("model_line: %s %s refused" % (bad_role, bad_agent), want in got, got)
+        import subprocess
+        here = os.path.abspath(__file__)
+        empty = os.path.join(d, "empty.toml")
+        open(empty, "w").close()
+        sb = dict(os.environ, SESSION_NOTES_CONFIG=empty, HOME=d)
+        sb.pop("SESSION_NOTES_AGENT", None)
+        ok = subprocess.run([sys.executable, here, "--model", "reviewer_large", "--agent", "codex"],
+                            capture_output=True, text=True, env=sb)
+        check("CLI --model prints the line",
+              ok.returncode == 0 and ok.stdout.strip() ==
+              "reviewer_large: model=gpt-6.2-astra effort=medium (agent=codex)", (ok.stdout, ok.stderr))
+        bad = subprocess.run([sys.executable, here, "--model", "nope"],
+                             capture_output=True, text=True, env=sb)
+        check("CLI --model with an unknown role exits nonzero",
+              bad.returncode != 0 and "unknown role" in bad.stderr, bad.stderr)
         check("review.large_min_lines defaults to 80", dflt["review"]["large_min_lines"] == 80)
         check("review.rereview_downgrade defaults to true",
               dflt["review"]["rereview_downgrade"] is True)
@@ -1295,6 +1346,13 @@ if __name__ == "__main__":
             # The stores this session reads and writes, for the cwd (or --cwd DIR).
             i = sys.argv.index("--cwd") + 1 if "--cwd" in sys.argv else 0
             print(json.dumps(stores_for(sys.argv[i] if i else os.getcwd()), indent=2))
+            sys.exit(0)
+        if "--model" in sys.argv:
+            i = sys.argv.index("--model") + 1
+            if i >= len(sys.argv):
+                raise ConfigError("--model needs a role")
+            a = sys.argv[sys.argv.index("--agent") + 1] if "--agent" in sys.argv[:-1] else None
+            print(model_line(sys.argv[i], a))
             sys.exit(0)
         if "--live-path" in sys.argv:
             print(load()["live"]["path"])

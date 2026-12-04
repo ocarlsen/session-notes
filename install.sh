@@ -429,7 +429,7 @@ RULE
   echo
   echo "Standing rules and session-notes lines for $(tilde "$AG") (read by Codex at every session start):"
   offer "Write the block (keeping a timestamped backup)?" apply --file "$AG"
-  # Models are set once, in rules_block.py. Top-level keys go before the first [table].
+  # Models are set once, in config [models] (bin/notes_config.py DEFAULTS), read by rules_block.py. Top-level keys go before the first [table].
   echo
   echo "Default model and effort for $(tilde "$CT"), only where unset:"
   offer "Set them (keeping a timestamped backup)?" codex-defaults --config "$CT"
