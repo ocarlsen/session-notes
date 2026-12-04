@@ -22,6 +22,23 @@ This pack loads only when the config sets `[workflow] enabled = true`.
 - Leave stragglers to `wt gc`, which the user runs when offered. It is never a scheduled job.
 - Commit and push only when asked, or when a build the user ordered calls for it.
 
+## Delegation
+- A build the user ordered may be delegated: the session plans and runs the checks, a cheaper
+  builder sub-agent writes the bulk of the code, and a stronger reviewer with fresh context tries
+  to refute it (Review, below).
+- Brief a builder like a peer: the goal, the files, what is ruled out, and the acceptance check.
+  Existing tests, fixtures, canaries and guard files are read-only for the builder: if one blocks
+  it, it reports to the session instead of changing it to get green.
+- Models come from config `[models]`, never from a rule or from memory. Builder:
+  `notes_config.py --model builder` prints `builder: model=<m> effort=<e> (agent=<a>)`.
+  Reviewer: `review.py prepare <PR>` prints the tier, model and effort. Spawn exactly what they
+  print, and pass the model and effort on every sub-agent call: a Codex `spawn_agent` child runs at
+  effort LOW unless its call sets one.
+- Effort is what `[models]` says (medium by default). Go higher only when the user asks.
+- Codex sub-agents: `spawn_agent` with the model and effort on the call, or
+  `codex --no-daemon exec -m <model>` (`--no-daemon` goes before `exec`). `install.sh --codex`
+  creates the profiles `codex -p build` and `codex -p review` from `[models]`.
+
 ## Review
 The full contract (Review contract, below in this block or imported next to this file) is the
 reference. In short: the reviewer gets fresh context and the
