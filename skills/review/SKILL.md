@@ -54,6 +54,12 @@ effort). The prompt is one instruction: read the whole
 prompt file, giving its path (real prompts are too large to paste), and follow it. Add nothing
 else: no summary of the change, no "this looks done", no builder transcript.
 
+If spawning the reviewer fails because its model is unavailable (a usage cap), rerun
+`review.py prepare <PR> --unavailable <model>` (repeat the flag for each unavailable model) and
+spawn what it prints now: it steps the tier down large -> small -> docs to the first model not
+listed and says so on the `reason:` line. Never pick a model by hand. If it refuses because no
+model is left, stop and report that to the user.
+
 ## Step 4: post exactly what the reviewer returned
 
 Write the reviewer's reply, verbatim, to a file. Its last line is `VERDICT: APPROVE` or
@@ -63,8 +69,8 @@ Write the reviewer's reply, verbatim, to a file. Its last line is `VERDICT: APPR
 python3 $SESSION_NOTES/bin/review.py post <PR> <APPROVE|CHANGES> --body-file <file>
 ```
 
-`post` adds the first findings line `Reviewer: tier=<t> model=<m> effort=<e>` from the prepare
-step's meta.json (leave the reviewer's own text and its final `VERDICT:` line untouched). The
+`post` adds the first findings line `Reviewer: tier=<t> model=<m> effort=<e>` (plus
+` (fallback: <m> unavailable)` after a fallback) from the prepare step's meta.json (leave the reviewer's own text and its final `VERDICT:` line untouched). The
 comment's first line, `Review verdict: ...`, is written by `post` and never changes.
 Post only the verdict the reviewer returned, never one of your own. `post` refuses when the PR head
 moved since `prepare` (run `prepare` again and review the new head), when `prepare` was never run,

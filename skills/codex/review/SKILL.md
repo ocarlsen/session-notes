@@ -34,6 +34,9 @@ be an older version without the Codex code. If neither works, stop and say so.
      follow the schema and keep those three settings. Alternative:
      `codex --no-daemon exec -m <m> -c 'model_reasoning_effort="<e>"' ...` with the prompt file on stdin (`--no-daemon`
      goes before `exec`), and its final message is the reply.
+   - If spawning the reviewer fails because its model is unavailable, rerun
+     `SESSION_NOTES_AGENT=codex review.py prepare <PR> --unavailable <model>` (repeatable) and
+     spawn what it prints; never pick a model by hand. No model left: stop and report.
    - `review.py post` adds the `Reviewer: tier=... model=...` line to the verdict (Step 4 of the shared skill).
    - Every `review.py` call keeps `SESSION_NOTES_AGENT=codex` in front, like the other helpers.
    - If `review.py` fails, stop and report the error. Never patch it, wrap it in a copy, or
