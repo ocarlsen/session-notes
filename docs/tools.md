@@ -598,6 +598,7 @@ make test                                   # all self-tests + hook smoke tests
 cp -R examples /tmp/notes-demo              # play on a copy; the checkout stays clean
 export SESSION_NOTES_CONFIG=/tmp/notes-demo/config.toml
 python3 bin/notes_config.py                 # the resolved config
+python3 bin/notes_config.py --model builder # `builder: model=sonnet effort=medium (agent=claude)`: spawn a builder as config says
 python3 bin/boot_budget.py report           # what loads at boot, against budgets
 python3 bin/boot_budget.py --agent codex report  # the same for a Codex session
 python3 bin/memory_hygiene_canary.py        # silent and exit 0 = store is consistent

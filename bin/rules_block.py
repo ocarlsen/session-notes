@@ -54,6 +54,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 
+import notes_config  # noqa: E402  (the one home of model names)
 import codex_config  # noqa: E402  (one reader for project_doc_max_bytes)
 from environment_render import CODEX_END  # noqa: E402  (one source for the marker)
 
@@ -75,13 +76,36 @@ CORE = os.path.join("rules", "core.md")
 WORKFLOW = os.path.join("rules", "workflow.md")
 REVIEW = os.path.join("rules", "review-contract.md")
 
-# Codex defaults and profiles, defined once. Profiles are layered with `codex -p NAME`.
-DEFAULT_MODEL = "gpt-6.2-astra"
-DEFAULT_EFFORT = "medium"
-PROFILES = {
-    "build": ("gpt-6.2-sol", "medium", "writes the code (codex -p build)"),
-    "review": ("gpt-6.2-astra", "medium", "refutes a change with fresh context (codex -p review)"),
+# Codex defaults and profiles come from config `[models].codex` (defaults in
+# notes_config.DEFAULTS["models"]): the default model is the `session` role, the build profile is
+# `builder`, the review profile is `reviewer_large`. The module constants below are the DEFAULT
+# values (read from DEFAULTS, not copied); the functions read the live config unless a caller
+# passes a models dict (the test seam).
+_CODEX_DEFAULTS = notes_config.DEFAULTS["models"]["codex"]
+PROFILE_WHY = {
+    "build": ("builder", "writes the code (codex -p build)"),
+    "review": ("reviewer_large", "refutes a change with fresh context (codex -p review)"),
 }
+
+
+def _profiles(codex):
+    return {n: (codex[role]["model"], codex[role]["effort"], why)
+            for n, (role, why) in PROFILE_WHY.items()}
+
+
+DEFAULT_MODEL = _CODEX_DEFAULTS["session"]["model"]
+DEFAULT_EFFORT = _CODEX_DEFAULTS["session"]["effort"]
+PROFILES = _profiles(_CODEX_DEFAULTS)
+
+
+def codex_models(models=None):
+    """The `[models].codex` table: `models` if a caller passes one, else the loaded config."""
+    if models is not None:
+        return models
+    try:
+        return notes_config.load()["models"]["codex"]
+    except notes_config.ConfigError as exc:
+        raise RulesError("config: %s" % exc)
 
 
 class RulesError(Exception):
@@ -569,14 +593,16 @@ def scan_toml(lines):
     return len(lines), keys, clean
 
 
-def codex_defaults(old):
+def codex_defaults(old, models=None):
     """config.toml text with top-level model + model_reasoning_effort added if unset.
-    Top-level keys must come before the first [table] line."""
+    Top-level keys must come before the first [table] line. The values are the `session` role
+    of `[models].codex` (`models` overrides the config, for tests)."""
+    sess = codex_models(models)["session"]
     lines = split_lines(old or "")
     first, keys, clean = scan_toml(lines)
     add = [ln for key, ln in (
-        ("model", 'model = "%s"\n' % DEFAULT_MODEL),
-        ("model_reasoning_effort", 'model_reasoning_effort = "%s"\n' % DEFAULT_EFFORT))
+        ("model", 'model = "%s"\n' % sess["model"]),
+        ("model_reasoning_effort", 'model_reasoning_effort = "%s"\n' % sess["effort"]))
         if key not in keys]
     if not add:
         return old
@@ -599,7 +625,7 @@ def codex_defaults(old):
     return "".join(new + after)
 
 
-def validate_defaults(text, added):
+def validate_defaults(text, added, models=None):
     """With tomllib (Python 3.11+): the result must parse and carry the values we set."""
     try:
         import tomllib
@@ -609,28 +635,32 @@ def validate_defaults(text, added):
         data = tomllib.loads(text)
     except Exception as exc:
         raise RulesError("the edited config.toml would not parse (%s); nothing written" % exc)
-    for key, want in (("model", DEFAULT_MODEL), ("model_reasoning_effort", DEFAULT_EFFORT)):
+    sess = codex_models(models)["session"]
+    for key, want in (("model", sess["model"]), ("model_reasoning_effort", sess["effort"])):
         if key in added and data.get(key) != want:
             raise RulesError("the edited config.toml would not have top-level %s = %r; nothing "
                              "written" % (key, want))
 
 
-def cmd_codex_defaults(path, dry):
+def cmd_codex_defaults(path, dry, models=None):
+    models = codex_models(models)
     old = load_existing(path)
-    new = codex_defaults(old)
+    new = codex_defaults(old, models)
     if new is not None and new != old:
         _, before, _ = scan_toml(split_lines(old or ""))
-        validate_defaults(new, {k for k in ("model", "model_reasoning_effort") if k not in before})
+        validate_defaults(new, {k for k in ("model", "model_reasoning_effort") if k not in before},
+                          models)
     return finish(path, old, new if new is not None else old, dry, "set defaults in")
 
 
-def profile_text(name):
-    model, effort, why = PROFILES[name]
+def profile_text(name, models=None):
+    model, effort, why = _profiles(codex_models(models))[name]
     return '# Codex profile: %s\nmodel = "%s"\nmodel_reasoning_effort = "%s"\n' % (why, model, effort)
 
 
-def cmd_profiles(codex_dir, dry):
-    todo = [n for n in PROFILES if not os.path.exists(os.path.join(codex_dir, n + ".config.toml"))]
+def cmd_profiles(codex_dir, dry, models=None):
+    models = codex_models(models)
+    todo = [n for n in PROFILE_WHY if not os.path.exists(os.path.join(codex_dir, n + ".config.toml"))]
     if not todo:
         print("unchanged: build and review profiles already exist in %s" % tilde(codex_dir))
         return 0
@@ -638,11 +668,11 @@ def cmd_profiles(codex_dir, dry):
         path = os.path.join(codex_dir, n + ".config.toml")
         if dry:
             print("would create %s:" % tilde(path))
-            sys.stdout.write("".join("  " + ln for ln in profile_text(n).splitlines(True)))
+            sys.stdout.write("".join("  " + ln for ln in profile_text(n, models).splitlines(True)))
         else:
             os.makedirs(codex_dir, exist_ok=True)
             with open(path, "x", encoding="utf-8") as fh:  # never overwrites
-                fh.write(profile_text(n))
+                fh.write(profile_text(n, models))
             print("created %s" % tilde(path))
     return 0
 
@@ -1504,6 +1534,35 @@ def selftest():
                   os.path.join(cd, "review.config.toml")).read())
         rc, out = quiet(lambda: cmd_profiles(cd, False))
         check("profiles idempotent", "unchanged" in out)
+
+        # the names come from [models].codex: a non-default dict flows through every path
+        import copy
+        mm = copy.deepcopy(notes_config.DEFAULTS["models"]["codex"])
+        mm["session"] = {"model": "cx-session", "effort": "high"}
+        mm["builder"] = {"model": "cx-build", "effort": "low"}
+        mm["reviewer_large"] = {"model": "cx-review", "effort": "xhigh"}
+        check("models seam: defaults follow the session role",
+              'model = "cx-session"' in codex_defaults("", mm)
+              and 'model_reasoning_effort = "high"' in codex_defaults("", mm)
+              and "gpt-6.2" not in codex_defaults("", mm))
+        check("models seam: build and review profiles follow builder and reviewer_large",
+              'model = "cx-build"' in profile_text("build", mm)
+              and 'model_reasoning_effort = "low"' in profile_text("build", mm)
+              and 'model = "cx-review"' in profile_text("review", mm)
+              and 'model_reasoning_effort = "xhigh"' in profile_text("review", mm)
+              and "(codex -p build)" in profile_text("build", mm))
+        cd2 = os.path.join(tmp, "codexdir2")
+        quiet(lambda: cmd_profiles(cd2, False, mm))
+        cf2 = os.path.join(tmp, "cfg-models.toml")
+        quiet(lambda: cmd_codex_defaults(cf2, False, mm))
+        check("models seam: cmd_profiles and cmd_codex_defaults write the dict's names",
+              'model = "cx-build"' in open(os.path.join(cd2, "build.config.toml")).read()
+              and 'model = "cx-session"' in open(cf2).read())
+        check("default config is byte-identical to the old literals",
+              PROFILES == {"build": ("gpt-6.2-sol", "medium", "writes the code (codex -p build)"),
+                           "review": ("gpt-6.2-astra", "medium",
+                                      "refutes a change with fresh context (codex -p review)")}
+              and (DEFAULT_MODEL, DEFAULT_EFFORT) == ("gpt-6.2-astra", "medium"))
 
         # no em dash in what we render
         check("no em dash in output", chr(0x2014) not in render(repo, add))
