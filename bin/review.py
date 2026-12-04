@@ -35,6 +35,15 @@ diff text, and models and efforts come from config `[models]`:
            diff's own headers, a binary or rename-only code file): review is never skipped.
 Lines count only non-prose files.
 
+FIX ROUNDS. A `large` PR drops to `small` on a fix round, and the prompt gets a `## Findings to
+check (fix round)` section holding the previous CHANGES verdict, when ALL hold: the newest own
+verdict at another head is CHANGES (a push after an APPROVE stays large); `git diff <that
+head>..<head>` can be measured (both commits present, an ancestor, no binary entry); its non-prose
+lines are under `[review].large_min_lines`; no file in it is risky; and `[review].rereview_downgrade`
+(default true, the kill switch) is not false. The reason line says why it dropped or stayed large;
+meta.json records `fix_round_from`. `post` adds the `Reviewer: tier=... model=... effort=...` line
+from meta.json unless the body already starts with one.
+
 The comment is posted with the token from `[wt].token_command` (the account whose verdicts
 `wt merge` trusts). The test-edit check's extra globs come from `[review].test_globs`.
 
@@ -240,12 +249,22 @@ def pick_tier(files, diff, large_min):
     return "small", "%d changed code lines < %d, no risky path" % (lines, large_min)
 
 
-def reviewer_choice(cfg, files, diff):
-    """(tier, reason, model, effort, agent) for this PR and the running agent."""
+def reviewer_choice(cfg, files, diff, fix=None):
+    """(tier, reason, model, effort, agent, fix_from) for this PR and the running agent.
+
+    `fix` is None, or (prior, repo, num, head) for the fix-round rule (see fix_round_choice);
+    `fix_from` is the previous reviewed head when the tier dropped, else None."""
     agent = cfg["agent"]["kind"]
-    tier, reason = pick_tier(files, diff, cfg["review"]["large_min_lines"])
+    large_min = cfg["review"]["large_min_lines"]
+    tier, reason = pick_tier(files, diff, large_min)
+    fix_from = None
+    if fix:
+        prior, repo, num, head = fix
+        tier, reason, fix_from = fix_round_choice(
+            tier, reason, prior, repo, num, head, large_min,
+            cfg["review"]["rereview_downgrade"])
     m = cfg["models"][agent]["reviewer_" + tier]
-    return tier, reason, m["model"], m["effort"], agent
+    return tier, reason, m["model"], m["effort"], agent, fix_from
 
 
 # ------------------------------------------------------------------ prepare
@@ -314,9 +333,102 @@ def since_last_review(repo, num, prev, head, url, globs):
     return title + out + "\n" + tail
 
 
-def build_prompt(check_output, contract, title, body, repo_path, sha, diff, diff_path):
+def last_own_verdict(comments, login, head):
+    """(verdict, sha, url, body, edited) of the newest verdict comment by `login` at a sha other
+    than `head`, or None. `edited` is wt.comment_edited(): an edited verdict is never trusted. Same selection as last_review_point, which keeps its (sha, url) shape."""
+    found = None
+    for c in comments:
+        if ((c.get("user") or {}).get("login") or "").lower() != login.lower():
+            continue
+        v = wt.parse_verdict(c.get("body"))
+        if v and wt._SHA.match(v[1]) and v[1] != head:
+            found = (v[0], v[1], c.get("html_url"), c.get("body"), wt.comment_edited(c))
+    return found
+
+
+def _range_numstat(repo, num, prev, head):
+    """([(added, deleted, path)], None) for `git diff prev..head`, or (None, why it cannot be
+    measured). A binary entry is unmeasurable."""
+    def have(sha):
+        rc, _ = _git(repo, "cat-file", "-e", sha + "^{commit}")
+        return rc == 0
+
+    if not (have(prev) and have(head)):
+        _git(repo, "fetch", "-q", "origin", "pull/%s/head" % num)
+    if not have(prev) or not have(head):
+        return None, "git does not have both commits locally"
+    rc, _ = _git(repo, "merge-base", "--is-ancestor", prev, head)
+    if rc == 1:
+        return None, "the last reviewed head is not an ancestor of this head"
+    if rc != 0:
+        return None, "git merge-base failed"
+    rc, out = _git(repo, "diff", "--numstat", "--no-renames", "-z", "--no-ext-diff", "--no-color",
+                   "--ignore-submodules=none", "%s..%s" % (prev, head))
+    if rc != 0:
+        return None, "git diff failed"
+    rows = []
+    for rec in out.split("\0"):
+        if not rec:
+            continue
+        parts = rec.split("\t", 2)
+        if len(parts) != 3 or not parts[2]:
+            return None, "unparseable git numstat output"
+        if not (parts[0].isdigit() and parts[1].isdigit()):
+            return None, "%s is binary or has no line counts" % parts[2]
+        rows.append((int(parts[0]), int(parts[1]), parts[2]))
+    return rows, None
+
+
+def fix_round_choice(tier, reason, prior, repo, num, head, large_min, enabled):
+    """(tier, reason, fix_from) after the fix-round rule. THE one place that decides it, for both
+    agents. `tier`/`reason` come from pick_tier on the whole PR; `prior` is last_own_verdict()'s
+    result or None. Only a `large` tier can change: it drops to `small` (fix_from = the previous
+    reviewed head) when every guard in the module docstring holds; any doubt keeps it large."""
+    if tier != "large" or not prior:
+        return tier, reason, None
+    verdict, prev, _url, _body, edited = prior
+
+    def kept(why):
+        return "large", "%s (fix round kept large: %s)" % (reason, why), None
+
+    if not enabled:
+        return kept("[review].rereview_downgrade is false")
+    if edited:
+        return kept("prior verdict was edited")
+    if verdict != wt.CHANGES:
+        return kept("the newest prior verdict is %s, not CHANGES" % verdict)
+    rows, why = _range_numstat(repo, num, prev, head)
+    if rows is None:
+        return kept("cannot measure the range since %s: %s" % (prev[:10], why))
+    for _a, _d, path in rows:
+        risky = risky_reason(path)
+        if risky:
+            return kept("risky path since %s: %s" % (prev[:10], risky))
+    lines = sum(a + d for a, d, path in rows if not is_prose(path))
+    if lines >= large_min:
+        return kept("%d code lines since %s >= %d" % (lines, prev[:10], large_min))
+    return ("small", "fix round: %d code lines since %s < %d, no risky path (was large: %s)"
+            % (lines, prev[:10], large_min, reason), prev)
+
+
+def findings_section(prior):
+    """The `## Findings to check (fix round)` prompt section for a dropped fix round."""
+    _v, prev, url, body, _edited = prior
+    return ("## Findings to check (fix round)\n\n"
+            "This is a fix round at the small tier. The previous verdict is CHANGES, at head %s%s. "
+            "Its text follows verbatim. For each finding, say whether it is fixed (quote the "
+            "code), then check whether the fix broke anything. The full diff is still below, and "
+            "a new blocking defect anywhere in it still means CHANGES.\n\n"
+            "----- previous CHANGES verdict (verbatim) -----\n%s\n----- end of previous verdict "
+            "-----\n" % (prev[:10], (" (" + url + ")") if url else "", (body or "").rstrip("\n")))
+
+
+def build_prompt(check_output, contract, title, body, repo_path, sha, diff, diff_path,
+                 findings=None):
     parts = ["# Review request\n"]
     parts.append("## Edits to tests, fixtures and guards (look at these first)\n\n%s\n" % check_output)
+    if findings:
+        parts.append(findings)
     parts.append("## The review contract\n\n%s\n" % contract.rstrip())
     parts.append("## Your instructions\n\n%s" % INSTRUCTIONS)
     parts.append("## The spec it implements (PR title and body)\n\nTitle: %s\n\n%s\n"
@@ -379,14 +491,17 @@ def cmd_prepare(args, cfg):
         diff_path = os.path.join(d, "diff.patch")
         with open(diff_path, "w", encoding="utf-8") as fh:
             fh.write(diff)
+    prior = last_own_verdict(comments, login, sha)
+    tier, reason, model, effort, agent, fix_from = reviewer_choice(
+        cfg, view.get("files"), diff, fix=(prior, main, num, sha))
     prompt = build_prompt(check_output, contract, view.get("title") or "", view.get("body"),
-                          main, sha, diff, diff_path)
+                          main, sha, diff, diff_path,
+                          findings=findings_section(prior) if fix_from else None)
     prompt_path = os.path.join(d, "prompt.md")
     with open(prompt_path, "w", encoding="utf-8") as fh:
         fh.write(prompt)
-    tier, reason, model, effort, agent = reviewer_choice(cfg, view.get("files"), diff)
     meta = {"owner_repo": orp, "pr": str(num), "head_sha": sha, "prepared_at": _now(),
-            "tier": tier, "model": model, "effort": effort}
+            "tier": tier, "model": model, "effort": effort, "fix_round_from": fix_from}
     with open(os.path.join(d, "meta.json"), "w", encoding="utf-8") as fh:
         json.dump(meta, fh, indent=2)
         fh.write("\n")
@@ -468,6 +583,11 @@ def cmd_post(args, cfg):
     body = strip_body_verdict(raw, args.verdict)
     if not body:
         raise wt.Die(1, "the review body is empty; post the reviewer's findings, not a bare verdict")
+    first = body.split("\n", 1)[0]
+    if (not first.startswith("Reviewer: tier=") and isinstance(meta, dict)
+            and all(isinstance(meta.get(k), str) and meta[k] for k in ("tier", "model", "effort"))):
+        body = "Reviewer: tier=%s model=%s effort=%s\n\n%s" % (
+            meta["tier"], meta["model"], meta["effort"], body)
     comment = "%s\n\n%s\n" % (wt.verdict_line(args.verdict, prepared), body)
     if args.dry_run:
         print("dry run, would post to %s#%s:" % (orp, num))
@@ -911,6 +1031,170 @@ def selftest():
         put("comments.json", [])
         view(sha1)
 
+
+        fix_base_cfg = open(cfgfile).read()
+        # ---- fix round: a large PR drops to small when the fix since the last CHANGES is small
+        home_branch = subprocess.run(["git", "-C", repo, "rev-parse", "--abbrev-ref", "HEAD"],
+                                     check=True, capture_output=True, text=True).stdout.strip()
+        git("checkout", "-q", "--detach", c2)
+
+        def commit_on_c2(files, msg):
+            git("checkout", "-q", "--detach", c2)
+            for rel, content in files.items():
+                path = os.path.join(repo, rel)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "wb") as fh:
+                    fh.write(content if isinstance(content, bytes) else content.encode())
+            git("add", "-A")
+            git("commit", "-q", "-m", msg)
+            return head_sha()
+
+        f_small = commit_on_c2({"bin/fixa.py": "x = 1\n" * 12}, "fix small")
+        f_big = commit_on_c2({"bin/fixb.py": "x = 1\n" * 100}, "fix big")
+        f_risky = commit_on_c2({"hooks/x.py": "x = 1\n"}, "fix risky")
+        f_prose = commit_on_c2({"README.md": "word\n" * 300, "bin/fixc.py": "x = 1\n" * 5},
+                               "fix prose")
+        f_binary = commit_on_c2({"bin/blob.dat": b"\x00\x01\x02\x00"}, "fix binary")
+        f_edge = commit_on_c2({"bin/fixe.py": "x = 1\n" * 79}, "fix edge")
+        git("checkout", "-q", home_branch)
+        big_files = [{"path": "bin/big.py", "additions": 120, "deletions": 0}]
+        big_diff = ("diff --git a/bin/big.py b/bin/big.py\n--- a/bin/big.py\n+++ b/bin/big.py\n"
+                    "@@ -1,1 +1,1 @@\n-a\n+b\n")
+        prior_body = (wt.verdict_line(wt.CHANGES, c2) + "\n\nReviewer: tier=large model=fable "
+                      "effort=medium\n\nFinding A: bin/big.py:3 `y = 1` breaks on empty input.")
+
+        def fix_prepare(head, comments, files=None, diff=None):
+            shutil.rmtree(sdir, ignore_errors=True)
+            put("pr_view.json", {"number": 7, "headRefOid": head, "state": "OPEN",
+                                 "url": "https://github.com/example/proj/pull/7",
+                                 "title": "t", "body": "b", "files": files or big_files})
+            put("diff.patch", diff or big_diff)
+            put("comments.json", comments)
+            rc_, out_, err_ = run("prepare", "7")
+            lines_ = out_.splitlines() or ["(no output, rc=%s) %s" % (rc_, err_)]
+            pt_ = prompt_text() if os.path.exists(os.path.join(sdir, "prompt.md")) else ""
+            mt_ = json.load(open(os.path.join(sdir, "meta.json"))) \
+                if os.path.exists(os.path.join(sdir, "meta.json")) else {}
+            return rc_, lines_, pt_, mt_
+
+        def prior_cm(verdict=wt.CHANGES, sha=None, login="reviewer-bot", cid=1):
+            cm_ = verdict_comment(login, verdict, sha or c2, cid)
+            cm_["html_url"] = prior_url
+            if verdict == wt.CHANGES and login == "reviewer-bot":
+                cm_["body"] = prior_body.replace(wt.verdict_line(wt.CHANGES, c2),
+                                                 wt.verdict_line(verdict, sha or c2))
+            return cm_
+
+        rc, lines, pt, mt = fix_prepare(c4, [])
+        check("fix round: first round (no own verdict) is unchanged, large, no section",
+              lines[0].startswith("reviewer: tier=large ") and "fix round" not in lines[1]
+              and "## Findings to check" not in pt and mt["fix_round_from"] is None, (lines, mt))
+        rc, lines, pt, mt = fix_prepare(f_small, [prior_cm()])
+        check("fix round: a small fix after CHANGES drops large to small",
+              rc == 0 and lines[0] == "reviewer: tier=small model=opus effort=medium (agent=claude)"
+              and lines[1] == ("reason: fix round: 12 code lines since %s < 80, no risky path "
+                               "(was large: 120 changed code lines >= 80)" % c2[:10])
+              and mt["tier"] == "small" and mt["fix_round_from"] == c2, (lines, mt))
+        i_f, i_c = pt.find("## Findings to check (fix round)"), pt.find("## The review contract")
+        i_t = pt.find("## Edits to tests, fixtures and guards")
+        check("fix round: the Findings section follows the test-edit section and holds the prior "
+              "verdict body verbatim and its url",
+              0 <= i_t < i_f < i_c and prior_body in pt[i_f:i_c] and prior_url in pt[i_f:i_c]
+              and "whether it is fixed" in pt[i_f:i_c] and "still means CHANGES" in pt[i_f:i_c], pt[:900])
+        os.environ["SESSION_NOTES_AGENT"] = "codex"
+        try:
+            rc, lines, pt, mt = fix_prepare(f_small, [prior_cm()])
+        finally:
+            del os.environ["SESSION_NOTES_AGENT"]
+        check("fix round: codex gets the same decision, only the model row differs",
+              lines[0] == "reviewer: tier=small model=gpt-6.2-astra effort=medium (agent=codex)"
+              and "fix round: 12 code lines" in lines[1], lines)
+        rc, lines, pt, mt = fix_prepare(f_big, [prior_cm()])
+        check("fix round: 100 code lines since the last head stays large, and says why",
+              lines[0].startswith("reviewer: tier=large ")
+              and "fix round kept large: 100 code lines since %s >= 80" % c2[:10] in lines[1]
+              and "## Findings to check" not in pt and mt["fix_round_from"] is None, (lines, mt))
+        rc, lines, pt, mt = fix_prepare(f_edge, [prior_cm()])
+        check("fix round: 79 lines drops, so 80 is the edge", lines[0].startswith("reviewer: tier=small "),
+              lines)
+        rc, lines, pt, mt = fix_prepare(c3, [prior_cm()])
+        check("fix round: a rewritten history (prev not an ancestor) stays large",
+              lines[0].startswith("reviewer: tier=large ")
+              and "fix round kept large: cannot measure" in lines[1] and "not an ancestor" in lines[1],
+              lines)
+        rc, lines, pt, mt = fix_prepare(f_small, [prior_cm(sha="e" * 40)])
+        check("fix round: a missing prev commit stays large",
+              lines[0].startswith("reviewer: tier=large ") and "does not have both commits" in lines[1]
+              and "## Findings to check" not in pt, lines)
+        rc, lines, pt, mt = fix_prepare(f_risky, [prior_cm()])
+        check("fix round: a risky path in the fix range stays large",
+              lines[0].startswith("reviewer: tier=large ") and "risky path since" in lines[1]
+              and "hooks/x.py" in lines[1], lines)
+        rc, lines, pt, mt = fix_prepare(f_binary, [prior_cm()])
+        check("fix round: a binary entry in the range is unmeasurable, stays large",
+              lines[0].startswith("reviewer: tier=large ") and "binary" in lines[1], lines)
+        rc, lines, pt, mt = fix_prepare(f_small, [prior_cm(verdict=wt.APPROVE)])
+        check("fix round: a push after an APPROVE stays large",
+              lines[0].startswith("reviewer: tier=large ") and "is APPROVE, not CHANGES" in lines[1]
+              and "## Findings to check" not in pt, lines)
+        rc, lines, pt, mt = fix_prepare(f_small, [prior_cm(), prior_cm(wt.APPROVE, c1, cid=2)])
+        check("fix round: the NEWEST prior own verdict decides (APPROVE after CHANGES: large)",
+              lines[0].startswith("reviewer: tier=large "), lines)
+        rc, lines, pt, mt = fix_prepare(f_small, [prior_cm(login="stranger")])
+        check("fix round: another login's CHANGES never counts",
+              lines[0].startswith("reviewer: tier=large ") and "fix round" not in lines[1], lines)
+        rc, lines, pt, mt = fix_prepare(f_prose, [prior_cm()])
+        check("fix round: prose lines in the fix range do not count",
+              lines[0].startswith("reviewer: tier=small ") and "5 code lines since" in lines[1], lines)
+        edited_cm = prior_cm()
+        edited_cm["updated_at"] = "2026-03-01T00:00:00Z"
+        rc, lines, pt, mt = fix_prepare(f_small, [edited_cm])
+        check("fix round: an edited CHANGES verdict keeps large and says why",
+              lines[0].startswith("reviewer: tier=large ")
+              and "fix round kept large: prior verdict was edited" in lines[1]
+              and "## Findings to check" not in pt and mt["fix_round_from"] is None, lines)
+        edited_cm2 = prior_cm(wt.CHANGES, c1, cid=2)
+        edited_cm2["updated_at"] = "2026-03-01T00:00:00Z"
+        rc, lines, pt, mt = fix_prepare(f_small, [prior_cm(), edited_cm2])
+        check("fix round: an edited newest verdict never falls back to an older unedited one",
+              lines[0].startswith("reviewer: tier=large ")
+              and "prior verdict was edited" in lines[1] and mt["fix_round_from"] is None, lines)
+        rc, lines, pt, mt = fix_prepare(f_small, [prior_cm()])
+        check("fix round: an unedited CHANGES verdict still drops (updated_at == created_at)",
+              lines[0].startswith("reviewer: tier=small ") and mt["fix_round_from"] == c2, lines)
+        # a gitlink change under a risky prefix must not be hidden by diff.ignoreSubmodules=all
+        git("checkout", "-q", "--detach", c2)
+        git("update-index", "--add", "--cacheinfo", "160000,%s,hooks/shared" % ("a" * 40))
+        git("commit", "-q", "-m", "fix submodule")
+        f_sub = head_sha()
+        git("checkout", "-q", home_branch)
+        git("config", "diff.ignoreSubmodules", "all")
+        try:
+            rc, lines, pt, mt = fix_prepare(f_sub, [prior_cm()])
+        finally:
+            git("config", "--unset", "diff.ignoreSubmodules")
+        check("fix round: a gitlink change under hooks/ stays large even with "
+              "diff.ignoreSubmodules=all",
+              lines[0].startswith("reviewer: tier=large ") and "risky path since" in lines[1]
+              and "hooks/shared" in lines[1] and mt["fix_round_from"] is None, lines)
+        with open(cfgfile, "w") as fh:
+            fh.write(fix_base_cfg.replace("[review]\n", "[review]\nrereview_downgrade = false\n"))
+        rc, lines, pt, mt = fix_prepare(f_small, [prior_cm()])
+        check("fix round: [review].rereview_downgrade = false keeps large",
+              lines[0].startswith("reviewer: tier=large ") and "rereview_downgrade is false" in lines[1]
+              and "## Findings to check" not in pt and mt["fix_round_from"] is None, lines)
+        with open(cfgfile, "w") as fh:
+            fh.write(fix_base_cfg)
+        small_files = [{"path": "bin/live.py", "additions": 10, "deletions": 2}]
+        rc, lines, pt, mt = fix_prepare(f_small, [prior_cm()], files=small_files,
+                                         diff=big_diff.replace("bin/big.py", "bin/live.py"))
+        check("fix round: a PR that is small anyway is untouched by the rule",
+              lines[0].startswith("reviewer: tier=small ") and "fix round" not in lines[1]
+              and "## Findings to check" not in pt and mt["fix_round_from"] is None, lines)
+        shutil.rmtree(sdir, ignore_errors=True)
+        put("comments.json", [])
+        view(sha1)
+
         # a diff that is not UTF-8 dies with a clear message, not a traceback
         with open(os.path.join(stub, "diff.patch"), "wb") as fh:
             fh.write(b"diff --git a/x b/x\n+caf\xe9\n")
@@ -1178,6 +1462,32 @@ def selftest():
         meta = json.load(open(os.path.join(sdir, "meta.json")))
         check("prepare: meta.json records tier, model and effort",
               (meta["tier"], meta["model"], meta["effort"]) == ("large", "fable", "medium"), meta)
+
+        # ---- post records the reviewer line from meta.json
+        rc, lines, err = prepare_line(code, D(*code))
+        write_body("Fine.\nVERDICT: APPROVE\n")
+        os.path.exists(posted) and os.remove(posted)
+        rc, out, err = run("post", "7", wt.APPROVE, "--body-file", body)
+        txt = open(posted).read() if os.path.exists(posted) else ""
+        check("post: adds the Reviewer line from meta.json right after the verdict line",
+              rc == 0 and txt.split("\n")[0] == wt.verdict_line(wt.APPROVE, sha1)
+              and txt.split("\n")[2] == "Reviewer: tier=small model=opus effort=medium"
+              and "Fine." in txt, (rc, err, txt))
+        write_body("Reviewer: tier=large model=hand effort=high\nFine.\nVERDICT: APPROVE\n")
+        rc, out, err = run("post", "7", wt.APPROVE, "--body-file", body)
+        txt = open(posted).read()
+        check("post: an existing Reviewer line is kept, not duplicated",
+              rc == 0 and txt.count("Reviewer: tier=") == 1 and "model=hand" in txt, txt)
+        rc, out, err = run("post", "7", wt.APPROVE, "--body-file", body, "--dry-run")
+        check("post: --dry-run shows the added line too",
+              "Reviewer: tier=" in out, out)
+        with open(os.path.join(sdir, "meta.json"), "w") as fh:
+            json.dump({"owner_repo": "example/proj", "pr": "7", "head_sha": sha1}, fh)
+        write_body("Fine.\nVERDICT: APPROVE\n")
+        rc, out, err = run("post", "7", wt.APPROVE, "--body-file", body)
+        txt = open(posted).read()
+        check("post: an old meta.json without tier keys still posts, with no Reviewer line",
+              rc == 0 and "Reviewer:" not in txt and "Fine." in txt, (rc, err, txt))
 
         # ---- reviewer tiers: config overrides take effect
         base_cfg = open(cfgfile).read()

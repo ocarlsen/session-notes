@@ -63,10 +63,9 @@ Write the reviewer's reply, verbatim, to a file. Its last line is `VERDICT: APPR
 python3 $SESSION_NOTES/bin/review.py post <PR> <APPROVE|CHANGES> --body-file <file>
 ```
 
-Before posting, make sure the findings section names the tier and model the review ran on (for
-example a first findings line `Reviewer: tier=large model=fable effort=medium`; add it above the
-reviewer's reply if it is missing, but leave the reviewer's own text and its final `VERDICT:` line
-untouched). The comment's first line, `Review verdict: ...`, is written by `post` and never changes.
+`post` adds the first findings line `Reviewer: tier=<t> model=<m> effort=<e>` from the prepare
+step's meta.json (leave the reviewer's own text and its final `VERDICT:` line untouched). The
+comment's first line, `Review verdict: ...`, is written by `post` and never changes.
 Post only the verdict the reviewer returned, never one of your own. `post` refuses when the PR head
 moved since `prepare` (run `prepare` again and review the new head), when `prepare` was never run,
 when the body is empty, or when the body's final line disagrees with the verdict. Add `--dry-run`

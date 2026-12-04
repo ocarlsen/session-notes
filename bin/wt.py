@@ -114,6 +114,11 @@ def verdict_line(verdict, sha):
     return "%s%s %s" % (VERDICT_PREFIX, verdict, sha)
 
 
+def comment_edited(c):
+    """True when a GitHub comment dict was edited after it was posted."""
+    return bool(c.get("created_at") and c.get("updated_at") and c["updated_at"] != c["created_at"])
+
+
 def check_gate(comments, login, head):
     """(ok, message) for the verdict gate. comments: GitHub issue-comment dicts."""
     ordered = sorted(comments, key=lambda c: (c.get("created_at") or "", c.get("id") or 0))
@@ -123,7 +128,7 @@ def check_gate(comments, login, head):
         if not v:
             continue
         if ((c.get("user") or {}).get("login") or "").lower() == login.lower():
-            if c.get("created_at") and c.get("updated_at") and c["updated_at"] != c["created_at"]:
+            if comment_edited(c):
                 return False, ("verdict comment %s was edited after it was posted; an edited "
                                "comment is not trusted, post a fresh verdict comment (and delete "
                                "the edited one)" % (c.get("id") or "?"))
