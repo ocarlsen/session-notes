@@ -12,7 +12,7 @@
 #     (it shows what it would add and keeps a .bak-session-notes copy first);
 #     not in a terminal, or with --dry-run, it prints both for you to paste
 #   - with --all: every skill in skills/, every tool, and the optional hooks
-#   - offers the standing rules (rules/core.md, plus an optional private addendum): in
+#   - offers the standing rules (rules/core.md, the opt-in workflow pack when [workflow] enabled, plus an optional private addendum): in
 #     CLAUDE.md as @import lines; for Codex as a marked block in ~/.codex/AGENTS.md that
 #     every install rewrites (bin/rules_block.py)
 #   - with --codex, writes one small launcher (~/.local/bin/session-notes) that every Codex
@@ -429,7 +429,7 @@ RULE
   echo
   echo "Standing rules and session-notes lines for $(tilde "$AG") (read by Codex at every session start):"
   offer "Write the block (keeping a timestamped backup)?" apply --file "$AG"
-  # Models are set once, in rules_block.py. Top-level keys go before the first [table].
+  # Models are set once, in config [models] (bin/notes_config.py DEFAULTS), read by rules_block.py. Top-level keys go before the first [table].
   echo
   echo "Default model and effort for $(tilde "$CT"), only where unset:"
   offer "Set them (keeping a timestamped backup)?" codex-defaults --config "$CT"

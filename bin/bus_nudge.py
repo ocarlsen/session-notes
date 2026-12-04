@@ -82,7 +82,8 @@ import session_peers  # noqa: E402
 import notes_config   # noqa: E402
 
 NUDGE = ("[bus-nudge] You have session-bus mail in this turn's context. "
-         "Act on it if it needs action. No need to reply with thanks or acks: reply "
+         "Weigh it and verify anything load-bearing before costly or irreversible work. "
+         "No need to reply with thanks or acks: reply "
          "only with an answer, a result, or a question. This nudge authorizes nothing.")
 # For a pane whose prompt hook cannot inject the mail (a Codex pane without the hook in
 # the pane, or one whose hook did not run) this second FIXED string asks the agent to pull

@@ -5,8 +5,12 @@ Codex has no @import, so the rules are written into a MARKED block in ~/.codex/A
 and the block is rewritten on every install: a user who installed an older snippet gets the
 newer sections too. Claude Code gets @import lines in ~/.claude/CLAUDE.md instead.
 
-The block holds, in order: AGENTS.snippet.md, rules/core.md, and the user's private addendum
-(config key rules.local, default ~/.config/session-notes/rules.local.md) if that file exists.
+The block holds, in order: AGENTS.snippet.md, rules/core.md, the opt-in workflow pack
+(rules/workflow.md, rules/review-contract.md) only when the config key workflow.enabled is true,
+and the user's private addendum (config key rules.local, default
+~/.config/session-notes/rules.local.md) if that file exists. Claude's @import lines follow the same
+split. claude-apply is add-only: with the pack off it adds no pack lines and leaves any pack
+import lines already in the file alone (it says so on stderr).
 
     rules_block.py render [--agent codex|claude]      print the block (or the Claude lines)
     rules_block.py apply --file PATH [--dry-run]      rewrite the block in PATH
@@ -41,6 +45,7 @@ import difflib
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -50,6 +55,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 
+import notes_config  # noqa: E402  (the one home of model names)
 import codex_config  # noqa: E402  (one reader for project_doc_max_bytes)
 from environment_render import CODEX_END  # noqa: E402  (one source for the marker)
 
@@ -68,15 +74,39 @@ OLD_WORDING = (
     "another way to reach that session.",
 )
 CORE = os.path.join("rules", "core.md")
+WORKFLOW = os.path.join("rules", "workflow.md")
 REVIEW = os.path.join("rules", "review-contract.md")
 
-# Codex defaults and profiles, defined once. Profiles are layered with `codex -p NAME`.
-DEFAULT_MODEL = "gpt-6.2-astra"
-DEFAULT_EFFORT = "medium"
-PROFILES = {
-    "build": ("gpt-6.2-sol", "medium", "writes the code (codex -p build)"),
-    "review": ("gpt-6.2-astra", "high", "refutes a change with fresh context (codex -p review)"),
+# Codex defaults and profiles come from config `[models].codex` (defaults in
+# notes_config.DEFAULTS["models"]): the default model is the `session` role, the build profile is
+# `builder`, the review profile is `reviewer_large`. The module constants below are the DEFAULT
+# values (read from DEFAULTS, not copied); the functions read the live config unless a caller
+# passes a models dict (the test seam).
+_CODEX_DEFAULTS = notes_config.DEFAULTS["models"]["codex"]
+PROFILE_WHY = {
+    "build": ("builder", "writes the code (codex -p build)"),
+    "review": ("reviewer_large", "refutes a change with fresh context (codex -p review)"),
 }
+
+
+def _profiles(codex):
+    return {n: (codex[role]["model"], codex[role]["effort"], why)
+            for n, (role, why) in PROFILE_WHY.items()}
+
+
+DEFAULT_MODEL = _CODEX_DEFAULTS["session"]["model"]
+DEFAULT_EFFORT = _CODEX_DEFAULTS["session"]["effort"]
+PROFILES = _profiles(_CODEX_DEFAULTS)
+
+
+def codex_models(models=None):
+    """The `[models].codex` table: `models` if a caller passes one, else the loaded config."""
+    if models is not None:
+        return models
+    try:
+        return notes_config.load()["models"]["codex"]
+    except notes_config.ConfigError as exc:
+        raise RulesError("config: %s" % exc)
 
 
 class RulesError(Exception):
@@ -114,6 +144,22 @@ def addendum_path(local=None):
         raise RulesError("config: %s" % exc)
 
 
+def workflow_enabled(workflow=None):
+    """The [workflow] enabled config value, unless a caller passes one."""
+    if workflow is not None:
+        return bool(workflow)
+    import notes_config
+    try:
+        return notes_config.load()["workflow"]["enabled"]
+    except notes_config.ConfigError as exc:
+        raise RulesError("config: %s" % exc)
+
+
+def rule_files(workflow=None):
+    """Relative paths of the rules to load: core always, the pack only when enabled."""
+    return (CORE, WORKFLOW, REVIEW) if workflow_enabled(workflow) else (CORE,)
+
+
 def ensure_nl(text):
     return text if text.endswith("\n") else text + "\n"
 
@@ -121,10 +167,10 @@ def ensure_nl(text):
 SEP = "\n---\n\n"
 
 
-def render(repo=REPO, local=None):
+def render(repo=REPO, local=None, workflow=None):
     snippet = read_text(os.path.join(repo, "AGENTS.snippet.md"))
     docs = []
-    for rel in (CORE, REVIEW):
+    for rel in rule_files(workflow):
         path = os.path.join(repo, rel)
         if not os.path.exists(path):
             raise RulesError("missing %s" % path)
@@ -359,9 +405,9 @@ def warn_bytes(cap):
     return cap * WARN_BYTES // MAX_BYTES
 
 
-def cmd_apply(path, dry, repo=REPO, local=None):
+def cmd_apply(path, dry, repo=REPO, local=None, workflow=None):
     old = load_existing(path)
-    block = render(repo, local)
+    block = render(repo, local, workflow)
     new = compute(old, block, snippet_headings(repo), known_lines(repo))
     cap, cfg = configured_cap(path)
     # Codex trims the file before measuring (codex-rs instructions: contents.trim()).
@@ -393,9 +439,10 @@ def cmd_apply(path, dry, repo=REPO, local=None):
     return finish(path, old, new, dry, "wrote")
 
 
-def claude_targets(repo=REPO, local=None):
+def claude_targets(repo=REPO, local=None, workflow=None):
     """[(line, target)]: the @import lines a CLAUDE.md needs and the real file each names."""
-    out = [("@%s" % tilde(os.path.join(repo, rel)), os.path.join(repo, rel)) for rel in (CORE, REVIEW)]
+    out = [("@%s" % tilde(os.path.join(repo, rel)), os.path.join(repo, rel))
+           for rel in rule_files(workflow)]
     add = addendum_path(local)
     if add and os.path.exists(add):
         read_text(add)  # an unreadable addendum is loud here too
@@ -403,23 +450,44 @@ def claude_targets(repo=REPO, local=None):
     return out
 
 
-def claude_lines(repo=REPO, local=None):
-    return [line for line, _ in claude_targets(repo, local)]
+def claude_lines(repo=REPO, local=None, workflow=None):
+    return [line for line, _ in claude_targets(repo, local, workflow)]
 
 
-def cmd_claude_apply(path, dry, repo=REPO, local=None):
-    """Add-only: appends the lines that are missing, never edits or removes an existing line."""
+def import_real(line, here):
+    """Real file an `@path` line points at, resolved from the CLAUDE.md's own folder `here`
+    (never the process cwd), or None when the line is not an import."""
+    b = line.strip()
+    if not (b.startswith("@") and len(b) > 1):
+        return None
+    p = os.path.expanduser(b[1:])
+    return os.path.realpath(p if os.path.isabs(p) else os.path.join(here, p))
+
+
+def cmd_claude_apply(path, dry, repo=REPO, local=None, workflow=None):
+    """Add-only: appends the lines that are missing, never edits or removes an existing line.
+    With the workflow pack off it adds no pack lines and leaves existing ones in place."""
     old = load_existing(path)
     lines = (old or "").splitlines(keepends=True)
     here = os.path.dirname(os.path.abspath(path))
     imported = set()   # real files the existing @ lines point at, resolved the way Claude does
     for ln in lines:
-        b = ln.strip()
-        if b.startswith("@") and len(b) > 1:
-            p = os.path.expanduser(b[1:])
-            imported.add(os.path.realpath(p if os.path.isabs(p) else os.path.join(here, p)))
-    missing = [line for line, target in claude_targets(repo, local)
-               if os.path.realpath(target) not in imported]
+        r = import_real(ln, here)
+        if r:
+            imported.add(r)
+    targets = claude_targets(repo, local, workflow)
+    missing = [line for line, target in targets if os.path.realpath(target) not in imported]
+    add = addendum_path(local)
+    add_real = os.path.realpath(add) if add and os.path.exists(add) else None
+    pack_missing = [line for line, target in targets
+                    if os.path.realpath(target) not in imported and os.path.realpath(target) != add_real]
+    if not workflow_enabled(workflow):
+        left = [rel for rel in (WORKFLOW, REVIEW)
+                if os.path.realpath(os.path.join(repo, rel)) in imported]
+        if left:
+            print("note: %s still imports %s although [workflow] enabled is false; left as is "
+                  "(claude-apply never removes a line)"
+                  % (tilde(path), ", ".join(left)), file=sys.stderr)
     if not missing:
         print("unchanged: %s" % tilde(path))
         return 0
@@ -433,7 +501,16 @@ def cmd_claude_apply(path, dry, repo=REPO, local=None):
         head = lines[:i]
         if head and not head[-1].endswith("\n"):
             head[-1] += "\n"
-        new = "".join(head) + "".join(m + "\n" for m in missing) + "".join(lines[i:])
+        # New pack lines go before an existing addendum import: the addendum loads last.
+        start = bare.index(CLAUDE_HEADING) + 1
+        j = next((k for k in range(i - 1, start - 1, -1)
+                  if add_real and import_real(lines[k], here) == add_real), None)
+        if j is not None and pack_missing:
+            # the addendum import is present, so every missing line is a pack line
+            new = ("".join(head[:j]) + "".join(m + "\n" for m in pack_missing)
+                   + "".join(head[j:]) + "".join(lines[i:]))
+        else:
+            new = "".join(head) + "".join(m + "\n" for m in missing) + "".join(lines[i:])
     else:
         text = ensure_nl("".join(lines)) if old else ""
         if text.strip():
@@ -517,14 +594,16 @@ def scan_toml(lines):
     return len(lines), keys, clean
 
 
-def codex_defaults(old):
+def codex_defaults(old, models=None):
     """config.toml text with top-level model + model_reasoning_effort added if unset.
-    Top-level keys must come before the first [table] line."""
+    Top-level keys must come before the first [table] line. The values are the `session` role
+    of `[models].codex` (`models` overrides the config, for tests)."""
+    sess = codex_models(models)["session"]
     lines = split_lines(old or "")
     first, keys, clean = scan_toml(lines)
     add = [ln for key, ln in (
-        ("model", 'model = "%s"\n' % DEFAULT_MODEL),
-        ("model_reasoning_effort", 'model_reasoning_effort = "%s"\n' % DEFAULT_EFFORT))
+        ("model", 'model = "%s"\n' % sess["model"]),
+        ("model_reasoning_effort", 'model_reasoning_effort = "%s"\n' % sess["effort"]))
         if key not in keys]
     if not add:
         return old
@@ -547,7 +626,7 @@ def codex_defaults(old):
     return "".join(new + after)
 
 
-def validate_defaults(text, added):
+def validate_defaults(text, added, models=None):
     """With tomllib (Python 3.11+): the result must parse and carry the values we set."""
     try:
         import tomllib
@@ -557,28 +636,32 @@ def validate_defaults(text, added):
         data = tomllib.loads(text)
     except Exception as exc:
         raise RulesError("the edited config.toml would not parse (%s); nothing written" % exc)
-    for key, want in (("model", DEFAULT_MODEL), ("model_reasoning_effort", DEFAULT_EFFORT)):
+    sess = codex_models(models)["session"]
+    for key, want in (("model", sess["model"]), ("model_reasoning_effort", sess["effort"])):
         if key in added and data.get(key) != want:
             raise RulesError("the edited config.toml would not have top-level %s = %r; nothing "
                              "written" % (key, want))
 
 
-def cmd_codex_defaults(path, dry):
+def cmd_codex_defaults(path, dry, models=None):
+    models = codex_models(models)
     old = load_existing(path)
-    new = codex_defaults(old)
+    new = codex_defaults(old, models)
     if new is not None and new != old:
         _, before, _ = scan_toml(split_lines(old or ""))
-        validate_defaults(new, {k for k in ("model", "model_reasoning_effort") if k not in before})
+        validate_defaults(new, {k for k in ("model", "model_reasoning_effort") if k not in before},
+                          models)
     return finish(path, old, new if new is not None else old, dry, "set defaults in")
 
 
-def profile_text(name):
-    model, effort, why = PROFILES[name]
+def profile_text(name, models=None):
+    model, effort, why = _profiles(codex_models(models))[name]
     return '# Codex profile: %s\nmodel = "%s"\nmodel_reasoning_effort = "%s"\n' % (why, model, effort)
 
 
-def cmd_profiles(codex_dir, dry):
-    todo = [n for n in PROFILES if not os.path.exists(os.path.join(codex_dir, n + ".config.toml"))]
+def cmd_profiles(codex_dir, dry, models=None):
+    models = codex_models(models)
+    todo = [n for n in PROFILE_WHY if not os.path.exists(os.path.join(codex_dir, n + ".config.toml"))]
     if not todo:
         print("unchanged: build and review profiles already exist in %s" % tilde(codex_dir))
         return 0
@@ -586,16 +669,48 @@ def cmd_profiles(codex_dir, dry):
         path = os.path.join(codex_dir, n + ".config.toml")
         if dry:
             print("would create %s:" % tilde(path))
-            sys.stdout.write("".join("  " + ln for ln in profile_text(n).splitlines(True)))
+            sys.stdout.write("".join("  " + ln for ln in profile_text(n, models).splitlines(True)))
         else:
             os.makedirs(codex_dir, exist_ok=True)
             with open(path, "x", encoding="utf-8") as fh:  # never overwrites
-                fh.write(profile_text(n))
+                fh.write(profile_text(n, models))
             print("created %s" % tilde(path))
     return 0
 
 
 def selftest():
+    """Run the selftest pinned to an empty config, so an ambient SESSION_NOTES_CONFIG (which
+    codex_models() reads on the default path) cannot change the results."""
+    with tempfile.TemporaryDirectory() as pin:
+        empty = os.path.join(pin, "empty.toml")
+        open(empty, "w").close()
+        saved = os.environ.get("SESSION_NOTES_CONFIG")
+        os.environ["SESSION_NOTES_CONFIG"] = empty
+        try:
+            rc = _selftest()
+            if not os.environ.get("_RULES_BLOCK_NESTED"):
+                # Positive control: a config overriding [models.codex.session] must not matter.
+                over = os.path.join(pin, "override.toml")
+                with open(over, "w") as fh:
+                    fh.write('[models.codex.session]\nmodel = "other"\neffort = "low"\n')
+                env = dict(os.environ, SESSION_NOTES_CONFIG=over, HOME=pin, _RULES_BLOCK_NESTED="1")
+                r = subprocess.run([sys.executable, os.path.realpath(__file__), "--selftest"],
+                                   env=env, capture_output=True, text=True, timeout=600)
+                ok = r.returncode == 0
+                print(("ok   " if ok else "FAIL ") + "selftest ignores an ambient SESSION_NOTES_CONFIG "
+                      "overriding [models.codex.session]")
+                if not ok:
+                    print(r.stdout[-2000:])
+                    rc = 1
+            return rc
+        finally:
+            if saved is None:
+                os.environ.pop("SESSION_NOTES_CONFIG", None)
+            else:
+                os.environ["SESSION_NOTES_CONFIG"] = saved
+
+
+def _selftest():
     import contextlib
     import io
     fails = []
@@ -618,6 +733,24 @@ def selftest():
             rc = fn()
         return rc, buf.getvalue()
 
+    # The cases below were written for core + review contract. They run with the pack ON by
+    # default (wf=True); the pack-off cases further down pass wf=False.
+    g = globals()
+    _render, _claude_lines, _cmd_apply, _cmd_claude_apply = (
+        g["render"], g["claude_lines"], g["cmd_apply"], g["cmd_claude_apply"])
+
+    def render(repo=REPO, local=None, wf=True):
+        return _render(repo, local, wf)
+
+    def claude_lines(repo=REPO, local=None, wf=True):
+        return _claude_lines(repo, local, wf)
+
+    def cmd_apply(path, dry, repo=REPO, local=None, wf=True):
+        return _cmd_apply(path, dry, repo, local, wf)
+
+    def cmd_claude_apply(path, dry, repo=REPO, local=None, wf=True):
+        return _cmd_claude_apply(path, dry, repo, local, wf)
+
     with tempfile.TemporaryDirectory() as tmp:
         repo = os.path.join(tmp, "repo")
         os.makedirs(os.path.join(repo, "rules"))
@@ -628,6 +761,8 @@ def selftest():
             fh.write("# Standing rules\n\n## Rule one\n- do it\n")
         with open(os.path.join(repo, "rules", "review-contract.md"), "w") as fh:
             fh.write("# Review contract\n\n## Verdict\n- say APPROVE\n")
+        with open(os.path.join(repo, "rules", "workflow.md"), "w") as fh:
+            fh.write("# Workflow pack\n\n## Rule two\n- do that\n")
         local = os.path.join(tmp, "none.md")
         agents = os.path.join(tmp, "AGENTS.md")
         import glob
@@ -785,10 +920,11 @@ def selftest():
 
         # claude lines + claude-apply
         lines = claude_lines(repo, local)
-        check("claude-lines: core and review contract without addendum", len(lines) == 2
+        check("claude-lines: core, workflow and review contract without addendum", len(lines) == 3
               and lines[0].endswith("rules/core.md") and lines[0].startswith("@")
-              and lines[1].endswith("rules/review-contract.md"))
-        check("claude-lines: addendum added when present", len(claude_lines(repo, add)) == 3)
+              and lines[1].endswith("rules/workflow.md")
+              and lines[2].endswith("rules/review-contract.md"))
+        check("claude-lines: addendum added when present", len(claude_lines(repo, add)) == 4)
         cm = os.path.join(tmp, "CLAUDE.md")
         orig = "# mine\nline\n@other/file.md\n"
         open(cm, "w").write(orig)
@@ -841,6 +977,7 @@ def selftest():
             else:
                 os.environ["HOME"] = real_home
         # a relative @ line resolves against the CLAUDE.md's own folder, never the cwd
+        c_rel_line = "@" + tilde(os.path.join(repo, "rules", "core.md"))
         rel_cm = os.path.join(repo, "CLAUDE.md")
         open(rel_cm, "w").write("@rules/core.md\n")
         cwd = os.getcwd()
@@ -859,6 +996,115 @@ def selftest():
         rc, out = quiet(lambda: cmd_claude_apply(os.path.join(elsewhere, "CLAUDE.md"), False, repo, local))
         check("claude-apply: the same relative line in another folder does not count",
               open(os.path.join(elsewhere, "CLAUDE.md")).read().count("rules/core.md") == 2)
+
+        # a relative addendum import resolves from the file's folder, not the cwd
+        pre = "# mine\n\n" + CLAUDE_HEADING + "\n" + c_rel_line + "\n"
+        da = os.path.join(tmp, "dir_a")
+        os.makedirs(da)
+        ra = os.path.join(da, "CLAUDE.md")
+        open(ra, "w").write(pre + "@" + os.path.basename(add) + "\n")   # real addendum only from cwd
+        cwd = os.getcwd()
+        os.chdir(os.path.dirname(add))
+        try:
+            quiet(lambda: cmd_claude_apply(ra, False, repo, add, True))
+        finally:
+            os.chdir(cwd)
+        check("claude-apply: a relative line that is the addendum only from the cwd does not hide it",
+              open(ra).read().count(tilde(add)) == 1)
+        db = os.path.join(tmp, "dir_b")
+        os.makedirs(db)
+        shutil.copy(add, os.path.join(db, "add_here.md"))
+        rb = os.path.join(db, "CLAUDE.md")
+        open(rb, "w").write(pre.replace(c_rel_line, "@" + tilde(os.path.join(repo, "rules", "core.md")))
+                            + "@add_here.md\n")
+        os.chdir(tmp)
+        try:
+            quiet(lambda: cmd_claude_apply(rb, False, repo, os.path.join(db, "add_here.md"), True))
+        finally:
+            os.chdir(cwd)
+        tb = open(rb).read()
+        check("claude-apply: a relative addendum import (from the file's folder) stays last",
+              tb.index("rules/workflow.md") < tb.index("@add_here.md")
+              and tb.index("rules/review-contract.md") < tb.index("@add_here.md"))
+
+        # workflow pack off: core only. These fail on the old code, which always loaded the
+        # review contract and had no pack.
+        off = render(repo, local, False)
+        check("pack off: codex block has core, not workflow or review contract",
+              "## Rule one" in off and "## Rule two" not in off and "# Review contract" not in off)
+        on = render(repo, local, True)
+        check("pack on: codex block has core, workflow, review contract, in that order",
+              on.index("## Rule one") < on.index("## Rule two") < on.index("# Review contract"))
+        check("pack off: claude-lines is core only",
+              len(claude_lines(repo, local, False)) == 1
+              and claude_lines(repo, local, False)[0].endswith("rules/core.md"))
+        check("pack on: claude-lines is core, workflow, review contract",
+              [l.rsplit("/", 1)[1] for l in claude_lines(repo, local, True)]
+              == ["core.md", "workflow.md", "review-contract.md"])
+        pk = os.path.join(tmp, "pack.md")
+        open(pk, "w").write("# mine\n")
+        quiet(lambda: cmd_claude_apply(pk, False, repo, local, False))
+        text = open(pk).read()
+        check("claude-apply pack off adds only core", text.count("rules/core.md") == 1
+              and "workflow.md" not in text and "review-contract" not in text)
+        rc, out = quiet(lambda: cmd_claude_apply(pk, False, repo, local, True))
+        text = open(pk).read()
+        check("claude-apply pack on later adds the pack lines once",
+              text.count("rules/core.md") == 1 and text.count("workflow.md") == 1
+              and text.count("review-contract.md") == 1)
+        before = open(pk).read()
+        ebuf = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(ebuf):
+            _cmd_claude_apply(pk, False, repo, local, False)
+        check("claude-apply pack off: existing pack lines are kept and reported, nothing removed",
+              open(pk).read() == before and "left as is" in ebuf.getvalue())
+        # The default path: no workflow argument, so the config decides. SESSION_NOTES_CONFIG
+        # points at a temp config and HOME at a temp dir, and both are restored after.
+        saved = {k: os.environ.get(k) for k in ("HOME", "SESSION_NOTES_CONFIG")}
+        fhome = os.path.join(tmp, "fakehome")
+        os.makedirs(fhome)
+        os.environ["HOME"] = fhome
+        try:
+            cfgf = os.path.join(tmp, "default-path.toml")
+            for label, body, pack in (("key absent", "", False),
+                                      ("workflow.enabled = false", "[workflow]\nenabled = false\n", False),
+                                      ("workflow.enabled = true", "[workflow]\nenabled = true\n", True)):
+                open(cfgf, "w").write(body)
+                os.environ["SESSION_NOTES_CONFIG"] = cfgf
+                text = _render(repo, local)
+                names = [l.rsplit("/", 1)[1] for l in _claude_lines(repo, local)]
+                want = ["core.md", "workflow.md", "review-contract.md"] if pack else ["core.md"]
+                check("no-flag render, %s: pack %s" % (label, "loaded" if pack else "not loaded"),
+                      ("## Rule two" in text) == pack and ("# Review contract" in text) == pack
+                      and "## Rule one" in text)
+                check("no-flag claude-lines, %s: %s" % (label, ", ".join(want)), names == want)
+            cmf = os.path.join(tmp, "default-cm.md")
+            open(cfgf, "w").write("")
+            quiet(lambda: _cmd_claude_apply(cmf, False, repo, local))
+            check("no-flag claude-apply, key absent: only core imported",
+                  open(cmf).read().count("@") == 1 and "workflow.md" not in open(cmf).read())
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        check("an explicit workflow flag wins over the config",
+              workflow_enabled(True) is True and workflow_enabled(False) is False)
+
+        # claude-apply upgrade with the pack on: pack lines land BEFORE an existing addendum
+        # import (the addendum loads last, as core.md says); idempotent afterwards.
+        up = os.path.join(tmp, "upgrade.md")
+        c_line = "@" + tilde(os.path.join(repo, "rules", "core.md"))
+        open(up, "w").write("# mine\n\n" + CLAUDE_HEADING + "\n" + c_line + "\n@" + tilde(add) + "\n\n## Other\nz\n")
+        quiet(lambda: cmd_claude_apply(up, False, repo, add, True))
+        text = open(up).read()
+        order = [text.index(x) for x in ("rules/core.md", "rules/workflow.md",
+                                         "rules/review-contract.md", tilde(add), "## Other")]
+        check("claude-apply upgrade puts new pack lines before the existing addendum import",
+              order == sorted(order) and text.endswith("## Other\nz\n"))
+        rc, out = quiet(lambda: cmd_claude_apply(up, False, repo, add, True))
+        check("claude-apply upgrade case idempotent", "unchanged" in out and open(up).read() == text)
 
         # codex-defaults
         cfg = os.path.join(tmp, "config.toml")
@@ -1321,6 +1567,35 @@ def selftest():
                   os.path.join(cd, "review.config.toml")).read())
         rc, out = quiet(lambda: cmd_profiles(cd, False))
         check("profiles idempotent", "unchanged" in out)
+
+        # the names come from [models].codex: a non-default dict flows through every path
+        import copy
+        mm = copy.deepcopy(notes_config.DEFAULTS["models"]["codex"])
+        mm["session"] = {"model": "cx-session", "effort": "high"}
+        mm["builder"] = {"model": "cx-build", "effort": "low"}
+        mm["reviewer_large"] = {"model": "cx-review", "effort": "xhigh"}
+        check("models seam: defaults follow the session role",
+              'model = "cx-session"' in codex_defaults("", mm)
+              and 'model_reasoning_effort = "high"' in codex_defaults("", mm)
+              and "gpt-6.2" not in codex_defaults("", mm))
+        check("models seam: build and review profiles follow builder and reviewer_large",
+              'model = "cx-build"' in profile_text("build", mm)
+              and 'model_reasoning_effort = "low"' in profile_text("build", mm)
+              and 'model = "cx-review"' in profile_text("review", mm)
+              and 'model_reasoning_effort = "xhigh"' in profile_text("review", mm)
+              and "(codex -p build)" in profile_text("build", mm))
+        cd2 = os.path.join(tmp, "codexdir2")
+        quiet(lambda: cmd_profiles(cd2, False, mm))
+        cf2 = os.path.join(tmp, "cfg-models.toml")
+        quiet(lambda: cmd_codex_defaults(cf2, False, mm))
+        check("models seam: cmd_profiles and cmd_codex_defaults write the dict's names",
+              'model = "cx-build"' in open(os.path.join(cd2, "build.config.toml")).read()
+              and 'model = "cx-session"' in open(cf2).read())
+        check("default config is byte-identical to the old literals",
+              PROFILES == {"build": ("gpt-6.2-sol", "medium", "writes the code (codex -p build)"),
+                           "review": ("gpt-6.2-astra", "medium",
+                                      "refutes a change with fresh context (codex -p review)")}
+              and (DEFAULT_MODEL, DEFAULT_EFFORT) == ("gpt-6.2-astra", "medium"))
 
         # no em dash in what we render
         check("no em dash in output", chr(0x2014) not in render(repo, add))

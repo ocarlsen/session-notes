@@ -21,7 +21,8 @@ Four traps this encodes, each found by measuring real searches:
      registry alone.
 
 Paths come from the config: transcripts under
-<paths.claude_home>/projects, the registry at <paths.state_dir>/session_panes.json.
+<paths.claude_home>/projects, the registry wherever the registry's writer puts it
+(bin/session_lineage.registry_path, never re-derived here).
 Pane detection is bin/session_peers.py's.
 
 Never persist output: transcript content is judgment-only, and a transcript
@@ -43,15 +44,28 @@ BIN = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
 sys.path.insert(0, BIN)
 import notes_config  # noqa: E402
 import session_peers   # noqa: E402
-
-REGISTRY_NAME = "session_panes.json"
+try:
+    import session_lineage  # noqa: E402
+    _LINEAGE_ERROR = None
+except Exception as _e:  # reported by paths(), which exits 2
+    session_lineage = None
+    _LINEAGE_ERROR = _e
 
 
 def paths(cfg=None):
-    """(transcripts_dir, registry_path) from the config."""
+    """(transcripts_dir, registry_path) from the config. The registry path comes from
+    the writer's own resolver; if that cannot be resolved, exit 2 rather than guess."""
     cfg = cfg or notes_config.load()
-    return (os.path.join(cfg["paths"]["claude_home"], "projects"),
-            os.path.join(cfg["paths"]["shared_state_dir"], REGISTRY_NAME))
+    try:
+        if _LINEAGE_ERROR is not None:
+            raise _LINEAGE_ERROR
+        registry = session_lineage.registry_path(cfg)
+    except Exception as e:
+        sys.stderr.write("find_session: cannot resolve the pane registry: %s: %s\n"
+                         % (type(e).__name__, e))
+        raise SystemExit(2)
+    return (os.path.join(cfg["paths"]["claude_home"], "projects"), registry)
+
 
 # Entries that are plumbing rather than conversation. A match inside one of
 # these is never the thing anyone is looking for.
@@ -306,7 +320,11 @@ def selftest():
         os.environ["SESSION_NOTES_CONFIG"] = conf
         transcripts, registry = paths()
         check("paths from config", transcripts == os.path.join(home, "ch", "projects")
-              and registry == os.path.join(home, "st", REGISTRY_NAME))
+              and registry == os.path.join(home, "st", "session_panes.json")
+              and registry == session_lineage.registry_path())
+        if fails:      # never write the fixture to a registry path that is not under the temp home
+            print("%d failed" % len(fails))
+            return 1
 
         proj = os.path.join(transcripts, "-tmp-alpha")
         os.makedirs(proj)

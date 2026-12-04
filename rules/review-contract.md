@@ -44,11 +44,24 @@ them.
 - Small non-blocking nits on the session's own change get a follow-up PR in the same session,
   not a note in a ledger.
 
+## The final feature PR
+A feature branch `feat/<name>` collects PRs that were each reviewed and approved. The final PR
+that merges it into the default branch is reviewed like any other (verdict at the head sha, CI,
+the user's yes), but the reviewer's question is narrower: is the combined diff exactly the
+already-approved sub-PRs plus any conflict fixes? `wt feature-pr` checks each sub-PR's verdict with
+the same gate `wt merge` uses and puts the ones that pass (with their approved head shas) in the PR
+body. Everything else is listed under "NOT verified": sub-PRs that fail the check (no verdict, CHANGES,
+a stale sha; how the PR was merged does not matter, only the verdict at its head sha) and commits no verified sub-PR produced. The reviewer
+checks the lists against the diff and reviews every NOT verified item as new code. A feature branch
+that absorbed unreviewed commits is a CHANGES. The body describes the branch tip named in it; if
+the branch moves, rerun `wt feature-pr` to refresh it.
+
 ## Merging
-Rebase onto the default branch and run the checks BEFORE asking for review, so the approved sha is
-the one that merges. On that APPROVE the session ends its
-reply with a question naming exactly one PR, `merge #N?` (`merge #N in owner/repo?` when the session's folder is not a checkout of the PR's repo), and runs `wt merge` only after the user
-answers yes (or types `merge #N`). A hook records that human prompt as the authorization (30
+Bring the branch up to date with the default branch using `wt sync` (it merges the base and pushes
+without a force-push; a rebase also works) and run the checks BEFORE asking for review, so the
+approved sha is the one that merges. On that APPROVE the session ends its
+reply with a question naming exactly one PR and its repo, `merge #N in owner/repo?`, and runs `wt merge` only after the user
+answers yes (or types `merge #N in owner/repo`); anything after the yes is an instruction the session follows before merging, and a retraction cancels the merge. A hook records that human prompt as the authorization (30
 minutes, that PR, once); an APPROVE alone merges nothing, and a session that merges without the
 user's yes is outside the contract. A failing or pending CI check also blocks `wt merge`. If the default branch moves
 and a rebase is needed after the verdict, the head sha changes and the change needs a fresh

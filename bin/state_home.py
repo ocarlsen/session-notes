@@ -118,6 +118,30 @@ def _codex_cfg(env, codex_dir=None):
     return cfg
 
 
+def _contains(root, path):
+    """True when `path` is `root` or lies under it. On macOS the default filesystem ignores case, so
+    `~/.local/State` and `~/.local/state` are one directory: compare case-folded there (a false
+    positive only refuses a root, never opens one)."""
+    path, root = os.path.realpath(path), os.path.realpath(root)
+    if sys.platform == "darwin":
+        path, root = path.casefold(), root.casefold()
+    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def root_refusal(root, state, shared, grants):
+    """Why `root` may not be a Codex writable root, or None. `state` is the Codex state root (the first
+    managed root); anything else is the live file's directory, so the remedy names the right setting."""
+    fix = ("Move paths.state_home (or paths.state_dir) so the Codex state root is not above it"
+           if root == state else "Move live.path to a folder of its own")
+    if _contains(root, shared):
+        return ("the writable root %s would contain %s, which a sandboxed Codex must not be able to "
+                "write (the bus and pane registry live there). %s" % (root, shared, fix))
+    if grants and _contains(root, grants):
+        return ("the writable root %s would contain %s, where the merge-consent grants are kept; a "
+                "sandboxed Codex must not be able to write them. %s" % (root, grants, fix))
+    return None
+
+
 def roots(codex_dir=None, env=None, assume_default=None):
     """The two Codex writable roots, for the layout the config will resolve to once any legacy
     state_dir is removed (`assume_default`, by default read from the config): <home>/codex, or
@@ -130,12 +154,25 @@ def roots(codex_dir=None, env=None, assume_default=None):
     state = lay["codex"] if assume_default else cfg["paths"]["state_dir"]
     shared = lay["shared"] if assume_default else cfg["paths"]["shared_state_dir"]
     out = [state, os.path.dirname(cfg["live"]["path"])]
+    grants = consent_grant_dir()
     for r in out:
-        if notes_config._under(shared, r):
-            raise StateError("the writable root %s would contain %s, which a sandboxed Codex must "
-                             "not be able to write (the bus and pane registry live there); move "
-                             "live.path out of the state home's root" % (r, shared))
+        why = root_refusal(r, state, shared, grants)
+        if why:
+            raise StateError(why)
     return out
+
+
+def consent_grant_dir():
+    """The directory of the merge-consent grant file (a fixed path under the passwd home, never
+    $HOME), or None when the hook module cannot be imported from this checkout."""
+    hooks = os.path.join(os.path.dirname(HERE), "hooks")
+    if hooks not in sys.path:
+        sys.path.insert(0, hooks)
+    try:
+        import merge_consent
+    except ImportError:
+        return None
+    return os.path.dirname(merge_consent.grants_path())
 
 
 def _config_state_dir(env):
