@@ -213,7 +213,7 @@ def run_check(models, env, opener=None, timeout=TIMEOUT):
             continue
         for mid in sorted(ids):
             who = ", ".join(ids[mid])
-            lookup = strip_suffix(mid)
+            lookup = strip_suffix(mid) if vendor == "anthropic" else mid
             if lookup not in listed:
                 out["findings"].append("MISSING %s: %s is not in %s's model list" % (who, mid, label))
             sib = newer_sibling(lookup, listed)
@@ -223,7 +223,7 @@ def run_check(models, env, opener=None, timeout=TIMEOUT):
 
 
 def render(res):
-    return "\n".join(res["findings"] + res["fyi"] + res["notes"])
+    return "\n".join(res["findings"] + res.get("warnings", []) + res["fyi"] + res["notes"])
 
 
 def models_from_config(env=None):
@@ -303,6 +303,10 @@ def selftest():
     r = run_check(mt(claude={"session": "claude-opus-4-6[1m]"}), keys, op)
     check("a missing suffixed id is reported under the configured id",
           r["findings"] == ["MISSING claude.session: claude-opus-4-6[1m] is not in Anthropic's model list"])
+    op = _fake({O: [data("gpt-6.2-astra")]})
+    r = run_check(mt(codex={"session": "gpt-6.2-astra[x]"}), keys, op)
+    check("a bracketed suffix on a Codex id is not stripped: reported missing",
+          r["findings"] == ["MISSING codex.session: gpt-6.2-astra[x] is not in OpenAI's model list"])
 
     # N2: dashed dates
     check("dashed-date snapshots never give an FYI; a trailing date triple is dropped",
@@ -373,6 +377,7 @@ def selftest():
           and "secret" not in render(r) and "TESTKEY" not in render(r))
     check("a 401 is also a warning row (key rejected); a 500 is only a note",
           r["warnings"] == ["anthropic: key rejected (HTTP 401)"])
+    check("the CLI output shows the key-rejected warning", "anthropic: key rejected (HTTP 401)" in render(r))
     herr5 = urllib.error.HTTPError(A, 500, "x", {}, None)
     r5 = run_check(mt(claude={"session": "claude-opus-4-5"}), keys, _fake({A: [herr5]}))
     check("HTTP 500: note only, no warning", r5["warnings"] == [] and len(r5["notes"]) == 1)
@@ -414,6 +419,8 @@ def selftest():
 
         def log_message(self, *a):
             pass
+    saved_proxy = {k: os.environ.pop(k) for k in list(os.environ)
+                   if k.lower() in ("http_proxy", "https_proxy", "all_proxy", "no_proxy")}
     srv = http.server.HTTPServer(("127.0.0.1", 0), _H)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
@@ -428,6 +435,7 @@ def selftest():
     finally:
         srv.shutdown()
         srv.server_close()
+        os.environ.update(saved_proxy)
 
     # real defaults: shape check only, never a network call
     import tempfile

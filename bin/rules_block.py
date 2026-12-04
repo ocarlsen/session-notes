@@ -681,8 +681,6 @@ def cmd_profiles(codex_dir, dry, models=None):
 def selftest():
     """Run the selftest pinned to an empty config, so an ambient SESSION_NOTES_CONFIG (which
     codex_models() reads on the default path) cannot change the results."""
-    import contextlib
-    import io
     with tempfile.TemporaryDirectory() as pin:
         empty = os.path.join(pin, "empty.toml")
         open(empty, "w").close()

@@ -566,9 +566,11 @@ def _resolve(cfg, base=None, env=None):
     if type(rd) is not bool:
         raise ConfigError("review.rereview_downgrade must be true or false, got %r" % (rd,))
     # The deprecated [review] aliases: a non-empty value is the reviewer_large model.
+    from_alias = {}
     for agent, key in (("claude", "model"), ("codex", "codex_model")):
         if cfg["review"][key]:
             cfg["models"][agent]["reviewer_large"]["model"] = cfg["review"][key]
+            from_alias[(agent, "reviewer_large", "model")] = "review.%s" % key
     for agent, table in cfg["models"].items():
         for role, mt in table.items():
             where = "models.%s.%s" % (agent, role)
@@ -582,8 +584,9 @@ def _resolve(cfg, base=None, env=None):
             # These values are written inside TOML double quotes (Codex config and profiles).
             for k in ("model", "effort"):
                 if any(c in '"\\' or ord(c) < 32 or ord(c) == 127 for c in mt[k]):
-                    raise ConfigError("%s.%s must not contain a double quote, backslash or "
-                                      "control character, got %r" % (where, k, mt[k]))
+                    name = from_alias.get((agent, role, k)) or "%s.%s" % (where, k)
+                    raise ConfigError("%s must not contain a double quote, backslash or "
+                                      "control character, got %r" % (name, mt[k]))
     w["root"] = _abs(w["root"], base) if w["root"].strip() else ""
     w["public_repos"] = [_abs(x, base) for x in w["public_repos"]]
     w["leak_terms"] = _abs(w["leak_terms"], base)
@@ -1230,7 +1233,7 @@ store = "/tmp/beta-store"
                 ('[models.codex.builder]\nmodel = "a\\\\b"\n', "models.codex.builder.model"),
                 ('[models.codex.builder]\nmodel = "a\\tb"\n', "models.codex.builder.model"),
                 ('[models.codex.builder]\neffort = "a\\u0001"\n', "models.codex.builder.effort"),
-                ('[review]\ncodex_model = "a\\\\b"\n', "models.codex.reviewer_large.model")):
+                ('[review]\ncodex_model = "a\\\\b"\n', "review.codex_model")):
             with open(f, "w") as fh:
                 fh.write(body)
             try:
