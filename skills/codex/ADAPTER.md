@@ -13,7 +13,9 @@ unsplittable, so no allow rule matches and Codex prompts. `install.sh --codex` a
 `SESSION_NOTES_AGENT=codex` for every Codex command, so write those calls as plain argv with
 the absolute path, `python3 <absolute checkout>/bin/review.py prepare <PR>`, and no prefix.
 Also run the PR reads as plain argv (`gh pr view|checks|diff ...`) and the repo checks as
-`make -C <absolute checkout> check`, never with `cd` or a variable. The one exception is `codex_save.py commit` (see Writing
+`python3 <absolute checkout>/bin/make_check.py` (takes no arguments; it is allowed without a
+prompt only if the user opted in), never with `cd` or a variable. Do not run `git ls-remote` or
+`git fetch` as a review step: `review.py prepare` does its own fetching. The one exception is `codex_save.py commit` (see Writing
 memory), which sets codex mode itself and must run with exactly its own text. Never run a `bin/` script from the current folder.
 
 ## Two memories, never one

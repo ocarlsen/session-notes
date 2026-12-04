@@ -42,13 +42,19 @@ be an older version without the Codex code. If neither works, stop and say so.
      If the fallback lands on the docs tier for a PR that changes code, tell the user and offer to
      run the review in Claude Code instead.
    - `review.py post` adds the `Reviewer: tier=... model=...` line to the verdict (Step 4 of the shared skill).
+   - After `prepare`, read the reviewer line it prints. If it does not say `(agent=codex)`, stop
+     and report: the Codex shell policy that sets `SESSION_NOTES_AGENT=codex` is missing or not
+     applied. Fix it by rerunning `install.sh --codex` and answering yes to its config step,
+     then start a new Codex session.
    - Run `review.py prepare` as `python3 <absolute checkout>/bin/review.py prepare <PR>`: the path
      the first step printed written out literally, no `$SESSION_NOTES`, no env prefix, no `cd`.
      Codex's allow rules match the exact argv, so any other spelling prompts for approval. Run
      `review.py post` the same way as the other helpers (with `SESSION_NOTES_AGENT=codex` in
      front); it publishes a comment, so it is meant to prompt.
    - Read the PR with plain argv: `gh pr view <PR> ...`, `gh pr checks <PR>`, `gh pr diff <PR>`.
-     Run the repo checks as `make -C <absolute checkout> check`. No `cd`, pipes into the command,
+     Run the repo checks as `python3 <absolute checkout>/bin/make_check.py` (no arguments; it
+     runs `make -C <repo> check` and refuses anything else). Do not run `git ls-remote` or
+     `git fetch`: `review.py prepare` does its own fetching. No `cd`, pipes into the command,
      or variables in front: those make the allow rules miss.
    - If `review.py` fails, stop and report the error. Never patch it, wrap it in a copy, or
      run a modified version from `/tmp` or anywhere else.
