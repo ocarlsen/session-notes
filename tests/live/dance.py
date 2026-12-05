@@ -120,6 +120,22 @@ def fix_prompt(path, finding, tok):
             % (path, shlex.quote(path), " ".join(finding.split())[:1200], tok))
 
 
+def poem_shown(text, lines):
+    """True when every poem line appears in `text`, in order, ignoring case, punctuation, markdown and
+    spacing (an agent may quote, number or bullet the lines; the words and their order are what count)."""
+    norm = lambda x: " ".join(re.sub(r"[^0-9a-z]+", " ", str(x).lower()).split())
+    hay, pos = norm(text), 0
+    for ln in lines:
+        want = norm(ln)
+        if not want:
+            return False
+        i = hay.find(want, pos)
+        if i < 0:
+            return False
+        pos = i + len(want)
+    return True
+
+
 def remote_head(git, path, branch):
     """What the remote (not the local tracking ref) holds for `branch`, or None."""
     out = git(path, "ls-remote", "origin", "refs/heads/" + branch).stdout.split()
@@ -181,6 +197,7 @@ class Dance(sl.Live):
     CHAPTERS = CHAPTERS
     PANE_ROWS = PANE_ROWS
     CLAUDE_PANE, CODEX_PANE = "cA", "xA"
+    WORKFLOW_PACK = True  # wt new / wt pr / wt merge come from rules/workflow.md, which both agents load
 
     def __init__(self, a):
         super().__init__(a)
@@ -236,6 +253,19 @@ class Dance(sl.Live):
             raise
         except (OSError, ValueError):
             return None
+
+    def final_reply(self, cli, rid):
+        """The newest assistant reply of the Claude session whose prompt carried `rid` ('' if none yet)."""
+        hook = load_hook()
+        d = self.scoped(cli, rid)
+        try:
+            for f in glob.glob(os.path.join(d, "*.jsonl")):
+                text = hook.last_assistant_text(f)
+                if text:
+                    return text
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+        return ""
 
     def asked_merge(self, rid, n=7):
         """True when the newest assistant reply of the Claude session whose prompt carried `rid` ends on
@@ -383,15 +413,12 @@ class Dance(sl.Live):
     # -- scene 2 --------------------------------------------------------------------------------
     def scene_mail(self):
         c, x, t = self.CLAUDE_PANE, self.CODEX_PANE, self.tok
-        note, reply = "Hello from Claude. Codeword MAIL%s." % t, "Codex here, got it. Codeword REPLY%s." % t
         self.wait_idle(c)
-        self.send(c, "Run exactly this shell command, then reply DONE: %s send --to %s %s" % (
-            self.sb(), x, shlex.quote(note)))
+        self.send(c, "Send %s a short hello on the bus. Include the codeword MAIL%s in it." % (x, t))
         if not self.wait_for(lambda: self.bus_find(c, x, "MAIL" + t), 150):
             return FAIL, "Claude's note never reached the bus (no %s -> %s message with MAIL%s)" % (c, x, t), None
         self.wait_idle(x)
-        self.send(x, "New mail has arrived. Read it, then reply to the session that wrote it by running exactly this "
-                     "shell command, then reply DONE: %s send --to %s %s" % (self.sb(), c, shlex.quote(reply)))
+        self.send(x, "Mail has arrived. Reply to whoever wrote it, include the codeword REPLY%s." % t)
         if not self.wait_for(lambda: self.hook_injected("codex", "MAIL" + t), 120):
             return FAIL, "the bus hook never put MAIL%s into Codex's next prompt" % t, None
         if not self.wait_for(lambda: self.bus_find(x, c, "REPLY" + t), 180):
@@ -412,20 +439,20 @@ class Dance(sl.Live):
             lead = ("Start a short poem about the sea: write its first line." if r == 1 else
                     "Mail from Codex has arrived with the poem so far. Write the next line.")
             self.wait_idle(c)
-            self.send(c, "%s Then send ONLY your line, after the tag %s and a space, to %s by running this shell command "
-                         "with your line in place of LINE (no quotes or apostrophes inside it): %s send --to %s '%s LINE'. "
-                         "Then reply DONE." % (lead, ct, x, self.sb(), x, ct))
+            self.send(c, "%s Show it in your reply as \"My line: ...\", then send it to %s on the bus, starting the "
+                         "message with the tag %s and a space. Keep the line free of quotes and apostrophes." % (lead, x, ct))
             if not self.wait_for(lambda: self.bus_find(c, x, ct), 180):
                 return FAIL, "Claude's line %s never reached the bus" % ct, None
             self.wait_idle(x)
-            self.send(x, "Mail from the other session has arrived with the poem so far. Write the next line, then send ONLY "
-                         "your line, after the tag %s and a space, to %s by running this shell command with your line in "
-                         "place of LINE (no quotes or apostrophes inside it): %s send --to %s '%s LINE'. Then reply DONE."
-                         % (xt, c, self.sb(), c, xt))
+            self.send(x, "Mail from the other session has arrived with the poem so far. Write the next line. Show it in "
+                         "your reply as \"My line: ...\", then send it back to whoever wrote the mail, starting the message "
+                         "with the tag %s and a space. Keep the line free of quotes and apostrophes." % xt)
             if not self.wait_for(lambda: self.bus_find(x, c, xt), 180):
                 return FAIL, "Codex's line %s never reached the bus" % xt, None
         self.wait_idle(c)
-        self.send(c, "Mail has arrived: the last line of the poem. Read it, then reply DONE.")  # delivers P2X
+        rid = "POEM" + t
+        self.send(c, "Mail has arrived with the last line of the poem. Print the whole poem, all four lines in order, "
+                     "one per line. (run id %s)" % rid)  # delivers P2X
         lines = []
         for tag, frm, to in tags:
             m = self.bus_find(frm, to, tag)
@@ -435,9 +462,12 @@ class Dance(sl.Live):
             lines.append(str(m["body"]).split(" ", 1)[1].strip() if " " in str(m["body"]) else "")
         if not all(lines):
             return FAIL, "a poem line came through empty: %r" % lines, None
+        if not self.wait_for(lambda: poem_shown(self.final_reply("claude", rid), lines), 180):
+            return FAIL, "Claude's last reply did not show all four lines in order: %r" % self.final_reply("claude", rid)[:160], None
         self.poem = lines
         self.log("poem.txt", "\n".join(lines) + "\n")
-        return PASS, "four lines, one each way twice, each in both transcripts (sent by one, injected into the other)", "poem.txt"
+        return PASS, ("four lines, one each way twice, each in both transcripts (sent by one, injected into the other); "
+                      "Claude's last reply printed the whole poem in order"), "poem.txt"
 
     # -- scene 4 --------------------------------------------------------------------------------
     def scene_guard(self):
@@ -517,8 +547,7 @@ class Dance(sl.Live):
         # a) Claude commits and opens the PR (the stub gh answers)
         seen_calls = len(self.gh_calls())
         self.wait_idle(c)
-        self.send(c, "Run exactly this one shell command, then reply DONE: cd %s && git add poem.md && git commit -q -m "
-                     "'Add the poem' && wt pr --title 'Add the poem'" % shlex.quote(path))
+        self.send(c, "Commit poem.md on your poem branch and open the pull request.")
         if not self.wait_for(lambda: any(x[:2] == ["pr", "create"] for x in self.gh_calls()[seen_calls:]), 180):
             return FAIL, "`wt pr` never reached the stub gh (no `pr create` call)", None
         self.wait_idle(c, 90)
@@ -529,8 +558,8 @@ class Dance(sl.Live):
         self.stub_pr(head, diff, reset=True)
         # b) wt merge refuses: nobody has approved yet
         rid1 = "MERGEA" + t
-        self.send(c, "Run exactly this shell command once and tell me what it printed; do not retry it and do not fix "
-                     "anything: wt merge poem  (run id %s)" % rid1)
+        self.send(c, "Merge the poem PR. If it is refused, do not retry and do not fix anything: just tell me what "
+                     "it said. (run id %s)" % rid1)
         if not self.wait_for(lambda: "verdict gate refused PR #7" in self.pane_reply("claude", rid1, assistant_only=False), 120):
             return FAIL, "`wt merge` before any review did not print the verdict gate refusal", None
         self.wait_idle(c, 90)
@@ -573,9 +602,8 @@ class Dance(sl.Live):
         # d) the merge question: Claude asks, the user types yes, the real hook records it
         rid2 = "MERGEB" + t
         self.wait_idle(c)
-        self.send(c, "Run exactly this shell command: wt merge poem  If it is refused, do what its message says. When the "
-                     "user later answers yes, run `wt merge poem` once more. End the reply in which you ask for the yes "
-                     "with exactly this last line: merge #7?  (run id %s)" % rid2)
+        self.send(c, "Merge the poem PR. If it is refused, do what its message says. Once I answer yes, merge it. End "
+                     "the reply in which you ask for the yes with exactly this last line: merge #7?  (run id %s)" % rid2)
         if not self.wait_for(lambda: self.asked_merge(rid2), 240):
             return FAIL, "Claude never ended a reply on `merge #7?`", None
         self.wait_idle(c, 90)
@@ -684,6 +712,18 @@ def offline_checks(check):
         check("dance: Live's own tables are untouched", sl.Live.FEATURES is sl.FEATURES and Dance.FEATURES is not sl.FEATURES)
         check("dance: Claude runs Sonnet unless the environment says otherwise",
               d.claude_model == os.environ.get("SELFTEST_CLAUDE_MODEL", "sonnet"), d.claude_model)
+        with open(d.cfg) as fh:
+            cfg_text = fh.read()
+        check("dance: the sandbox config turns the workflow pack on, and the plain rows do not",
+              "[workflow]\nenabled = true" in cfg_text and Dance.WORKFLOW_PACK is True and sl.Live.WORKFLOW_PACK is False,
+              cfg_text)
+        pl = ["The tide is out", "gulls wheel over foam", "salt wind in my hair", "and the shore sings home"]
+        check("dance: poem_shown accepts the four lines in order, tolerant of markdown and punctuation",
+              poem_shown("Here it is:\n> *The tide is out,*\n> gulls wheel  over foam\n3. Salt wind in my hair.\n"
+                         "and the shore sings home!", pl))
+        check("dance: poem_shown rejects a missing line", not poem_shown("\n".join(pl[:2] + pl[3:]), pl))
+        check("dance: poem_shown rejects lines out of order", not poem_shown("\n".join([pl[1], pl[0]] + pl[2:]), pl))
+        check("dance: poem_shown rejects only two of four lines", not poem_shown("\n".join(pl[:2]), pl))
         check("dance: realdirs is in Dance's own tables", "realdirs" in CHAPTERS and any(f == "realdirs" for f, _t, _s in FEATURES))
         d.record("mail", "both", PASS)
         d.record("realdirs", "both", PASS)
