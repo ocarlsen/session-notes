@@ -1568,9 +1568,10 @@ def selftest():
             check(len(blind) == 1 and blind[0][0].endswith("RESUME.md"),
                   "codex boot: an unreadable file is a blind read, not size 0 silently")
             cfg["agent"] = {"kind": "codex"}  # no codex_boot_bytes: the notes_config default
-            _write(os.path.join(g, "MEMORY.md"), "g" * 10800)
-            check(codex_boot_findings(cfg)[0].startswith("CODEX BOOT global: 10900 of %d"
-                  % notes_config.DEFAULTS["agent"]["codex_boot_bytes"]),
+            dcap = notes_config.DEFAULTS["agent"]["codex_boot_bytes"]
+            _write(os.path.join(g, "MEMORY.md"), "g" * (dcap * 9 // 10 - 100))  # 100 RESUME bytes on top: just >= 90%
+            check(codex_boot_findings(cfg)[0].startswith("CODEX BOOT global: %d of %d"
+                  % (dcap * 9 // 10, dcap)),
                   "codex boot: the cap's default lives in notes_config only")
             cfg["agent"] = {"kind": "claude", "codex_boot_bytes": 1000}
             cap = _Capture()

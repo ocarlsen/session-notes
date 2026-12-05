@@ -17,23 +17,24 @@ what is left of the budget after those files. The stores come from
 notes_config.stores_for(cwd) in codex mode: a configured scope that holds cwd, else the cwd's git root. Nothing under ~/.claude is ever read; the live
 file sits outside both agent homes (see bin/live.py).
 
-Budget. Codex spills hook output over ~2,500 tokens (configurable per handler with
-additionalContextLimit) to a temp file and shows the model only a head-and-tail
+Budget. Codex spills hook output over its additionalContextLimit (configurable per handler) to a temp file and shows the model only a head-and-tail
 preview. A silent spill would hide the middle of the index, so the hook caps itself at
 agent.codex_boot_bytes: a file that does not fit is replaced by one line naming its
 path and size, telling the model to read it. A RESUME.md is the exception: it is cut to fit,
 oldest units (topmost; headings and comments stay) first, with a "(N older lines not shown;
 read <path>)" marker, and only dropped when no unit of its body would survive. A RESUME that
 uses >= RESUME_WARN_FRACTION of its room is flagged warn=True in plan_context's entries.
-install.sh sets additionalContextLimit
-above that cap.
+install.sh registers an
+additionalContextLimit derived from that cap (tokens = ceil(chars / 3),
+codex_hooks.context_tokens), so a changed codex_boot_bytes needs a re-run of
+`install.sh --codex` to update the registered limit.
 
 Silent when there is nothing to load (the start-empty case), and never fails the
 session: any error exits 0 with no output and leaves a trace in <state_dir>/errors/.
 
 Install: `install.sh --codex` registers it in hooks.json through the launcher it writes,
 as `SESSION_NOTES_AGENT=codex <launcher> hook codex_session_start` (SessionStart, matcher
-startup|resume|compact, additionalContextLimit 4000).
+startup|resume|compact, additionalContextLimit derived from agent.codex_boot_bytes).
 """
 import json
 import os
@@ -702,6 +703,33 @@ def selftest():
               and got[999][3] is True)
         check("RESUME_WARN_FRACTION is 0.9 and resume_near_cliff reads it",
               RESUME_WARN_FRACTION == 0.9 and resume_near_cliff(90, 100) and not resume_near_cliff(89, 100))
+    # The default cap: a project RESUME at its own 12,000-char budget loads whole beside typical
+    # global and project MEMORY files and a global RESUME (the pack is no longer what binds).
+    with tempfile.TemporaryDirectory() as d:
+        d = os.path.realpath(d)
+        cf = os.path.join(d, "c.toml")
+        with open(cf, "w") as fh:
+            fh.write('[paths]\nclaude_home = "%s/claude"\nstate_dir = "%s/state"\n'
+                     '[live]\npath = "%s/live/l.md"\n[agent]\ncodex_home = "%s/codex"\n' % (d, d, d, d))
+        dc = notes_config.load(cf)
+        drepo = os.path.join(d, "repo")
+        os.makedirs(drepo)
+        subprocess.run(["git", "init", "-q", drepo], check=True)
+        gg = dc["paths"]["global_store"]
+        gp = notes_config.codex_project_store(drepo, dc["agent"]["codex_home"])
+        assert os.path.realpath(gg).startswith(d) and os.path.realpath(gp).startswith(d)
+        os.makedirs(gg)
+        os.makedirs(gp)
+        resume_budget = dc["budgets"]["resume_bytes"]
+        for store, name, size in ((gg, "MEMORY.md", 6000), (gg, "RESUME.md", 2500),
+                                  (gp, "MEMORY.md", 1500), (gp, "RESUME.md", resume_budget - 100)):
+            with open(os.path.join(store, name), "w") as fh:
+                fh.write(("- %s line\n" % name) * (size // (len(name) + 8)))
+        _t, dents = plan_context(drepo, dc)
+        pres = [e for e in dents if e["path"] == os.path.join(gp, "RESUME.md")][0]
+        check("default cap: a project RESUME near its 12,000 budget loads whole beside typical MEMORY files",
+              dc["agent"]["codex_boot_bytes"] >= 2 * resume_budget and pres["status"] == "loaded"
+              and all(e["status"] == "loaded" for e in dents if e["path"].startswith((gg, gp))))
     # Two stores (issue #124 review): a truncated global RESUME must not starve the project files
     with tempfile.TemporaryDirectory() as d:
         d = os.path.realpath(d)

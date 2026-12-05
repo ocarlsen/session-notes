@@ -81,10 +81,13 @@ DEFAULTS = {
         # live under <codex_home>/session-notes/.
         "codex_home": "~/.codex",
         # Most characters the Codex SessionStart hook injects. Codex spills hook
-        # output over its additionalContextLimit (install.sh sets 4000 tokens) to a
-        # file with only a preview, so the hook caps itself below that and names
-        # any file that does not fit instead of letting the middle vanish.
-        "codex_boot_bytes": 12000,
+        # output over its additionalContextLimit to a file with only a preview, so
+        # the hook caps itself below that and names any file that does not fit
+        # instead of letting the middle vanish. The limit install.sh registers is
+        # derived from this number (codex_hooks.context_tokens), so this is its one
+        # home. 24000 leaves a full 12000-char RESUME room beside the global and
+        # project MEMORY files.
+        "codex_boot_bytes": 24000,
     },
     "paths": {
         # Where Claude Code itself lives (transcripts under projects/).

@@ -60,14 +60,30 @@ import subprocess
 import sys
 import tempfile
 
+BIN = os.path.dirname(os.path.realpath(__file__))
+if BIN not in sys.path:
+    sys.path.insert(0, BIN)
+import notes_config  # noqa: E402
+
 # The Codex SessionStart handler for the shared GLOBAL store (hooks/codex_global_start.py) asks
 # Codex for this many tokens of additionalContext, so the full index and the global RESUME load
-# with no spill. The hook caps its own output at GLOBAL_BOOT_BYTES (tokens x 3, the ratio the
-# project handler's 4000 tokens / 12000 chars already uses). One home for the number: the
-# registration below, the hook and boot_budget.py all read it here.
+# with no spill. The hook caps its own output at GLOBAL_BOOT_BYTES (tokens x BYTES_PER_TOKEN).
+# One home for the number: the registration below, the hook and boot_budget.py all read it here.
 GLOBAL_CONTEXT_TOKENS = 30000
 BYTES_PER_TOKEN = 3
 GLOBAL_BOOT_BYTES = GLOBAL_CONTEXT_TOKENS * BYTES_PER_TOKEN
+
+
+def context_tokens(boot_bytes):
+    """The additionalContextLimit (tokens) for a handler whose output is capped at `boot_bytes`
+    characters: ceil(chars / BYTES_PER_TOKEN)."""
+    return -(-int(boot_bytes) // BYTES_PER_TOKEN)
+
+
+def configured_boot_bytes():
+    """agent.codex_boot_bytes from the config (raises notes_config.ConfigError when it is bad;
+    the default lives only in notes_config.DEFAULTS)."""
+    return notes_config.load()["agent"]["codex_boot_bytes"]
 
 OWNED = ("codex_session_start.py", "codex_global_start.py", "launch_warning.py", "time_sense.py", "session_bus_hook.py",
          "session_pane_registry.py", "em_dash_guard.py", "checkout_guard.py", "merge_consent.py")
@@ -121,15 +137,19 @@ def _cmd(launcher, name):
     return "%s %s hook %s" % (PREFIX, shlex.quote(launcher), name[:-3] if name.endswith(".py") else name)
 
 
-def desired(launcher):
-    """{event: [group, ...]} this repo registers."""
+def desired(launcher, boot_bytes=None):
+    """{event: [group, ...]} this repo registers. The project SessionStart handler's
+    additionalContextLimit is derived from `boot_bytes` (default: the configured
+    agent.codex_boot_bytes)."""
+    if boot_bytes is None:
+        boot_bytes = configured_boot_bytes()
     def h(name, **extra):
         return dict({"type": "command", "command": _cmd(launcher, name)}, **extra)
     return {
         "SessionStart": [
             {"matcher": "startup|resume|compact",
              "hooks": [h("codex_session_start.py", statusMessage="Loading session notes",
-                         timeout=10, additionalContextLimit=4000)]},
+                         timeout=10, additionalContextLimit=context_tokens(boot_bytes))]},
             # the shared GLOBAL store, a second handler with its own explicit limit (silent while
             # [global] shared is off, so hooks.json does not depend on the config)
             {"matcher": "startup|resume|compact",
@@ -306,12 +326,12 @@ def validate(existing):
                     raise ValueError("a handler under hooks.%s is not an object" % event)
 
 
-def merge(existing, launcher):
+def merge(existing, launcher, boot_bytes=None):
     """The hooks.json dict after a refresh. `existing` is not modified."""
     validate(existing)
     out = json.loads(json.dumps(existing))
     hooks = out.setdefault("hooks", {})
-    want = desired(launcher)
+    want = desired(launcher, boot_bytes)
     for event in list(hooks):
         groups = hooks[event]
         slot = None
@@ -394,7 +414,7 @@ def render(data):
     return json.dumps(data, indent=2) + "\n"
 
 
-def refresh(path, launcher, dry_run=False):
+def refresh(path, launcher, dry_run=False, boot_bytes=None):
     """Merge into `path`. Returns (changed, diff_text). Writes unless dry_run, keeping a
     .bak-session-notes copy of an existing file. A symlink is written through (its target
     is replaced) and the file keeps its mode."""
@@ -407,7 +427,7 @@ def refresh(path, launcher, dry_run=False):
             existing = json.loads(text)
             if not isinstance(existing, dict):
                 raise ValueError("top level is not an object")
-    new = render(merge(existing, launcher))
+    new = render(merge(existing, launcher, boot_bytes))
     if text.strip() and json.loads(new) == existing:
         return False, ""
     diff = "".join(difflib.unified_diff(text.splitlines(True), new.splitlines(True),
@@ -603,7 +623,33 @@ def selftest():
             "hooks": [{"type": "command",
                        "command": "SESSION_NOTES_AGENT=codex /opt/bin/session-notes hook codex_session_start",
                        "statusMessage": "Loading session notes", "timeout": 10,
-                       "additionalContextLimit": 4000}]})
+                       "additionalContextLimit": context_tokens(
+                           notes_config.DEFAULTS["agent"]["codex_boot_bytes"])}]})
+        # the project handler's limit is derived from codex_boot_bytes (one source: notes_config)
+        def proj_limit(data):
+            return next(x["additionalContextLimit"] for g in data["hooks"]["SessionStart"]
+                        for x in g["hooks"] if x["command"].endswith("hook codex_session_start"))
+        default_bytes = notes_config.DEFAULTS["agent"]["codex_boot_bytes"]
+        check("derived: the fresh limit is ceil(default codex_boot_bytes / 3) tokens",
+              proj_limit(d) == context_tokens(default_bytes) == -(-default_bytes // BYTES_PER_TOKEN))
+        check("derived: a non-default codex_boot_bytes gives a matching limit",
+              context_tokens(30000) == 10000 and context_tokens(30001) == 10001
+              and proj_limit({"hooks": desired(launcher, 9000)}) == 3000
+              and proj_limit({"hooks": desired(launcher, 9001)}) == 3001)
+        # a stale limit on OUR entry is updated; a foreign entry (even one with a limit) is not
+        stale_foreign = {"type": "command", "command": "/usr/local/bin/other-start", "additionalContextLimit": 4000}
+        stale = json.loads(json.dumps(d))
+        for g in stale["hooks"]["SessionStart"]:
+            for x in g["hooks"]:
+                if x["command"].endswith("hook codex_session_start"):
+                    x["additionalContextLimit"] = 4000
+        stale["hooks"]["SessionStart"].append({"hooks": [stale_foreign]})
+        merged = merge(stale, launcher)
+        check("stale: our old 4000 limit is updated on re-merge, the foreign entry untouched",
+              proj_limit(merged) == context_tokens(default_bytes)
+              and stale_foreign in [x for g in merged["hooks"]["SessionStart"] for x in g["hooks"]])
+        check("stale: merge with an explicit boot_bytes follows it",
+              proj_limit(merge(stale, launcher, 6000)) == 2000)
         check("fresh: prompt hooks", [c.rsplit(" ", 1)[1] for c in cmds(d, "UserPromptSubmit")]
               == ["time_sense", "session_bus_hook", "merge_consent"])
         check("fresh: stop hooks", [c.rsplit(" ", 1)[1] for c in cmds(d, "Stop")]
@@ -1046,6 +1092,7 @@ def selftest():
         os.makedirs(os.path.join(irepo, "bin"))
         shutil.copy(os.path.join(repo_root, "install.sh"), irepo)
         shutil.copy(os.path.join(repo_root, "bin", "codex_hooks.py"), os.path.join(irepo, "bin"))
+        shutil.copy(os.path.join(repo_root, "bin", "notes_config.py"), os.path.join(irepo, "bin"))
         git(irepo, "init", "-q", "-b", "main")
         git(irepo, "add", "-A")
         git(irepo, "commit", "-q", "-m", "init")
