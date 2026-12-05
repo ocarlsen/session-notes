@@ -3,8 +3,8 @@
 
 A Claude Code session (left pane) and a Codex session (right pane) work together in the selftest
 sandbox, one scene per step: boot, mail over the bus, a poem one line each, the checkout guard,
-a build / review / merge across the two CLIs, shared live notes, separate memories, and a replay
-of the bus log. It sits next to the proof film:
+a build / review / merge across the two CLIs, shared live notes, separate memories, a replay
+of the bus log, and the one-command uninstall. It sits next to the proof film:
 
     python3 tests/live/selftest_live.py --watch --scenario dance [--pace X] [--step] [--keep] ...
     make dance-watch ARGS="--pace 2"
@@ -63,6 +63,7 @@ FEATURES = [
     ("news", "scene 6: the merge reaches the other side", "cli"),
     ("memory", "scene 7: separate memories, both clean", "cli"),
     ("replay", "scene 8: the bus log, replayed", "cli"),
+    ("uninstall", "scene 9: uninstall, one command for both agents", "cli"),
     ("realdirs", "real dirs untouched", "both"),
 ]
 CHAPTERS = {
@@ -75,6 +76,7 @@ CHAPTERS = {
     "news": "Everyone hears about it",
     "memory": "Separate memories",
     "replay": "The whole story, replayed",
+    "uninstall": "One command takes it all back",
     "realdirs": sl.CHAPTERS["realdirs"],
 }
 PANE_ROWS = ()
@@ -103,6 +105,98 @@ sys.exit(m.main(sys.argv[1:]))
 """
 MARKER_MD = ("---\nname: Marker\ndescription: the selftest marker word\nmetadata:\n  type: reference\n---\n\n"
              "The selftest marker word is in the index line.\n")
+
+
+def tree_digest(paths):
+    """One sha256 over every file under `paths` (relative names, symlink targets, bytes). A path that
+    is absent counts as such, so a store that appears or vanishes changes the digest."""
+    import hashlib
+    h = hashlib.sha256()
+    for root in sorted(paths):
+        if not os.path.lexists(root):
+            h.update(("absent %s\n" % root).encode())
+            continue
+        for dp, dn, fn in sorted(os.walk(root)):
+            dn.sort()
+            for name in sorted(dn + fn):
+                p = os.path.join(dp, name)
+                h.update(("%s\n" % os.path.relpath(p, os.path.dirname(root))).encode())
+                if os.path.islink(p):
+                    h.update(("-> %s\n" % os.readlink(p)).encode())
+                elif os.path.isfile(p):
+                    with open(p, "rb") as fh:
+                        h.update(fh.read())
+    return h.hexdigest()
+
+
+def links_into(repo, *dirs):
+    """Every symlink directly under `dirs` whose target is inside `repo` (what install.sh linked)."""
+    out = []
+    for d in dirs:
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for n in names:
+            p = os.path.join(d, n)
+            if os.path.islink(p) and os.readlink(p).startswith(repo.rstrip("/") + "/"):
+                out.append(p)
+    return out
+
+
+def descendants(pid):
+    """pid and every process below it (pgrep -P, recursively)."""
+    out, todo = [], [pid]
+    while todo:
+        p = todo.pop()
+        out.append(p)
+        r = subprocess.run(["pgrep", "-P", str(p)], capture_output=True, text=True)
+        todo += [int(x) for x in r.stdout.split()]
+    return out
+
+
+def procs_gone(pids, timeout, step=0.25):
+    """Wait up to `timeout` seconds for every pid to be gone. -> the pids still alive (empty = all gone)."""
+    end = time.time() + timeout
+    alive = list(pids)
+    while True:
+        alive = [p for p in alive if _alive(p)]
+        if not alive or time.time() >= end:
+            return alive
+        time.sleep(step)
+
+
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def uninstall_problems(before, after, calls):
+    """What is wrong with an uninstall, from two states (Dance.uninstall_state) and the new launchctl
+    log lines. Empty list = clean. Pure, so the offline checks run it on made-up states."""
+    bad = []
+    if not before["links"] or not before["launcher"] or not before["hooks"] or not before["blocks"]:
+        bad.append("the install left nothing to take back (links %d, launcher %s, hook entries %d, blocks %d)"
+                   % (len(before["links"]), before["launcher"], before["hooks"], before["blocks"]))
+    if after["links"]:
+        bad.append("links left: %s" % ", ".join(os.path.basename(p) for p in after["links"][:6]))
+    if after["launcher"]:
+        bad.append("the launcher is still there")
+    if after["hooks"]:
+        bad.append("%d hook entries of this checkout are left" % after["hooks"])
+    if after["blocks"]:
+        bad.append("%d marked blocks or @import lines are left" % after["blocks"])
+    if after["data"] != before["data"]:
+        bad.append("a memory store or the state home changed")
+    odd = [c for c in calls if not c.startswith("bootout ")]
+    if odd:
+        bad.append("launchctl was called with something other than bootout: %s" % odd[0])
+    return bad
 
 
 def test_marks(grants_path, seen_path, session="dance"):
@@ -218,7 +312,7 @@ class Dance(sl.Live):
 
     # -- plan -------------------------------------------------------------------------------
     def build_plan(self):
-        """The 9 scenes in order (scene 0 is the install), then the isolation check."""
+        """The 10 scenes in order (scene 0 is the install, scene 9 the uninstall), then the isolation check."""
         return [(fid, "both") for fid, _t, _s in self.FEATURES]
 
     # -- helpers ----------------------------------------------------------------------------
@@ -226,19 +320,23 @@ class Dance(sl.Live):
         """The session_bus.py command prefix as the environment's allow rule spells it."""
         return "python3 %s" % shlex.quote(os.path.join(os.path.realpath(self.repo), "bin", "session_bus.py"))
 
-    def state_paths(self):
-        """(bus.jsonl, last-check.json) where the tools put them under THIS run's environment, asked of
-        notes_config as session_bus.py and nightly_check.py ask it (they sit in a dot directory: no glob)."""
+    def cfg_paths(self):
+        """notes_config's `paths` as the tools resolve them under THIS run's environment."""
         env = self.env()
         old = os.environ.get("HOME")
         os.environ["HOME"] = env["HOME"]  # notes_config expands `~` from the process HOME, as the tools' own HOME does
         try:
-            paths = notes_config.load(env=env)["paths"]
+            return notes_config.load(env=env)["paths"]
         finally:
             if old is None:
                 os.environ.pop("HOME", None)
             else:
                 os.environ["HOME"] = old
+
+    def state_paths(self):
+        """(bus.jsonl, last-check.json) where the tools put them under THIS run's environment, asked of
+        notes_config as session_bus.py and nightly_check.py ask it (they sit in a dot directory: no glob)."""
+        paths = self.cfg_paths()
         return os.path.join(paths["shared_state_dir"], "session-bus", "bus.jsonl"), paths["last_check"]
 
     def bus_msgs(self):
@@ -406,7 +504,8 @@ class Dance(sl.Live):
         self.prepare()
         for fid, fn in (("setup", self.scene_setup), ("mail", self.scene_mail), ("poem", self.scene_poem),
                         ("guard", self.scene_guard), ("review", self.scene_review), ("news", self.scene_news),
-                        ("memory", self.scene_memory), ("replay", self.scene_replay)):
+                        ("memory", self.scene_memory), ("replay", self.scene_replay),
+                        ("uninstall", self.scene_uninstall)):
             self.do(fid, "both", fn)
 
     # -- scene 0 --------------------------------------------------------------------------------
@@ -763,6 +862,114 @@ class Dance(sl.Live):
         self.show_command("claude", "replay", "cat %s; sleep 6" % shlex.quote(tl), timeout=90)
         return PASS, "the bus log replayed as a %d line timeline" % len(lines), "timeline.txt"
 
+    # -- scene 9 --------------------------------------------------------------------------------
+    def uninstall_commands(self):
+        """Scene 9's commands: one uninstall per agent, with the flags the installs used (Claude first: the
+        shared links and jobs stay until the Codex run, which is the last one)."""
+        return [("uninstall-claude.txt", ["sh", "install.sh", "--uninstall", "--all", "--yes", "--bin-dir", self.bin]),
+                ("uninstall-codex.txt", ["sh", "install.sh", "--uninstall", "--codex", "--yes", "--bin-dir", self.bin])]
+
+    def uninstall_state(self):
+        """What the uninstall is judged on, read from the sandbox: the links install made, the launcher,
+        the hook entries that run this checkout, the marked blocks and @import lines, and one digest of
+        both memory stores and the state home (the user's data, never touched)."""
+        sys.path.insert(0, os.path.join(self.repo, "bin"))
+        try:
+            import codex_hooks
+            import rules_block as rb
+        finally:
+            sys.path.pop(0)
+        links = links_into(self.repo, self.bin, os.path.join(self.claude_dir, "skills"), os.path.join(self.codex_dir, "skills"))
+        launcher = os.path.join(self.home, ".local", "bin", "session-notes")
+        hooks = 0
+        try:
+            with open(os.path.join(self.codex_dir, "hooks.json")) as fh:
+                doc = json.load(fh)
+            hooks = sum(1 for gs in (doc.get("hooks") or {}).values() for g in gs for h in g.get("hooks", [])
+                        if codex_hooks.owned(h))
+        except (OSError, ValueError):
+            pass
+        blocks = 0
+        for path, marks in ((os.path.join(self.codex_dir, "AGENTS.md"), (rb.BEGIN, rb.END)),
+                            (os.path.join(self.claude_dir, "CLAUDE.md"), (rb.GLOBAL_BEGIN, rb.GLOBAL_END, rb.CLAUDE_HEADING))):
+            try:
+                with open(path) as fh:
+                    text = fh.read()
+            except OSError:
+                continue
+            blocks += sum(text.count(m) for m in marks)
+            if path.endswith("CLAUDE.md"):  # an @import of this checkout's rules is install's, the store line is the user's
+                blocks += sum(1 for ln in text.splitlines() if ln.startswith("@") and self.repo in os.path.expanduser(ln[1:].strip()))
+        data = [self.cfg_paths()["state_home"]] + list(self.store_dirs())
+        return {"links": links, "launcher": os.path.lexists(launcher), "hooks": hooks, "blocks": blocks,
+                "data": tree_digest(data)}
+
+    def launchctl_lines(self):
+        try:
+            with open(os.path.join(self.logs, "launchctl-calls.txt")) as fh:
+                return fh.read().splitlines()
+        except OSError:
+            return []
+
+    def scene_uninstall(self):
+        """What a user runs to take it all back, on screen: one uninstall per agent, as install ran one per agent. Then, in Python:
+        every link install made is gone, so are the hook entries, the launcher and the marked blocks, and
+        both memory stores and the state home are byte for byte what they were just before."""
+        for p in (self.repo, self.bin, self.home, self.claude_dir, self.codex_dir):
+            if not os.path.realpath(p).startswith(self.root + os.sep):
+                raise sl.Abort("refusing to uninstall: %s is outside the sandbox" % p)
+        # both sessions end first, and every process under them must be gone: a live hook would write the
+        # state home while it is hashed
+        pids = []
+        for name in (self.CLAUDE_PANE, self.CODEX_PANE):
+            r = self.tmux("list-panes", "-t", "=" + name, "-F", "#{pane_pid}")
+            for line in (r.stdout.split() if r.returncode == 0 else []):
+                pids += descendants(int(line))
+        self.stop_inner()
+        alive = procs_gone(pids, 30)
+        if alive:
+            return FAIL, "%d process(es) of the two sessions are still running 30s after they were killed (pids %s)" % (
+                len(alive), alive[:5]), None
+        before, n_calls = self.uninstall_state(), len(self.launchctl_lines())
+        cmds = self.uninstall_commands()
+        rcdir = os.path.join(self.root, "uninstall-rc")
+        os.makedirs(rcdir, exist_ok=True)
+        script = os.path.join(self.root, "uninstall-scene.sh")
+        with open(script, "w") as fh:
+            fh.write(self.install_script(cmds, rcdir))
+        self.write_status(note="the uninstall a user runs, once per agent")
+        self.hold(sl.TITLE_HOLD)
+        self.launch_eph("uni", ["sh", script], cwd=self.repo)
+        self.focus("claude", "uni")
+        try:
+            gone = self.wait_for(lambda: self.tmux("has-session", "-t", "=uni").returncode != 0, 300, 0.5)
+        finally:
+            self.write_status(note="")
+            for log, _argv in cmds:
+                path = os.path.join(self.logs, log)
+                try:
+                    with open(path, encoding="utf-8", errors="replace") as fh:
+                        text = fh.read()
+                    with open(path, "w") as fh:
+                        fh.write(sl.redact(text))
+                except OSError:
+                    pass
+        if not gone:
+            return FAIL, "the uninstalls did not finish in 300s", cmds[0][0]
+        for i, (log, argv) in enumerate(cmds):
+            try:
+                with open(os.path.join(rcdir, str(i))) as fh:
+                    rc = fh.read().strip()
+            except OSError:
+                rc = ""
+            if rc != "0":
+                return FAIL, "`%s` %s" % (" ".join(argv[1:4]), "exited rc=%s" % rc if rc else "did not run or end"), log
+        bad = uninstall_problems(before, self.uninstall_state(), self.launchctl_lines()[n_calls:])
+        if bad:
+            return FAIL, "; ".join(bad), cmds[0][0]
+        return PASS, ("one uninstall per agent removed %d links, the launcher, the hook entries and the marked blocks; "
+                      "both memory stores and the state home are byte for byte as before" % len(before["links"])), None
+
 
 # ---------------------------------------------------------------------------- offline checks
 
@@ -777,17 +984,22 @@ def offline_checks(check):
     check("dance: chapter titles have no dash, at most 8 words, no jargon",
           all(not sl.title_problems(v) for v in CHAPTERS.values()),
           str({k: sl.title_problems(v) for k, v in CHAPTERS.items() if sl.title_problems(v)}))
-    check("dance: the 9 scene titles are the planned ones", [CHAPTERS[f] for f in ids[:9]] == [
+    check("dance: the 10 scene titles are the planned ones", [CHAPTERS[f] for f in ids[:10]] == [
         "Install once, both agents", "Two agents, one setup", "Mail between models", "A poem, one line each", "The guard says no",
-        "One builds, the other reviews", "Everyone hears about it", "Separate memories", "The whole story, replayed"])
+        "One builds, the other reviews", "Everyone hears about it", "Separate memories", "The whole story, replayed",
+        "One command takes it all back"])
+    check("dance: scene 9 is the uninstall, right before the isolation check",
+          ids[-2:] == ["uninstall", "realdirs"] and FEATURES[-2][1] == "scene 9: uninstall, one command for both agents",
+          str(ids[-3:]))
     check("dance: negative control, a dashed title is caught", bool(sl.title_problems("Two agents - one setup")))
     ns = argparse.Namespace(only=None, feature=None, keep=False, selftest=False, watch=True, pace=0.0, step=False,
                             leak_terms=None, no_hold_final=True, scenario="dance", codex_alone=False)
     d = Dance(ns)
     try:
         plan = d.build_plan()
-        check("dance: build_plan is the 9 scenes in order, then realdirs, each for both CLIs",
-              plan == [(f, "both") for f in ["install", "setup", "mail", "poem", "guard", "review", "news", "memory", "replay", "realdirs"]],
+        check("dance: build_plan is the 10 scenes in order, then realdirs, each for both CLIs",
+              plan == [(f, "both") for f in ["install", "setup", "mail", "poem", "guard", "review", "news", "memory", "replay",
+                                              "uninstall", "realdirs"]],
               str(plan))
         check("dance: the plan starts with the install scene", plan[0] == ("install", "both") and ids[0] == "install", str(plan[:2]))
         check("dance: only the dance installs after the window opens; the suite installs in setup before tmux",
@@ -827,6 +1039,81 @@ def offline_checks(check):
         check("dance: scene 0 runs the suite's own install argv",
               [a[:3] for _l, a in cmds] == [["sh", "install.sh", "--all"], ["sh", "install.sh", "--codex"]]
               and cmds[0][1][-2:] == ["--bin-dir", d.bin], str(cmds))
+        uc = d.uninstall_commands()
+        check("dance: scene 9 runs one uninstall per agent, in the installs' order, with the install's own --bin-dir",
+              uc == [("uninstall-claude.txt", ["sh", "install.sh", "--uninstall", "--all", "--yes", "--bin-dir", d.bin]),
+                     ("uninstall-codex.txt", ["sh", "install.sh", "--uninstall", "--codex", "--yes", "--bin-dir", d.bin])]
+              and cmds[0][1][-2:] == ["--bin-dir", d.bin], str(uc))
+        sleeper = subprocess.Popen(["sleep", "60"])
+        try:
+            check("dance: procs_gone sees a live process and, once it is killed, an empty list",
+                  procs_gone([sleeper.pid], 0.3) == [sleeper.pid] and sleeper.pid in descendants(os.getpid()) + [sleeper.pid])
+            sleeper.kill()
+            sleeper.wait()
+            check("dance: procs_gone returns at once when every pid is gone", procs_gone([sleeper.pid], 5) == [])
+        finally:
+            sleeper.kill()
+        # scene 9's judgement, on made-up sandbox states: clean passes, every kind of leftover is named
+        cdir = tempfile.mkdtemp(prefix="sn-uninst-state-", dir=d.root)
+        try:
+            if not (os.path.realpath(cdir).startswith(d.root + os.sep) and os.path.realpath(d.home).startswith(d.root + os.sep)):
+                raise SystemExit("refusing to write outside the sandbox: %s" % cdir)
+            for sub in ("claude", "codex"):
+                os.makedirs(os.path.join(d.home, "." + sub, "skills"), exist_ok=True)
+            os.makedirs(os.path.join(d.home, ".local", "bin"), exist_ok=True)
+            os.makedirs(d.bin, exist_ok=True)
+            tgt = os.path.join(d.repo, "bin", "wt.py")
+            made = [os.path.join(d.bin, "wt"), os.path.join(d.home, ".claude", "skills", "reflect"),
+                    os.path.join(d.codex_dir, "skills", "reflect")]
+            for lp in made:
+                os.symlink(tgt, lp)
+            os.symlink(os.path.join(cdir, "elsewhere"), os.path.join(d.bin, "mine"))  # a link install did not make
+            launcher = os.path.join(d.home, ".local", "bin", "session-notes")
+            with open(launcher, "w") as fh:
+                fh.write("#!/bin/sh\n")
+            with open(os.path.join(d.codex_dir, "hooks.json"), "w") as fh:
+                json.dump({"hooks": {"Stop": [{"hooks": [
+                    {"type": "command", "command": "SESSION_NOTES_AGENT=codex %s hook session_bus_hook" % launcher},
+                    {"type": "command", "command": "echo mine"}]}]}}, fh)
+            with open(os.path.join(d.codex_dir, "AGENTS.md"), "w") as fh:
+                fh.write("mine\n%s\nrules\n%s\n" % (rules_block.BEGIN, rules_block.END))
+            with open(os.path.join(d.claude_dir, "CLAUDE.md"), "w") as fh:
+                fh.write("mine\n%s\n@%s/rules/core.md\n@/store/MEMORY.md\n" % (rules_block.CLAUDE_HEADING, d.repo))
+            for sd in d.store_dirs():
+                os.makedirs(sd, exist_ok=True)
+                with open(os.path.join(sd, "MEMORY.md"), "w") as fh:
+                    fh.write("# Memory Index\n")
+            full = d.uninstall_state()
+            check("dance: uninstall_state sees the links, launcher, hook entries and blocks install made, and only those",
+                  sorted(full["links"]) == sorted(made) and full["launcher"] and full["hooks"] == 1 and full["blocks"] == 4, str(full))
+            for lp in made:
+                os.unlink(lp)
+            os.unlink(launcher)
+            with open(os.path.join(d.codex_dir, "hooks.json"), "w") as fh:
+                json.dump({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo mine"}]}]}}, fh)
+            with open(os.path.join(d.codex_dir, "AGENTS.md"), "w") as fh:
+                fh.write("mine\n")
+            with open(os.path.join(d.claude_dir, "CLAUDE.md"), "w") as fh:
+                fh.write("mine\n@/store/MEMORY.md\n")
+            empty = d.uninstall_state()
+            check("dance: a clean uninstall leaves no problem (the user's link, hook and @import line do not count)",
+                  uninstall_problems(full, empty, ["bootout gui/501/x"]) == [] and empty["data"] == full["data"], str(empty))
+            check("dance: NEGATIVE control, an install that made nothing is reported (the check cannot pass vacuously)",
+                  any("nothing to take back" in b for b in uninstall_problems(empty, empty, [])))
+            for what, mut in (("a link left", {"links": made[:1]}), ("the launcher left", {"launcher": True}),
+                              ("a hook entry left", {"hooks": 2}), ("a marked block left", {"blocks": 1}),
+                              ("a store changed", {"data": "x"})):
+                check("dance: NEGATIVE control, %s is reported" % what, bool(uninstall_problems(full, dict(empty, **mut), [])))
+            check("dance: NEGATIVE control, a launchctl call that is not bootout is reported",
+                  bool(uninstall_problems(full, empty, ["load -w /x.plist"])))
+            sd = d.store_dirs()[0]
+            dg = tree_digest([sd])
+            with open(os.path.join(sd, "MEMORY.md"), "a") as fh:
+                fh.write("x")
+            check("dance: tree_digest sees a changed byte, and a store that vanishes",
+                  tree_digest([sd]) != dg and tree_digest([sd + "-gone"]) != dg)
+        finally:
+            shutil.rmtree(cdir, ignore_errors=True)
         check("dance: Live's own tables are untouched", sl.Live.FEATURES is sl.FEATURES and Dance.FEATURES is not sl.FEATURES)
         check("dance: Claude runs Sonnet unless the environment says otherwise",
               d.claude_model == os.environ.get("SELFTEST_CLAUDE_MODEL", "sonnet"), d.claude_model)
