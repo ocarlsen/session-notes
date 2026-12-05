@@ -39,7 +39,8 @@
 #   sh install.sh --bin-dir ~/.local/bin
 #   sh install.sh --all --bin-dir ~/.local/bin
 #   sh install.sh --yes              answer yes to every question except the global-store
-#                                    switch: --yes never enables it, it prints the enable command
+#                                    switch: --yes never turns it on (it prints the enable command);
+#                                    it only finishes a copy you already turned on
 #   sh install.sh --dry-run          show what would happen
 #   sh install.sh --git-hooks <repo>  install the session-notes pre-commit into a git repo
 #                                    (chains any hook already there; see docs/tools.md, wt)
@@ -73,7 +74,7 @@ while [ $# -gt 0 ]; do
                  [ -n "$2" ] || { echo "install.sh: --git-hooks needs a non-empty repo path" >&2; exit 2; }
                  GITHOOKS="$2"; GITHOOKS_SET=1; shift 2 ;;
     --codex) CODEX=1; shift ;;
-    -h|--help) sed -n '2,52p' "$0"; exit 0 ;;
+    -h|--help) awk 'NR == 1 { next } /^#/ { print; next } { exit }' "$0"; exit 0 ;;
     *) echo "install.sh: unknown argument $1" >&2; exit 2 ;;
   esac
 done

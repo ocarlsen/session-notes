@@ -47,6 +47,20 @@ def main():
         with open(os.path.join(stubs, "launchctl"), "w") as fh:
             fh.write('#!/bin/sh\necho "$@" >> "%s"\nexit 0\n' % calls)
         os.chmod(os.path.join(stubs, "launchctl"), 0o755)
+        # --help prints the whole header comment, however long it grows (a fixed sed range dropped its last line)
+        with open(os.path.join(repo, "install.sh")) as fh:
+            src = fh.read().splitlines()
+        header = []
+        for ln in src[1:]:
+            if not ln.startswith("#"):
+                break
+            header.append(ln)
+        hp = subprocess.run(["sh", "install.sh", "--help"], cwd=repo, capture_output=True, text=True, timeout=30,
+                            env=dict(os.environ, HOME=home), stdin=subprocess.DEVNULL)
+        check("--help prints the whole header comment, last line included",
+              hp.returncode == 0 and hp.stdout.splitlines() == header and len(header) > 40
+              and header[-1].strip() == "#                                    never touches ~/.claude".strip(),
+              hp.stdout[-200:] + hp.stderr[-200:])
         py = os.path.dirname(shutil.which("python3") or "/usr/bin/python3")
         path = os.pathsep.join([stubs, py, "/usr/bin", "/bin"])
         env = {"HOME": home, "PATH": path, "SESSION_NOTES_CONFIG": os.path.join(tmp, "config.toml"),
@@ -160,8 +174,8 @@ def main():
         check("a Claude home present: state_dir is not pinned",
               r3.returncode == 0 and open(cfg3).read() == "",
               (r3.stdout + r3.stderr)[-300:])
-        # stricter twin of the check above: both agent homes, a new install, --yes: the shared store
-        # is opt-in now (it was the default), so the config has no [global] block at all and the state is `new`
+        # the same install, read through global-state: the shared store is opt-in (it was the default),
+        # so the config has no [global] block at all and the state is `new`
         st3 = subprocess.run([sys.executable, "bin/shared_store.py", "global-state"], cwd=repo, env=e3,
                              capture_output=True, text=True)
         check("a Claude home present, new install: the config has NO [global] block and the state is `new`",

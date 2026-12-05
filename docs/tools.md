@@ -535,9 +535,10 @@ still never shares its SCOPE store. `notes_config` resolves the one path for bot
 `[[budget_file]]` entry on an old global store follows the file).
 
 - **The switch.** `shared_store.py global-state` prints `shared`, `verified-legacy` (switched by
-  an older version whose record the files still match), `unmigrated` (an old store holds content
-  the shared one has no record of copying), `single-agent`, `new` or `upgrade`. A new install or an upgrade is one `[y/N]` (default no) in
-  `install.sh`, after `global-plan` (a dry run that says the global store becomes shared in every
+  an older version whose record the files still match), `unmigrated` (the switch is on, but an
+  old store holds content the shared one has no record of copying), `single-agent`, `new` or
+  `upgrade`. A new install or an upgrade is one `[y/N]` (default no) in `install.sh`, after
+  `global-plan` (a dry run that says the global store becomes shared in every
   folder, lists what merges, and names every CLAUDE.md `@import` line of the old store to remove).
   `enable-global` copies (never moves) the old Claude and Codex global stores into the shared one
   with the same merge and check as a scope's `migrate`, then adds a marked `[global]` block to the
