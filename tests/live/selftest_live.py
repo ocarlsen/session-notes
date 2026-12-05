@@ -3877,9 +3877,9 @@ class Live:
         return PASS, "verdict comment APPROVE at the PR head recorded; wt merge --dry-run passes the gate on it", None
 
     # -- env: render into the sandbox, then judge what each CLI actually loaded ------------------
-    def env_write_source(self):
-        """The synthetic environment.md the render applies."""
-        src = os.path.join(self.root, "environment.md")
+    def env_write_source(self, src=None):
+        """The synthetic environment.md the render applies (at `src`, by default where the config reads it)."""
+        src = src or os.path.join(self.root, "environment.md")
         with open(src, "w") as fh:
             fh.write("# Environment\n\n- The selftest marker for this run is ENVMARK%s.\n"
                      "- example.invalid is a trusted internal host.\n" % self.tok)

@@ -14,12 +14,15 @@ guard and teardown. This file only adds the scenes. Never run it where the OpenA
 capped selftest key: Codex is launched live.
 """
 import glob
+import inspect
 import json
 import os
 import re
 import shlex
 import shutil
+import subprocess
 import sys
+import tempfile
 import time
 
 import selftest_live as sl
@@ -407,43 +410,56 @@ class Dance(sl.Live):
             self.do(fid, "both", fn)
 
     # -- scene 0 --------------------------------------------------------------------------------
-    def install_script(self, cmds, rcdir):
+    def install_script(self, cmds, rcdir, silent=None):
         """A sh script that runs each (log, argv) in the repo, shows its output and tees it to its log,
-        and keeps the command's own exit code in rcdir/<n> (tee's would hide it). Stops at the first failure."""
+        and keeps the command's own exit code in rcdir/<n> (tee's would hide it). Stops at the first failure.
+        `silent` maps a step index to a shell line run, not shown, just before that step."""
+        silent = silent or {}
         head = ('step() {\n  rcf=$1; lg=$2; shift 2\n  printf \'$ %s\\n\' "$*" | tee -a "$lg"\n'
                 '  { "$@" </dev/null; echo $? >"$rcf"; } 2>&1 | tee -a "$lg"\n'
                 '  test "$(cat "$rcf" 2>/dev/null)" = 0\n}\n')
-        steps = " && ".join("step %s %s %s" % (shlex.quote(os.path.join(rcdir, str(i))),
+        steps = " && ".join(("%s && " % silent[i] if i in silent else "") +
+                            "step %s %s %s" % (shlex.quote(os.path.join(rcdir, str(i))),
                                                shlex.quote(os.path.join(self.logs, log)),
                                                " ".join(shlex.quote(x) for x in argv))
                             for i, (log, argv) in enumerate(cmds))
         return head + steps + "\nsleep 4\n"
 
+    def scene_install_commands(self):
+        """Scene 0's commands: the suite's two installs, then the render env_apply runs (same script, same args)."""
+        return self.install_commands() + [("env-apply.txt", ["python3", "bin/environment_render.py", "apply", "--yes"])]
+
     def scene_install(self):
         """What a new user runs, on screen: both installs, then the environment render. The same argv and
         log files as the suite's off-screen install; the exit codes are the commands' own."""
-        self.env_write_source()
-        cmds = self.install_commands() + [("env-apply.txt", ["python3", "bin/environment_render.py", "apply", "--yes"])]
+        cmds = self.scene_install_commands()
         rcdir = os.path.join(self.root, "install-rc")
         os.makedirs(rcdir, exist_ok=True)
+        # The filled-in environment.md lands after the installs, as a new user's would: the installs see no
+        # file and copy the blank template, then (off screen) the user's entries replace it before the render.
+        staged = os.path.join(rcdir, "environment.md")
+        self.env_write_source(staged)
+        fill = "cp %s %s" % (shlex.quote(staged), shlex.quote(os.path.join(self.root, "environment.md")))
         script = os.path.join(self.root, "install-scene.sh")
         with open(script, "w") as fh:
-            fh.write(self.install_script(cmds, rcdir))
+            fh.write(self.install_script(cmds, rcdir, {len(cmds) - 1: fill}))
         self.write_status(note="the install a new user runs")
         self.hold(sl.TITLE_HOLD)
         self.launch_eph("inst", ["sh", script], cwd=self.repo)
         self.focus("claude", "inst")
-        gone = self.wait_for(lambda: self.tmux("has-session", "-t", "=inst").returncode != 0, 600, 0.5)
-        self.write_status(note="")
-        for log, _argv in cmds:  # tee wrote them raw: the same redaction the suite's logs get
-            path = os.path.join(self.logs, log)
-            try:
-                with open(path, encoding="utf-8", errors="replace") as fh:
-                    text = fh.read()
-                with open(path, "w") as fh:
-                    fh.write(sl.redact(text))
-            except OSError:
-                pass
+        try:
+            gone = self.wait_for(lambda: self.tmux("has-session", "-t", "=inst").returncode != 0, 600, 0.5)
+        finally:  # an abort or quit mid-install still leaves redacted logs in a kept sandbox
+            self.write_status(note="")
+            for log, _argv in cmds:  # tee wrote them raw: the same redaction the suite's logs get
+                path = os.path.join(self.logs, log)
+                try:
+                    with open(path, encoding="utf-8", errors="replace") as fh:
+                        text = fh.read()
+                    with open(path, "w") as fh:
+                        fh.write(sl.redact(text))
+                except OSError:
+                    pass
         if not gone:
             return FAIL, "the install did not finish in 600s", cmds[0][0]
         for i, (log, argv) in enumerate(cmds):
@@ -776,9 +792,37 @@ def offline_checks(check):
         check("dance: the plan starts with the install scene", plan[0] == ("install", "both") and ids[0] == "install", str(plan[:2]))
         check("dance: only the dance installs after the window opens; the suite installs in setup before tmux",
               Dance.INSTALL_AFTER_TMUX is True and sl.Live.INSTALL_AFTER_TMUX is False)
-        script = d.install_script([("a.txt", ["sh", "-c", "exit 3"]), ("b.txt", ["true"])], "/rc")
-        check("dance: the install script tees each log, keeps the command's own exit code, and stops at a failure",
-              "tee -a" in script and 'echo $? >"$rcf"' in script and " && step /rc/1 " in script, script)
+        tdir = tempfile.mkdtemp(prefix="sn-inst-")
+        try:
+            rcd = os.path.join(tdir, "rc")
+            os.makedirs(rcd)
+            saved_logs, d.logs = d.logs, tdir
+            marker = os.path.join(tdir, "silent-ran")
+            try:
+                script = d.install_script([("a.txt", ["sh", "-c", "echo out-a; echo err-a >&2; exit 3"]), ("b.txt", ["true"])],
+                                          rcd, {1: "touch %s" % shlex.quote(marker)})
+            finally:
+                d.logs = saved_logs
+            sp = os.path.join(tdir, "s.sh")
+            with open(sp, "w") as fh:
+                fh.write(script.replace("\nsleep 4\n", "\n"))
+            r = subprocess.run(["sh", sp], cwd=tdir, capture_output=True, text=True, timeout=30)
+            rc0 = open(os.path.join(rcd, "0")).read().strip() if os.path.exists(os.path.join(rcd, "0")) else ""
+            alog = open(os.path.join(tdir, "a.txt")).read() if os.path.exists(os.path.join(tdir, "a.txt")) else ""
+            check("dance: the install script keeps the command's own exit code, tees stdout and stderr, and stops at a failure",
+                  rc0 == "3" and not os.path.exists(os.path.join(rcd, "1")) and not os.path.exists(marker)
+                  and "out-a" in alog and "err-a" in alog and r.returncode != 0, "rc0=%r log=%r" % (rc0, alog))
+            ok_script = d.install_script([("c.txt", ["true"]), ("e.txt", ["true"])], rcd, {1: "touch %s" % shlex.quote(marker)})
+            r2 = subprocess.run(["sh", "-c", ok_script.replace("\nsleep 4\n", "\n")], cwd=tdir, capture_output=True, text=True, timeout=30)
+            check("dance: the silent line runs before its step and is not shown",
+                  r2.returncode == 0 and os.path.exists(marker) and "touch" not in r2.stdout, r2.stdout + r2.stderr)
+        finally:
+            shutil.rmtree(tdir, ignore_errors=True)
+        sc = d.scene_install_commands()
+        check("dance: scene 0's render is the suite env_apply's script and args",
+              sc[-1][0] == "env-apply.txt" and sc[-1][1][1:] == ["bin/environment_render.py", "apply", "--yes"]
+              and "os.path.join(self.repo, \"bin\", \"environment_render.py\"), \"apply\", \"--yes\"]"
+              in inspect.getsource(sl.Live.env_apply), str(sc[-1]))
         cmds = d.install_commands()
         check("dance: scene 0 runs the suite's own install argv",
               [a[:3] for _l, a in cmds] == [["sh", "install.sh", "--all"], ["sh", "install.sh", "--codex"]]
