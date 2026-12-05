@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """uninstall.py -- take back what install.sh wrote, and only that. `sh install.sh --uninstall` runs it.
 
-    uninstall.py --repo DIR [--claude] [--codex] [--claude-dir DIR] [--codex-dir DIR]
+    uninstall.py --repo DIR [--claude | --codex] [--claude-dir DIR] [--codex-dir DIR]
                  [--bin-dir DIR] [--yes] [--dry-run]
 
-For each agent selected it removes only what it can PROVE install.sh wrote:
-  both        the LaunchAgents whose plist runs this checkout (launchctl bootout, then the plist)
+One agent per run, as install.sh (--claude is the default). It removes only what it can PROVE install.sh wrote:
+  shared      the LaunchAgents whose plist runs this checkout (launchctl bootout, then the plist) and the
+              command links: both serve the two agents, so a run for one agent LEAVES them (with a
+              `left:` line) while the other agent is still installed for this checkout
   Claude      command links in --bin-dir and skill links in <claude dir>/skills that point into this
               checkout; this checkout's hook entries and the SESSION_NOTES env value in settings.json;
               in CLAUDE.md the session-notes snippet section (only if it is word for word the one
@@ -69,10 +71,15 @@ def tilde(path):
     return path
 
 
+class Left(Exception):
+    """A removal step that could not be done safely: reported as a `left:` line, and the run exits nonzero."""
+
+
 class Plan:
     def __init__(self):
         self.items = []   # (description, fn); fn returns an optional note
         self.notes = []   # `left:` lines
+        self.errors = 0   # planning steps that failed unexpectedly
 
     def add(self, desc, fn):
         self.items.append((desc, fn))
@@ -140,10 +147,15 @@ def plan_link(plan, dest, repo, what):
 
 
 # ----------------------------------------------------------------------------- LaunchAgents
-def plan_jobs(plan, repo):
+def plan_jobs(plan, repo, blocked=None):
     for job in launch_agents.JOBS:
         path = launch_agents.plist_path(job)
         if not os.path.exists(path):
+            continue
+        if blocked and launch_agents.runs_checkout(job, repo):
+            plan.leave(tilde(path), "shared with the %s install, which is still installed for %s" % (blocked, blocked),
+                       "run the uninstall for %s too, or launchctl bootout gui/$(id -u)/%s; rm %s"
+                       % (blocked, launch_agents.label(job), shlex.quote(path)))
             continue
         if not launch_agents.runs_checkout(job, repo):
             plan.leave(tilde(path), "its plist does not run this checkout",
@@ -155,7 +167,9 @@ def plan_jobs(plan, repo):
                 def write(self, s):
                     pass
             if launch_agents.uninstall(j, out=Quiet(), bootout=True) != 0:
-                raise OSError("could not remove the %s plist" % j)
+                raise Left("launchctl bootout failed and the job is still loaded, so its plist is kept; "
+                           "remove it by hand: launchctl bootout gui/$(id -u)/%s; rm %s"
+                           % (launch_agents.label(j), shlex.quote(launch_agents.plist_path(j))))
         plan.add("LaunchAgent %s (launchctl bootout, then %s)" % (launch_agents.label(job), tilde(path)), run)
 
 
@@ -198,6 +212,7 @@ def plan_claude_settings(plan, repo, claude_dir):
     removed = 0
     for event in list(hooks):
         kept = []
+        before = removed
         for g in hooks[event]:
             hs = g.get("hooks")
             if not hs:
@@ -215,8 +230,8 @@ def plan_claude_settings(plan, repo, claude_dir):
                     rest.append(h)
             if rest:
                 kept.append(dict(g, hooks=rest))
-        if kept:
-            hooks[event] = kept
+        if kept or removed == before:
+            hooks[event] = kept   # an event the user left empty stays; only one we emptied goes
         else:
             del hooks[event]
     if "hooks" in doc and not hooks and removed:
@@ -236,13 +251,16 @@ def plan_claude_settings(plan, repo, claude_dir):
             plan.leave("%s: env CLAUDE_CODE_SUBAGENT_EFFORT=medium" % tilde(path),
                        "install.sh may have added it, but it may be your own value",
                        "delete that key from env if you do not want it")
+    if isinstance(doc.get("autoMode"), dict) and "environment" in doc["autoMode"]:
+        plan.leave("%s: autoMode.environment" % tilde(path), "it is rendered from your environment.md by "
+                   "environment_render.py apply, not written by install.sh", "delete autoMode.environment from settings.json")
     if removed or env_removed:
         what = []
         if removed:
             what.append("%d hook entr%s" % (removed, "y" if removed == 1 else "ies"))
         if env_removed:
             what.append("env SESSION_NOTES")
-        edit_item(plan, path, "session-notes " + " and ".join(what), json.dumps(doc, indent=2) + "\n")
+        edit_item(plan, path, "session-notes " + " and ".join(what), json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
 
 
 def remove_snippet(text, repo):
@@ -365,6 +383,10 @@ def table_range(lines, header):
             j = i + 1
             while j < len(lines) and not HEADER.match(lines[j]):
                 j += 1
+            # a comment block above the next header belongs to that table (as rules_block.codex_defaults
+            # treats it), so the span ends at this table's last key line
+            while j - 1 > i and (not lines[j - 1].strip() or lines[j - 1].lstrip().startswith("#")):
+                j -= 1
             return i, j
     return None
 
@@ -517,11 +539,9 @@ def plan_codex(plan, repo, codex_dir):
             lines = rules_block.split_lines(old)
             mine = {'prefix_rule(pattern=["/bin/zsh", "-lc", "python3 %s/bin/codex_save.py commit"], decision="allow")' % repo,
                     'prefix_rule(pattern=["python3", "%s/bin/codex_save.py", "commit"], decision="allow")' % repo}
-            gone = 0
-            for i in reversed(range(len(lines))):
-                if lines[i].rstrip("\r\n").strip() in mine:
-                    cut(lines, i, i + 1)
-                    gone += 1
+            kept = [ln for ln in lines if ln.rstrip("\r\n").strip() not in mine]
+            gone = len(lines) - len(kept)
+            lines = kept   # install only appended these lines, so dropping them restores the file exactly
             bare = [ln.rstrip("\r\n") for ln in lines]
             bs = [i for i, ln in enumerate(bare) if ln.rstrip() == er.RULES_BEGIN]
             es = [i for i, ln in enumerate(bare) if ln.rstrip() == er.RULES_END]
@@ -575,25 +595,78 @@ def plan_codex(plan, repo, codex_dir):
                 plan_link(plan, os.path.join(skills, name), repo, "Codex skill")
 
 
+def claude_present(repo, claude_dir):
+    if links_into_repo(repo, os.path.join(claude_dir, "skills")):
+        return True
+    try:
+        doc = json.loads(read(os.path.join(claude_dir, "settings.json")))
+        ours = claude_hook_commands(repo)
+        return any(isinstance(h, dict) and h.get("command") in ours for gs in (doc.get("hooks") or {}).values()
+                   for g in gs for h in g.get("hooks", []))
+    except (OSError, ValueError, AttributeError, TypeError):
+        return False
+
+
+def codex_present(repo, codex_dir):
+    if links_into_repo(repo, os.path.join(codex_dir, "skills")):
+        return True
+    try:
+        doc = json.loads(read(os.path.join(codex_dir, "hooks.json")))
+        if any(codex_hooks.ours_here(h, repo) for gs in (doc.get("hooks") or {}).values() for g in gs
+               for h in g.get("hooks", [])):
+            return True
+    except (OSError, ValueError, AttributeError, TypeError):
+        pass
+    return False
+
+
+def links_into_repo(repo, d):
+    try:
+        return [n for n in os.listdir(d) if os.path.islink(os.path.join(d, n))
+                and os.readlink(os.path.join(d, n)).startswith(repo.rstrip("/") + "/")]
+    except OSError:
+        return []
+
+
+def guarded(plan, what, fn, *a):
+    """Run one planning step; an unexpected error becomes a one-line `error:` note naming the item, and
+    the other steps still run (the exit code is nonzero at the end)."""
+    try:
+        fn(plan, *a)
+    except Exception as exc:  # noqa: BLE001
+        plan.errors += 1
+        plan.notes.append("error: could not plan %s (%s: %s); nothing was changed for it" % (what, type(exc).__name__, exc))
+
+
 def build(args):
     repo = args.repo
     plan = Plan()
-    plan_jobs(plan, repo)
+    # jobs and command links serve both agents: one agent's uninstall leaves them while the other is installed
+    blocked = None
+    if args.claude and not args.codex and codex_present(repo, args.codex_dir):
+        blocked = "Codex"
+    elif args.codex and not args.claude and claude_present(repo, args.claude_dir):
+        blocked = "Claude"
+    guarded(plan, "the LaunchAgents", plan_jobs, repo, blocked)
     if args.claude:
         cd = args.claude_dir
-        plan_claude_settings(plan, repo, cd)
-        plan_claude_md(plan, repo, cd)
+        guarded(plan, "Claude settings.json", plan_claude_settings, repo, cd)
+        guarded(plan, "Claude CLAUDE.md", plan_claude_md, repo, cd)
         sdir = os.path.join(repo, "skills")
         for name in sorted(os.listdir(sdir)):
             if name != "codex" and os.path.isdir(os.path.join(sdir, name)):
-                plan_link(plan, os.path.join(cd, "skills", name), repo, "Claude skill")
+                guarded(plan, "the Claude skill link %s" % name, plan_link, os.path.join(cd, "skills", name), repo, "Claude skill")
     if args.codex:
-        plan_codex(plan, repo, args.codex_dir)
+        guarded(plan, "the Codex files", plan_codex, repo, args.codex_dir)
     if args.bin_dir:
-        for tool in TOOLS_ALL:
-            dest = os.path.join(args.bin_dir, tool)
-            if os.path.islink(dest) or os.path.lexists(dest):
-                plan_link(plan, dest, repo, "command")
+        found = [t for t in TOOLS_ALL if os.path.lexists(os.path.join(args.bin_dir, t))]
+        if blocked and any(os.path.islink(os.path.join(args.bin_dir, t)) and os.readlink(os.path.join(args.bin_dir, t)).startswith(
+                repo.rstrip("/") + "/") for t in found):
+            plan.leave("%s: the command links" % tilde(args.bin_dir), "shared with the %s install, which is still installed for %s"
+                       % (blocked, blocked), "run the uninstall for %s too" % blocked)
+        else:
+            for tool in found:
+                guarded(plan, "the command link %s" % tool, plan_link, os.path.join(args.bin_dir, tool), repo, "command")
     else:
         plan.notes.append("note: no --bin-dir, so no command links were looked at; pass the same --bin-dir you "
                           "gave install.sh to remove them")
@@ -617,6 +690,8 @@ def main(argv=None):
     args.codex_dir = os.path.abspath(args.codex_dir or os.path.join(home, ".codex"))
     if args.bin_dir:
         args.bin_dir = os.path.abspath(os.path.expanduser(args.bin_dir))
+    if args.claude and args.codex:
+        ap.error("--claude and --codex select one agent each run, as install.sh does")
     if not (args.claude or args.codex):
         args.claude = True
     try:
@@ -629,12 +704,12 @@ def main(argv=None):
     n = len(plan.items)
     if not n:
         print("Nothing to remove.")
-        return 0
+        return 1 if plan.errors else 0
     if args.dry_run:
         for desc, _fn in plan.items:
             print("would remove: " + desc)
         print("Would remove %d item%s (dry run: nothing was written)." % (n, "" if n == 1 else "s"))
-        return 0
+        return 1 if plan.errors else 0
     if not args.yes:
         for desc, _fn in plan.items:
             print("would remove: " + desc)
@@ -646,16 +721,21 @@ def main(argv=None):
             print("Nothing removed.")
             return 0
     failed = 0
+    extra_left = 0
     for desc, fn in plan.items:
         try:
             note = fn()
             print("removed: " + desc + (" (%s)" % note if note else ""))
-        except OSError as exc:
+        except Left as exc:
             failed += 1
-            print("FAILED: %s: %s" % (desc, exc), file=sys.stderr)
+            extra_left += 1
+            print("left: %s: %s" % (desc, exc))
+        except Exception as exc:  # noqa: BLE001  (one item failing must not stop the rest)
+            failed += 1
+            print("error: could not remove %s (%s: %s)" % (desc, type(exc).__name__, exc), file=sys.stderr)
     print("Removed %d of %d item%s; left %d." % (n - failed, n, "" if n == 1 else "s",
-                                                   len([x for x in plan.notes if x.startswith("left:")])))
-    return 1 if failed else 0
+                                                   len([x for x in plan.notes if x.startswith("left:")]) + extra_left))
+    return 1 if failed or plan.errors else 0
 
 
 if __name__ == "__main__":

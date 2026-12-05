@@ -144,6 +144,38 @@ def links_into(repo, *dirs):
     return out
 
 
+def descendants(pid):
+    """pid and every process below it (pgrep -P, recursively)."""
+    out, todo = [], [pid]
+    while todo:
+        p = todo.pop()
+        out.append(p)
+        r = subprocess.run(["pgrep", "-P", str(p)], capture_output=True, text=True)
+        todo += [int(x) for x in r.stdout.split()]
+    return out
+
+
+def procs_gone(pids, timeout, step=0.25):
+    """Wait up to `timeout` seconds for every pid to be gone. -> the pids still alive (empty = all gone)."""
+    end = time.time() + timeout
+    alive = list(pids)
+    while True:
+        alive = [p for p in alive if _alive(p)]
+        if not alive or time.time() >= end:
+            return alive
+        time.sleep(step)
+
+
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 def uninstall_problems(before, after, calls):
     """What is wrong with an uninstall, from two states (Dance.uninstall_state) and the new launchctl
     log lines. Empty list = clean. Pure, so the offline checks run it on made-up states."""
@@ -832,8 +864,10 @@ class Dance(sl.Live):
 
     # -- scene 9 --------------------------------------------------------------------------------
     def uninstall_commands(self):
-        """Scene 9's command: the one uninstall for both agents, with the flags the installs used."""
-        return [("uninstall.txt", ["sh", "install.sh", "--uninstall", "--all", "--codex", "--yes", "--bin-dir", self.bin])]
+        """Scene 9's commands: one uninstall per agent, with the flags the installs used (Claude first: the
+        shared links and jobs stay until the Codex run, which is the last one)."""
+        return [("uninstall-claude.txt", ["sh", "install.sh", "--uninstall", "--all", "--yes", "--bin-dir", self.bin]),
+                ("uninstall-codex.txt", ["sh", "install.sh", "--uninstall", "--codex", "--yes", "--bin-dir", self.bin])]
 
     def uninstall_state(self):
         """What the uninstall is judged on, read from the sandbox: the links install made, the launcher,
@@ -878,14 +912,24 @@ class Dance(sl.Live):
             return []
 
     def scene_uninstall(self):
-        """What a user runs to take it all back, on screen: one command for both agents. Then, in Python:
+        """What a user runs to take it all back, on screen: one uninstall per agent, as install ran one per agent. Then, in Python:
         every link install made is gone, so are the hook entries, the launcher and the marked blocks, and
         both memory stores and the state home are byte for byte what they were just before."""
         for p in (self.repo, self.bin, self.home, self.claude_dir, self.codex_dir):
             if not os.path.realpath(p).startswith(self.root + os.sep):
                 raise sl.Abort("refusing to uninstall: %s is outside the sandbox" % p)
-        # both sessions end first: a live hook would write the state home while it is hashed
+        # both sessions end first, and every process under them must be gone: a live hook would write the
+        # state home while it is hashed
+        pids = []
+        for name in (self.CLAUDE_PANE, self.CODEX_PANE):
+            r = self.tmux("list-panes", "-t", "=" + name, "-F", "#{pane_pid}")
+            for line in (r.stdout.split() if r.returncode == 0 else []):
+                pids += descendants(int(line))
         self.stop_inner()
+        alive = procs_gone(pids, 30)
+        if alive:
+            return FAIL, "%d process(es) of the two sessions are still running 30s after they were killed (pids %s)" % (
+                len(alive), alive[:5]), None
         before, n_calls = self.uninstall_state(), len(self.launchctl_lines())
         cmds = self.uninstall_commands()
         rcdir = os.path.join(self.root, "uninstall-rc")
@@ -893,7 +937,7 @@ class Dance(sl.Live):
         script = os.path.join(self.root, "uninstall-scene.sh")
         with open(script, "w") as fh:
             fh.write(self.install_script(cmds, rcdir))
-        self.write_status(note="the one command that takes the install back")
+        self.write_status(note="the uninstall a user runs, once per agent")
         self.hold(sl.TITLE_HOLD)
         self.launch_eph("uni", ["sh", script], cwd=self.repo)
         self.focus("claude", "uni")
@@ -911,18 +955,19 @@ class Dance(sl.Live):
                 except OSError:
                     pass
         if not gone:
-            return FAIL, "the uninstall did not finish in 300s", cmds[0][0]
-        try:
-            with open(os.path.join(rcdir, "0")) as fh:
-                rc = fh.read().strip()
-        except OSError:
-            rc = ""
-        if rc != "0":
-            return FAIL, "`install.sh --uninstall` %s" % ("exited rc=%s" % rc if rc else "did not run or end"), cmds[0][0]
+            return FAIL, "the uninstalls did not finish in 300s", cmds[0][0]
+        for i, (log, argv) in enumerate(cmds):
+            try:
+                with open(os.path.join(rcdir, str(i))) as fh:
+                    rc = fh.read().strip()
+            except OSError:
+                rc = ""
+            if rc != "0":
+                return FAIL, "`%s` %s" % (" ".join(argv[1:4]), "exited rc=%s" % rc if rc else "did not run or end"), log
         bad = uninstall_problems(before, self.uninstall_state(), self.launchctl_lines()[n_calls:])
         if bad:
             return FAIL, "; ".join(bad), cmds[0][0]
-        return PASS, ("one command removed %d links, the launcher, the hook entries and the marked blocks of both agents; "
+        return PASS, ("one uninstall per agent removed %d links, the launcher, the hook entries and the marked blocks; "
                       "both memory stores and the state home are byte for byte as before" % len(before["links"])), None
 
 
@@ -995,9 +1040,19 @@ def offline_checks(check):
               [a[:3] for _l, a in cmds] == [["sh", "install.sh", "--all"], ["sh", "install.sh", "--codex"]]
               and cmds[0][1][-2:] == ["--bin-dir", d.bin], str(cmds))
         uc = d.uninstall_commands()
-        check("dance: scene 9 runs one uninstall for both agents, with the install's own --bin-dir",
-              uc == [("uninstall.txt", ["sh", "install.sh", "--uninstall", "--all", "--codex", "--yes", "--bin-dir", d.bin])]
+        check("dance: scene 9 runs one uninstall per agent, in the installs' order, with the install's own --bin-dir",
+              uc == [("uninstall-claude.txt", ["sh", "install.sh", "--uninstall", "--all", "--yes", "--bin-dir", d.bin]),
+                     ("uninstall-codex.txt", ["sh", "install.sh", "--uninstall", "--codex", "--yes", "--bin-dir", d.bin])]
               and cmds[0][1][-2:] == ["--bin-dir", d.bin], str(uc))
+        sleeper = subprocess.Popen(["sleep", "60"])
+        try:
+            check("dance: procs_gone sees a live process and, once it is killed, an empty list",
+                  procs_gone([sleeper.pid], 0.3) == [sleeper.pid] and sleeper.pid in descendants(os.getpid()) + [sleeper.pid])
+            sleeper.kill()
+            sleeper.wait()
+            check("dance: procs_gone returns at once when every pid is gone", procs_gone([sleeper.pid], 5) == [])
+        finally:
+            sleeper.kill()
         # scene 9's judgement, on made-up sandbox states: clean passes, every kind of leftover is named
         cdir = tempfile.mkdtemp(prefix="sn-uninst-state-", dir=d.root)
         try:

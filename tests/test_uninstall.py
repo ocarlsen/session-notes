@@ -115,11 +115,13 @@ def scenario(label, repo_edit=None, edit_user_lines=False):
         # what was here before install: user files that must survive
         user_hook = {"type": "command", "command": "echo mine"}
         write(os.path.join(claude, "settings.json"), json.dumps(
-            {"model": "opus", "env": {"MINE": "1"}, "hooks": {"Stop": [{"hooks": [user_hook]}]}}))
+            {"model": "opus", "note": "caf\u00e9", "autoMode": {"environment": ["mine"]}, "env": {"MINE": "1"},
+             "hooks": {"Stop": [{"hooks": [user_hook]}], "PreCompact": []}}, ensure_ascii=False))
         write(os.path.join(claude, "CLAUDE.md"), "# my rules\nAlways use pnpm.\n")
         write(os.path.join(codex, "config.toml"), '[projects."/x"]\ntrust_level = "trusted"\n')
         write(os.path.join(codex, "AGENTS.md"), "# my codex rules\nBe brief.\n")
-        write(os.path.join(codex, "rules", "default.rules"), 'prefix_rule(pattern=["ls"], decision="allow")\n')
+        RULES0 = 'prefix_rule(pattern=["ls"], decision="allow")\n\n'   # a blank line before install appends its rules
+        write(os.path.join(codex, "rules", "default.rules"), RULES0)
         write(os.path.join(codex, "hooks.json"), json.dumps({"hooks": {"Stop": [{"hooks": [user_hook]}]}}))
         foreign_target = os.path.join(other, "bcast.py")
         write(foreign_target, "#!/bin/sh\n")
@@ -156,6 +158,8 @@ def scenario(label, repo_edit=None, edit_user_lines=False):
         hdoc["hooks"].setdefault("Stop", []).append({"hooks": [{"type": "command", "command": foreign_codex}]})
         write(hp, json.dumps(hdoc, indent=2) + "\n")
         ct = os.path.join(codex, "config.toml")
+        with open(ct, "a") as fh:   # the user adds a commented table AFTER install's tables
+            fh.write('\n# my MCP servers\n[mcp_servers.x]\ncommand = "y"\n')
         if edit_user_lines:
             text = read(ct)
             if "model_reasoning_effort" in text:
@@ -178,15 +182,29 @@ def scenario(label, repo_edit=None, edit_user_lines=False):
         if IS_MAC:
             res["install put the LaunchAgents in place"] = len(os.listdir(os.path.join(home, "Library", "LaunchAgents"))) == 2
 
-        flags = ["--uninstall", "--all", "--codex", "--bin-dir", binx]
+        flags_c = ["--uninstall", "--all", "--bin-dir", binx]      # Claude, as install.sh --all
+        flags_x = ["--uninstall", "--codex", "--bin-dir", binx]    # Codex, as install.sh --codex
+
+        class Out(object):
+            returncode, stdout, stderr = 0, "", ""
+
+        def un(*extra, only=None):
+            o = Out()
+            for fl in ([flags_c, flags_x] if only is None else [only]):
+                r_ = subprocess.run(["sh", "install.sh"] + fl + list(extra), cwd=repo, env=env, capture_output=True,
+                                    text=True, timeout=180, stdin=subprocess.DEVNULL)
+                o.returncode = o.returncode or r_.returncode
+                o.stdout += r_.stdout
+                o.stderr += r_.stderr
+            return o
+
         # every path the uninstall could touch is under the sandbox
         res["sandbox: repo, home, bin dir all under the temp dir"] = all(under(p, tmp) for p in (repo, home, binx))
         everything = [home, binx, tmp]
         # dry run: prints what it would remove, writes nothing (--yes included: it must still not write)
         before = tree_hash(everything)
         calls_before = read(calls) if os.path.exists(calls) else ""
-        r = subprocess.run(["sh", "install.sh"] + flags + ["--yes", "--dry-run"], cwd=repo, env=env, capture_output=True,
-                           text=True, timeout=180, stdin=subprocess.DEVNULL)
+        r = un("--yes", "--dry-run")
         cap["dry"] = r.stdout + r.stderr
         outside = [t for ln in r.stdout.splitlines() if ln.startswith("would remove:") for t in re.findall(r"(?<![\w~])/[\w./-]+", ln)
                    if not under(t, tmp)]
@@ -196,11 +214,22 @@ def scenario(label, repo_edit=None, edit_user_lines=False):
 
         # the real uninstall
         n_calls = len(read(calls).splitlines()) if os.path.exists(calls) else 0
-        r = subprocess.run(["sh", "install.sh"] + flags + ["--yes"], cwd=repo, env=env, capture_output=True,
-                           text=True, timeout=180, stdin=subprocess.DEVNULL)
+        # Claude first: the Codex footprint is still installed, so the shared items stay, with a left: line
+        rc_ = un("--yes", only=flags_c)
+        res["N1: a Claude-only uninstall leaves the shared command links, jobs and Codex files, and says why"] = (
+            rc_.returncode == 0 and all(os.path.islink(p) for p in own_links)
+            and all(os.path.islink(p) for p in skill_links if "/.codex/" in p)
+            and os.path.exists(launcher) and re.search(r"left: .*still installed for Codex", rc_.stdout) is not None
+            and (not IS_MAC or len(os.listdir(os.path.join(home, "Library", "LaunchAgents"))) == 2)
+            and not any(os.path.lexists(p) for p in skill_links if "/.claude/" in p))
+        r = un("--yes", only=flags_x)
+        r.stdout = rc_.stdout + r.stdout
+        r.returncode = r.returncode or rc_.returncode
         cap["uninstall"] = r.stdout + r.stderr
         res["uninstall exits 0 and prints removed: lines and a summary"] = (
             r.returncode == 0 and r.stdout.count("removed:") >= 10 and re.search(r"Removed \d+ of \d+ items?; left \d+\.", r.stdout) is not None)
+        res["B2: a comment block above the user's next table survives"] = (
+            '# my MCP servers\n[mcp_servers.x]\ncommand = "y"\n' in read(ct))
         res["every link install made is gone (commands and skills)"] = not any(os.path.lexists(p) for p in own_links + skill_links)
         res["the launcher is gone"] = not os.path.lexists(launcher)
         new_calls = read(calls).splitlines()[n_calls:] if os.path.exists(calls) else []
@@ -216,6 +245,10 @@ def scenario(label, repo_edit=None, edit_user_lines=False):
         res["settings.json: the user's hook, env, model and the other-checkout hook survive"] = (
             "echo mine" in cmds and "python3 /other/checkout/hooks/checkout_guard.py" in cmds
             and sdoc2.get("env", {}).get("MINE") == "1" and sdoc2.get("model") == "opus")
+        res["N4: non-ASCII text is not escaped, and an empty event the user had is kept"] = (
+            "caf\u00e9" in read(sp) and sdoc2["hooks"].get("PreCompact") == [])
+        res["N5: autoMode.environment is left, with a left: line"] = (
+            sdoc2.get("autoMode") == {"environment": ["mine"]} and re.search(r"left: .*autoMode\.environment", r.stdout) is not None)
         cm = read(os.path.join(claude, "CLAUDE.md"))
         res["CLAUDE.md: install's @import lines and block are gone, the user's @import and lines kept"] = (
             re.findall(r"^@.*$", cm, re.M) == ["@/my/store/MEMORY.md"] and "session-notes:global-store" not in cm and "# my rules\nAlways use pnpm.\n" in cm)
@@ -247,7 +280,8 @@ def scenario(label, repo_edit=None, edit_user_lines=False):
         else:
             res["config.toml: the default model lines are gone"] = "model" not in re.sub(r"\[projects.*", "", ctext, flags=re.S)
         rules = read(os.path.join(codex, "rules", "default.rules"))
-        res["default.rules: codex_save rules gone, the user's rule kept"] = "codex_save" not in rules and 'prefix_rule(pattern=["ls"]' in rules
+        res["B1: default.rules is byte for byte what it was before install (trailing blank line included)"] = (
+            r.returncode == 0 and rules == RULES0)
         res["the profile files install created are gone"] = not any(
             os.path.exists(os.path.join(codex, n + ".config.toml")) for n in ("build", "review"))
         res["foreign link and the user's own wt file are left"] = (
@@ -260,16 +294,14 @@ def scenario(label, repo_edit=None, edit_user_lines=False):
             all(os.path.exists(b) for b in bak_before) and len(baks(home)) > len(bak_before))
         # a second uninstall is a clean no-op
         before = tree_hash(everything)
-        r2 = subprocess.run(["sh", "install.sh"] + flags + ["--yes"], cwd=repo, env=env, capture_output=True,
-                            text=True, timeout=180, stdin=subprocess.DEVNULL)
+        r2 = un("--yes")
         res["a second uninstall removes nothing and writes nothing"] = (
             r2.returncode == 0 and "removed:" not in r2.stdout and "Nothing to remove." in r2.stdout and tree_hash(everything) == before)
         cap["second"] = r2.stdout + r2.stderr
         # without --yes and no terminal: it asks once and removes nothing
         sh("--all", "--yes", "--bin-dir", binx)
         before = tree_hash(everything)
-        r3 = subprocess.run(["sh", "install.sh"] + flags, cwd=repo, env=env, capture_output=True, text=True,
-                            timeout=180, stdin=subprocess.DEVNULL)
+        r3 = un(only=flags_c)
         res["no --yes and no answer: asks 'Remove N items? [y/N]' and removes nothing"] = (
             "Remove " in r3.stdout and "[y/N]" in r3.stdout and "Nothing removed." in r3.stdout and tree_hash(everything) == before)
         return res, cap
@@ -295,6 +327,43 @@ def break_dry_run(repo):
     write(p, new)
 
 
+def n7_catch_all():
+    """A planning step that blows up is reported by name; the other items are still removed; rc is nonzero."""
+    import uninstall
+    tmp = os.path.realpath(tempfile.mkdtemp(prefix="sn-uninstall-n7-"))
+    saved = {k: os.environ.get(k) for k in ("HOME", "SESSION_NOTES_CONFIG")}
+    try:
+        home = os.path.join(tmp, "home")
+        skills = os.path.join(home, ".claude", "skills")
+        os.makedirs(skills)
+        link = os.path.join(skills, "reflect")
+        os.symlink(os.path.join(ROOT, "skills", "reflect"), link)
+        os.environ["HOME"] = home
+        os.environ["SESSION_NOTES_CONFIG"] = os.path.join(tmp, "c.toml")
+        open(os.environ["SESSION_NOTES_CONFIG"], "w").close()
+        if not under(home, tmp):
+            raise SystemExit("sandbox home escaped")
+        real = uninstall.plan_claude_md
+        uninstall.plan_claude_md = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom"))
+        import io
+        import contextlib
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf):
+                rc = uninstall.main(["--repo", ROOT, "--claude", "--claude-dir", os.path.join(home, ".claude"), "--yes"])
+        finally:
+            uninstall.plan_claude_md = real
+        check("N7: a planning step that raises is named in an error: line, the link is still removed, rc is nonzero",
+              rc == 1 and "error: could not plan Claude CLAUDE.md" in buf.getvalue() and not os.path.lexists(link), buf.getvalue())
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     # forcing functions: uninstall.py's lists are install.sh's lists
     import uninstall
@@ -308,6 +377,7 @@ def main():
     check("--help lists --uninstall", "--uninstall" in subprocess.run(["sh", os.path.join(ROOT, "install.sh"), "--help"],
           capture_output=True, text=True, timeout=30).stdout)
 
+    n7_catch_all()
     for label, kw in (("clean", {}), ("user edits", {"edit_user_lines": True})):
         res, cap = scenario(label, **kw)
         for name, ok in res.items():

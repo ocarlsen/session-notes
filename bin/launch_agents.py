@@ -152,7 +152,15 @@ def uninstall(job, home=None, out=None, run=subprocess.run, bootout=False):
     if not os.path.exists(path):
         out.write("%s: not installed\n" % job)
         return 0
-    run(bootout_argv(job) if bootout else ["launchctl", "unload", "-w", path], capture_output=True, text=True)
+    r = run(bootout_argv(job) if bootout else ["launchctl", "unload", "-w", path], capture_output=True, text=True)
+    if bootout and r.returncode != 0:
+        # not loaded (never started, or already stopped) is fine; still loaded means the job keeps running
+        # under a plist we are about to delete, so keep the plist and say so
+        loaded = run(["launchctl", "print", bootout_argv(job)[2]], capture_output=True, text=True)
+        if loaded.returncode == 0:
+            out.write("%s: launchctl bootout failed (rc %s: %s) and the job is still loaded; kept %s\n"
+                      % (job, r.returncode, (r.stderr or "").strip(), path))
+            return 1
     os.remove(path)
     out.write("%s: unloaded and removed %s\n" % (job, path))
     return 0
@@ -249,6 +257,24 @@ def selftest():
         check("uninstall --bootout boots the job out, then removes the plist",
               not installed("bus-nudge", home) and calls[-1][:2] == ["launchctl", "bootout"]
               and calls[-1][2].endswith("/" + label("bus-nudge")))
+        install("bus-nudge", yes=True, home=home, out=Buf(), run=run, platform="darwin")
+
+        def failing(argv, **kw):
+            class R(object):
+                returncode, stderr = (5 if argv[1] == "bootout" else 0), "boom"   # print says: still loaded
+            return R()
+
+        b = Buf()
+        rc = uninstall("bus-nudge", home=home, out=b, run=failing, bootout=True)
+        check("bootout fails and the job is still loaded: plist kept, rc 1",
+              rc == 1 and installed("bus-nudge", home) and "still loaded" in b.text)
+
+        def not_loaded(argv, **kw):
+            class R(object):
+                returncode, stderr = (5 if argv[1] in ("bootout", "print") else 0), "not found"
+            return R()
+        rc = uninstall("bus-nudge", home=home, out=Buf(), run=not_loaded, bootout=True)
+        check("bootout fails but the job is not loaded: plist removed", rc == 0 and not installed("bus-nudge", home))
         b = Buf()
         install("bus-nudge", yes=True, home=home, out=b, run=run, platform="linux")
         check("not macOS: says so, writes nothing",

@@ -810,16 +810,21 @@ otherwise it prints both for you to paste. The same yes adds `SESSION_NOTES`
 project scopes there.
 
 **Uninstall:** `sh install.sh --uninstall [--all] [--codex] [--bin-dir DIR] [--yes] [--dry-run]`
-(`bin/uninstall.py`) takes back what install wrote, for each agent the flags select, and only
-that. `--codex` selects Codex, `--all` adds Claude to it, and with neither flag the Claude side
-runs. Pass the same `--bin-dir` you gave the install, or the command links are not looked at.
-`--dry-run` prints a `would remove:` line per item and writes nothing; a real run asks once
-(`Remove N items? [y/N]`, skipped by `--yes`), prints a `removed:` line per item, then a summary.
+(`bin/uninstall.py`) takes back what install wrote, and only that. It selects the agent the way install
+does, one per run: `--codex` is Codex only, anything else is Claude. Run it once for each agent you
+installed. Two things serve both agents: the LaunchAgents and the command links in `--bin-dir`. A run
+for one agent leaves them, with a `left:` line saying why, while the other agent is still installed for
+this checkout, and the last run removes them. Pass the same `--bin-dir` you gave the install, or the
+command links are not looked at. `--dry-run` prints a `would remove:` line per item and writes nothing; a
+real run asks once (`Remove N items? [y/N]`, skipped by `--yes`), prints a `removed:` line per item, then
+a summary. A step that fails prints an `error:` line naming the item, the rest still run, and the exit
+code is nonzero.
 
-- Both agents: the LaunchAgents whose plist runs this checkout (`launchctl bootout`, then the plist).
-- Claude: the command links in `--bin-dir` and the skill links in `~/.claude/skills` that point
-  into this checkout; this checkout's hook entries and the `SESSION_NOTES` value in
-  `settings.json`; in `CLAUDE.md` the Session tools section (only when it is word for word what
+- Shared (removed by the last agent's run): the LaunchAgents whose plist runs this checkout
+  (`launchctl bootout`, then the plist; if bootout fails and the job is still loaded, the plist is kept
+  and a `left:` line says so) and the command links in `--bin-dir` that point into this checkout.
+- Claude: the skill links in `~/.claude/skills` that point into this checkout; this checkout's hook entries and the `SESSION_NOTES` value in
+  `settings.json` (`autoMode.environment` is left: `environment_render.py` wrote it from your `environment.md`); in `CLAUDE.md` the Session tools section (only when it is word for word what
   install writes), the standing-rules `@import` lines and the marked global-store block.
 - Codex: the skill links in `~/.codex/skills`; this checkout's entries in `hooks.json`; the launcher
   `~/.local/bin/session-notes` (when it runs this checkout and no remaining hook uses it); in
@@ -967,9 +972,10 @@ selftest keys (never your own login). It needs both CLIs; `--scenario` requires 
 6. Everyone hears about it: the merge writes a live-context line; Codex's `$refresh` shows it.
 7. Separate memories: `/reflect` and `$reflect` each write their own store; `bin/nightly_check.py` reports both clean.
 8. The whole story, replayed: the bus log as a timeline.
-9. One command takes it all back: both sessions end, the memory stores and the state home are hashed, then a visible
-   pane runs `sh install.sh --uninstall --all --codex --yes --bin-dir <sandbox bin>`. The scene passes only when the exit
-   code is 0, every link the installs made is gone, no hook entry of the checkout is left in `hooks.json`, the launcher
+9. One command takes it all back: both sessions end and their processes must exit, the memory stores and the state home
+   are hashed, then a visible pane runs `sh install.sh --uninstall --all --yes --bin-dir <sandbox bin>` and
+   `sh install.sh --uninstall --codex --yes --bin-dir <sandbox bin>` (one per agent, in the installs' order; the
+   shared links and jobs go with the second). The scene passes only when both exit codes are 0, every link the installs made is gone, no hook entry of the checkout is left in `hooks.json`, the launcher
    and the marked blocks and `@import` lines are gone, both memory stores and the state home hash byte for byte as
    before, and the stubbed `launchctl` was called only with `bootout`. Then the normal teardown (`--keep` keeps the sandbox).
 

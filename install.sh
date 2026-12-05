@@ -45,10 +45,11 @@
 #   sh install.sh --uninstall [--all] [--codex] [--bin-dir DIR] [--yes] [--dry-run]
 #                                    take back what an install wrote, and only that (bin/uninstall.py):
 #                                    the links, this checkout's hook entries, the marked blocks and
-#                                    appended lines, the launcher, the LaunchAgents; --codex selects
-#                                    Codex, --all adds Claude to it (no flag: Claude). Anything it
-#                                    cannot prove is its own is left, with a line saying how to remove
-#                                    it by hand. Never touches memory, state, environment.md or
+#                                    appended lines, the launcher, the LaunchAgents; one agent per run,
+#                                    as install: --codex is Codex only, otherwise Claude, so run it
+#                                    for each agent you installed (the links and jobs both share stay
+#                                    until the last one goes). Anything it cannot prove is its own is
+#                                    left, with a line saying how to remove it by hand. Never touches memory, state, environment.md or
 #                                    session-notes' own config.toml; keeps every .bak copy.
 #                                    --dry-run prints what it would remove; it asks once without --yes
 #   sh install.sh --git-hooks <repo>  install the session-notes pre-commit into a git repo
@@ -96,11 +97,10 @@ if [ "$GITHOOKS_SET" = 1 ]; then
 fi
 
 # Uninstall: bin/uninstall.py does the work (it proves each item is ours before removing it).
-# --codex selects Codex, --all adds Claude to it; with neither flag the Claude side runs.
+# Agent selection mirrors install: --codex means Codex only, anything else means Claude.
 if [ "$UNINSTALL" = 1 ]; then
-  set -- --repo "$REPO"
-  if [ "$CODEX" = 0 ] || [ "$ALL" = 1 ]; then set -- "$@" --claude --claude-dir "$CLAUDE_DIR"; fi
-  if [ "$CODEX" = 1 ]; then set -- "$@" --codex --codex-dir "${CODEX_HOME:-$HOME/.codex}"; fi
+  set -- --repo "$REPO" --claude-dir "$CLAUDE_DIR" --codex-dir "${CODEX_HOME:-$HOME/.codex}"
+  if [ "$CODEX" = 1 ]; then set -- "$@" --codex; else set -- "$@" --claude; fi
   [ -z "$BIN_DIR" ] || set -- "$@" --bin-dir "$BIN_DIR"
   [ "$YES" = 0 ] || set -- "$@" --yes
   [ "$DRY" = 0 ] || set -- "$@" --dry-run
