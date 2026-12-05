@@ -42,6 +42,15 @@
 #                                    switch: --yes never turns it on (it prints the enable command);
 #                                    it only finishes a copy you already turned on
 #   sh install.sh --dry-run          show what would happen
+#   sh install.sh --uninstall [--all] [--codex] [--bin-dir DIR] [--yes] [--dry-run]
+#                                    take back what an install wrote, and only that (bin/uninstall.py):
+#                                    the links, this checkout's hook entries, the marked blocks and
+#                                    appended lines, the launcher, the LaunchAgents; --codex selects
+#                                    Codex, --all adds Claude to it (no flag: Claude). Anything it
+#                                    cannot prove is its own is left, with a line saying how to remove
+#                                    it by hand. Never touches memory, state, environment.md or
+#                                    session-notes' own config.toml; keeps every .bak copy.
+#                                    --dry-run prints what it would remove; it asks once without --yes
 #   sh install.sh --git-hooks <repo>  install the session-notes pre-commit into a git repo
 #                                    (chains any hook already there; see docs/tools.md, wt)
 #   sh install.sh --codex --bin-dir ~/.local/bin
@@ -63,6 +72,7 @@ YES=0
 CODEX=0
 GITHOOKS=""
 GITHOOKS_SET=0
+UNINSTALL=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -74,6 +84,7 @@ while [ $# -gt 0 ]; do
                  [ -n "$2" ] || { echo "install.sh: --git-hooks needs a non-empty repo path" >&2; exit 2; }
                  GITHOOKS="$2"; GITHOOKS_SET=1; shift 2 ;;
     --codex) CODEX=1; shift ;;
+    --uninstall) UNINSTALL=1; shift ;;
     -h|--help) awk 'NR == 1 { next } /^#/ { print; next } { exit }' "$0"; exit 0 ;;
     *) echo "install.sh: unknown argument $1" >&2; exit 2 ;;
   esac
@@ -82,6 +93,18 @@ done
 if [ "$GITHOOKS_SET" = 1 ]; then
   if [ "$DRY" = 1 ]; then exec python3 "$REPO/bin/wt.py" install-hooks --dry-run "$GITHOOKS"; fi
   exec python3 "$REPO/bin/wt.py" install-hooks "$GITHOOKS"
+fi
+
+# Uninstall: bin/uninstall.py does the work (it proves each item is ours before removing it).
+# --codex selects Codex, --all adds Claude to it; with neither flag the Claude side runs.
+if [ "$UNINSTALL" = 1 ]; then
+  set -- --repo "$REPO"
+  if [ "$CODEX" = 0 ] || [ "$ALL" = 1 ]; then set -- "$@" --claude --claude-dir "$CLAUDE_DIR"; fi
+  if [ "$CODEX" = 1 ]; then set -- "$@" --codex --codex-dir "${CODEX_HOME:-$HOME/.codex}"; fi
+  [ -z "$BIN_DIR" ] || set -- "$@" --bin-dir "$BIN_DIR"
+  [ "$YES" = 0 ] || set -- "$@" --yes
+  [ "$DRY" = 0 ] || set -- "$@" --dry-run
+  exec python3 "$REPO/bin/uninstall.py" "$@"
 fi
 
 # A linked git worktree is deleted when its change merges: never install Codex hooks from one.

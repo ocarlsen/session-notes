@@ -337,6 +337,59 @@ def merge(existing, launcher):
     return out
 
 
+def _same_path(a, b):
+    return os.path.realpath(os.path.expanduser(a)) == os.path.realpath(os.path.expanduser(b))
+
+
+def ours_here(hook, repo):
+    """True for an owned handler that provably runs THIS checkout: a launcher-form entry whose
+    launcher bakes `repo`, or an old-form `python3 <repo>/hooks/<name>.py` entry. An owned entry
+    that names another checkout, or a launcher that is gone or unreadable, is not provably ours."""
+    if not owned(hook):
+        return False
+    toks = _split(hook["command"])[1:]
+    lh = _launcher_hook(toks)
+    if lh:
+        baked = _baked_repo(lh[0])
+        return baked is not None and _same_path(baked, repo)
+    return any(os.path.basename(t) in OWNED and os.path.basename(os.path.dirname(t)) == "hooks"
+               and _same_path(os.path.dirname(os.path.dirname(t)), repo) for t in toks)
+
+
+def unmerge(existing, repo):
+    """(hooks dict after removing this checkout's entries, removed commands, left commands).
+    `left` lists owned-looking entries that are not provably this checkout's. `existing` is not
+    modified; every other entry and event stays exactly as it was."""
+    validate(existing)
+    out = json.loads(json.dumps(existing))
+    hooks = out.get("hooks", {})
+    removed, left = [], []
+    for event in list(hooks):
+        kept = []
+        for g in hooks[event]:
+            hs = g.get("hooks")
+            if not hs:
+                kept.append(g)
+                continue
+            rest = []
+            for x in hs:
+                if ours_here(x, repo):
+                    removed.append(x["command"])
+                else:
+                    if owned(x):
+                        left.append(x["command"])
+                    rest.append(x)
+            if rest:
+                kept.append(dict(g, hooks=rest))
+        if kept:
+            hooks[event] = kept
+        elif hooks[event]:
+            del hooks[event]  # emptied by the removal
+    if "hooks" in out and not out["hooks"] and removed:
+        del out["hooks"]
+    return out, removed, left
+
+
 def render(data):
     return json.dumps(data, indent=2) + "\n"
 
@@ -1043,6 +1096,34 @@ def selftest():
         check("corrupt file refused untouched",
               quiet(["merge", "--repo", ra, "--file", path, "--launcher", lc]) == 1
               and open(path).read() == "{broken")
+        # unmerge: only entries that provably run THIS checkout go; everything else stays
+        um = os.path.join(tmp, "um")
+        os.makedirs(um)
+        repo_a, repo_b = os.path.join(um, "a"), os.path.join(um, "b")
+        for r in (repo_a, repo_b):
+            os.makedirs(r)
+        la, lb = os.path.join(um, "bin-a", "session-notes"), os.path.join(um, "bin-b", "session-notes")
+        for r, l in ((repo_a, la), (repo_b, lb)):
+            write_launcher(r, l)
+        base = merge({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "python3 /opt/mine.py"}]}]}}, la)
+        base["hooks"]["Stop"].append({"hooks": [{"type": "command", "command": new("session_bus_hook", lb)}]})
+        base["hooks"]["PreToolUse"].append(
+            {"hooks": [{"type": "command", "command": oldpre + os.path.join(repo_b, "hooks", "checkout_guard.py")}]})
+        got, removed, left = unmerge(base, repo_a)
+        gcmds = [h["command"] for gs in got["hooks"].values() for g in gs for h in g["hooks"]]
+        check("unmerge: this checkout's launcher entries are removed", removed and not any(la in c for c in gcmds))
+        check("unmerge: the user's own hook survives", "python3 /opt/mine.py" in gcmds)
+        check("unmerge: an entry whose launcher bakes another checkout survives and is reported",
+              new("session_bus_hook", lb) in gcmds and new("session_bus_hook", lb) in left)
+        check("unmerge: an old-form entry naming another checkout survives and is reported",
+              any(c.endswith(os.path.join(repo_b, "hooks", "checkout_guard.py")) for c in left))
+        got2, removed2, _ = unmerge(got, repo_a)
+        check("unmerge: a second pass removes nothing", removed2 == [] and got2 == got)
+        gone = os.path.join(um, "gone", "session-notes")
+        _, removed3, left3 = unmerge({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": new("session_bus_hook", gone)}]}]}}, repo_a)
+        check("unmerge: a launcher that is gone cannot prove the entry is ours", removed3 == [] and len(left3) == 1)
+        check("unmerge: a hooks object that holds only our entries is dropped",
+              "hooks" not in unmerge(merge({}, la), repo_a)[0])
     print("%d failed" % len(fails) if fails else "all ok")
     return 1 if fails else 0
 

@@ -809,18 +809,33 @@ otherwise it prints both for you to paste. The same yes adds `SESSION_NOTES`
 `config.example.toml` to `~/.config/session-notes/config.toml` and list your
 project scopes there.
 
-**Uninstall:** remove the symlinks `install.sh` created, by hand, there is no
-`--uninstall` flag. For each skill, `rm` `${CLAUDE_HOME:-~/.claude}/skills/<name>`
-(one per directory under `skills/`). If you passed `--bin-dir`, `rm` each
-linked tool name (`session_peers`, `session_bus`, `bcast`, `bus_nudge`,
-`handoff_session`, `wt`, `reflect_lock`, `append_memory_index`, `memory_index_lint`,
-`boot_budget`, `memory_hygiene_canary`, `notes_config`) from that directory.
-The hooks and the `CLAUDE.md` lines come out by hand too (the
-`.bak-session-notes` copies are the files as they were before the first install): delete every entry under `SessionStart`,
-`UserPromptSubmit`, `Stop`, `Notification` and `PostToolUse` that points at
-this repo, and the `## Session tools` block from any `CLAUDE.md` that has it. (`make hooks`
-is unrelated: it only points this repo's own git at `.githooks` for the
-pre-commit leak scan, not Claude Code's hooks.)
+**Uninstall:** `sh install.sh --uninstall [--all] [--codex] [--bin-dir DIR] [--yes] [--dry-run]`
+(`bin/uninstall.py`) takes back what install wrote, for each agent the flags select, and only
+that. `--codex` selects Codex, `--all` adds Claude to it, and with neither flag the Claude side
+runs. Pass the same `--bin-dir` you gave the install, or the command links are not looked at.
+`--dry-run` prints a `would remove:` line per item and writes nothing; a real run asks once
+(`Remove N items? [y/N]`, skipped by `--yes`), prints a `removed:` line per item, then a summary.
+
+- Both agents: the LaunchAgents whose plist runs this checkout (`launchctl bootout`, then the plist).
+- Claude: the command links in `--bin-dir` and the skill links in `~/.claude/skills` that point
+  into this checkout; this checkout's hook entries and the `SESSION_NOTES` value in
+  `settings.json`; in `CLAUDE.md` the Session tools section (only when it is word for word what
+  install writes), the standing-rules `@import` lines and the marked global-store block.
+- Codex: the skill links in `~/.codex/skills`; this checkout's entries in `hooks.json`; the launcher
+  `~/.local/bin/session-notes` (when it runs this checkout and no remaining hook uses it); in
+  `config.toml` the appended `[shell_environment_policy]` and `[sandbox_workspace_write]` tables
+  (only when they hold nothing of yours), the default model lines (only at the values install set)
+  and the marked environment block; the `codex_save` allow rules and the marked environment block in
+  `rules/default.rules`; the marked block in `AGENTS.md`; the `build` and `review` profile files when
+  unchanged.
+
+Anything it cannot prove is its own is left, and a `left:` line says what and how to remove it by
+hand: a link to somewhere else, a file where install would have put a link, a hook entry for another
+checkout, an edited Session tools section, a default you changed. It never touches memory stores,
+the state home (`~/.local/state/session-notes`), `environment.md` or session-notes' own
+`config.toml`. Before it edits a file it copies it to `<file>.bak-session-notes-<UTC stamp>`; no
+backup is ever overwritten or pruned, and install's `.bak` copies stay. (`make hooks` is unrelated:
+it only points this repo's own git at `.githooks` for the pre-commit leak scan.)
 
 ### tmux setup
 
@@ -951,7 +966,12 @@ selftest keys (never your own login). It needs both CLIs; `--scenario` requires 
    fails the scene.
 6. Everyone hears about it: the merge writes a live-context line; Codex's `$refresh` shows it.
 7. Separate memories: `/reflect` and `$reflect` each write their own store; `bin/nightly_check.py` reports both clean.
-8. The whole story, replayed: the bus log as a timeline; then the normal teardown (`--keep` keeps the sandbox).
+8. The whole story, replayed: the bus log as a timeline.
+9. One command takes it all back: both sessions end, the memory stores and the state home are hashed, then a visible
+   pane runs `sh install.sh --uninstall --all --codex --yes --bin-dir <sandbox bin>`. The scene passes only when the exit
+   code is 0, every link the installs made is gone, no hook entry of the checkout is left in `hooks.json`, the launcher
+   and the marked blocks and `@import` lines are gone, both memory stores and the state home hash byte for byte as
+   before, and the stubbed `launchctl` was called only with `bootout`. Then the normal teardown (`--keep` keeps the sandbox).
 
 The consent hook (the Claude `settings.json` and the Codex `hooks.json` entries) and `wt` keep their grants and
 `seen/` markers in the sandbox (they are normally under the user's real home, so the sandbox swaps in two small
