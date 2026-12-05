@@ -158,8 +158,8 @@ def cmd_hooks(args):
 
 
 def cmd_claude_md(args):
-    with open(args.snippet) as fh:
-        snippet = fh.read().rstrip("\n") + "\n"
+    import rules_block  # the one home of the {SESSION_BUS} rendering
+    snippet = rules_block.snippet_text(args.snippet).rstrip("\n") + "\n"
     first = snippet.splitlines()[0]
     try:
         with open(args.file) as fh:

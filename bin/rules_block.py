@@ -44,6 +44,7 @@ import argparse
 import difflib
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -160,6 +161,20 @@ def rule_files(workflow=None):
     return (CORE, WORKFLOW, REVIEW) if workflow_enabled(workflow) else (CORE,)
 
 
+SESSION_BUS_TOKEN = "{SESSION_BUS}"
+
+
+def session_bus_cmd(repo=REPO):
+    """The send command as the Codex allow rule spells it: python3 <realpath repo>/bin/session_bus.py.
+    The one place the path is built; snippets carry SESSION_BUS_TOKEN and every installer renders it here."""
+    return "python3 " + shlex.quote(os.path.join(os.path.realpath(repo), "bin", "session_bus.py"))
+
+
+def snippet_text(path, repo=REPO):
+    """A snippet file's text with SESSION_BUS_TOKEN replaced by this checkout's send command."""
+    return read_text(path).replace(SESSION_BUS_TOKEN, session_bus_cmd(repo))
+
+
 def ensure_nl(text):
     return text if text.endswith("\n") else text + "\n"
 
@@ -168,7 +183,7 @@ SEP = "\n---\n\n"
 
 
 def render(repo=REPO, local=None, workflow=None):
-    snippet = read_text(os.path.join(repo, "AGENTS.snippet.md"))
+    snippet = snippet_text(os.path.join(repo, "AGENTS.snippet.md"), repo)
     docs = []
     for rel in rule_files(workflow):
         path = os.path.join(repo, rel)
@@ -192,7 +207,7 @@ def snippet_headings(repo=REPO):
 
 
 def known_lines(repo=REPO):
-    text = read_text(os.path.join(repo, "AGENTS.snippet.md"))
+    text = snippet_text(os.path.join(repo, "AGENTS.snippet.md"), repo)
     return {ln.strip() for ln in split_lines(text) if ln.strip()} | set(OLD_WORDING)
 
 
@@ -1614,6 +1629,8 @@ def main(argv=None):
         p.add_argument("--dry-run", "-n", action="store_true")
         p.add_argument("--yes", "-y", action="store_true", help="accepted for install.sh; never prompts")
     sub.add_parser("claude-lines")
+    p = sub.add_parser("snippet")
+    p.add_argument("--file", required=True)
     p = sub.add_parser("codex-defaults")
     p.add_argument("--config", required=True)
     p.add_argument("--dry-run", "-n", action="store_true")
@@ -1636,6 +1653,9 @@ def main(argv=None):
             return cmd_apply(args.file, args.dry_run)
         if args.cmd == "claude-apply":
             return cmd_claude_apply(args.file, args.dry_run)
+        if args.cmd == "snippet":
+            sys.stdout.write(snippet_text(args.file))
+            return 0
         if args.cmd == "claude-lines":
             print("\n".join(claude_lines()))
             return 0

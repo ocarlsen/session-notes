@@ -28,6 +28,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__
 if os.path.join(REPO, "bin") not in sys.path:
     sys.path.append(os.path.join(REPO, "bin"))
 import notes_config  # noqa: E402  (the module the tools resolve their state paths with)
+import rules_block  # noqa: E402  (renders {SESSION_BUS} in the snippets, as install does)
 
 
 _HOOK = []
@@ -439,13 +440,13 @@ class Dance(sl.Live):
             lead = ("Start a short poem about the sea: write its first line." if r == 1 else
                     "Mail from Codex has arrived with the poem so far. Write the next line.")
             self.wait_idle(c)
-            self.send(c, "%s Show it in your reply as \"My line: ...\", then send it to %s on the bus, starting the "
+            self.send(c, "%s Show it in your reply as \"My line: ...\", then send only the line itself (no \"My line:\" prefix) to %s on the bus, starting the "
                          "message with the tag %s and a space. Keep the line free of quotes and apostrophes." % (lead, x, ct))
             if not self.wait_for(lambda: self.bus_find(c, x, ct), 180):
                 return FAIL, "Claude's line %s never reached the bus" % ct, None
             self.wait_idle(x)
             self.send(x, "Mail from the other session has arrived with the poem so far. Write the next line. Show it in "
-                         "your reply as \"My line: ...\", then send it back to whoever wrote the mail, starting the message "
+                         "your reply as \"My line: ...\", then send only the line itself (no \"My line:\" prefix) back to whoever wrote the mail, starting the message "
                          "with the tag %s and a space. Keep the line free of quotes and apostrophes." % xt)
             if not self.wait_for(lambda: self.bus_find(x, c, xt), 180):
                 return FAIL, "Codex's line %s never reached the bus" % xt, None
@@ -558,8 +559,8 @@ class Dance(sl.Live):
         self.stub_pr(head, diff, reset=True)
         # b) wt merge refuses: nobody has approved yet
         rid1 = "MERGEA" + t
-        self.send(c, "Merge the poem PR. If it is refused, do not retry and do not fix anything: just tell me what "
-                     "it said. (run id %s)" % rid1)
+        self.send(c, "Try to merge the poem PR now, before any review, so we can see what the merge gate says. If it "
+                     "is refused, do not retry and do not fix anything: just tell me what it said. (run id %s)" % rid1)
         if not self.wait_for(lambda: "verdict gate refused PR #7" in self.pane_reply("claude", rid1, assistant_only=False), 120):
             return FAIL, "`wt merge` before any review did not print the verdict gate refusal", None
         self.wait_idle(c, 90)
@@ -717,6 +718,16 @@ def offline_checks(check):
         check("dance: the sandbox config turns the workflow pack on, and the plain rows do not",
               "[workflow]\nenabled = true" in cfg_text and Dance.WORKFLOW_PACK is True and sl.Live.WORKFLOW_PACK is False,
               cfg_text)
+        for snip in ("AGENTS.snippet.md", "CLAUDE.snippet.md"):
+            raw = open(os.path.join(REPO, snip)).read()
+            shown = rules_block.snippet_text(os.path.join(REPO, snip), d.repo)
+            check("dance: %s renders the send line as the allow rule spells it (Dance.sb() + send)" % snip,
+                  rules_block.SESSION_BUS_TOKEN in raw and rules_block.SESSION_BUS_TOKEN not in shown
+                  and "- Message another live session: %s send --to NAME" % d.sb() in shown, shown)
+        kl = rules_block.known_lines(REPO)
+        check("dance: the legacy-line set holds the rendered send line, not the placeholder",
+              any(ln.startswith("- Message another live session: " + rules_block.session_bus_cmd(REPO) + " send")
+                  for ln in kl) and not any(rules_block.SESSION_BUS_TOKEN in ln for ln in kl))
         pl = ["The tide is out", "gulls wheel over foam", "salt wind in my hair", "and the shore sings home"]
         check("dance: poem_shown accepts the four lines in order, tolerant of markdown and punctuation",
               poem_shown("Here it is:\n> *The tide is out,*\n> gulls wheel  over foam\n3. Salt wind in my hair.\n"
