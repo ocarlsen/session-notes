@@ -19,8 +19,10 @@ error that names the file: it is never overwritten. On a no, the block is printe
 by-hand merge instead.
 """
 import argparse
+import difflib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -158,29 +160,60 @@ def cmd_hooks(args):
     return 0
 
 
+# Lines of CLAUDE.snippet.md in older versions: only lines that are known snippet wording may be rewritten.
+OLD_SNIPPET_LINES = (
+    '- Hand a task to a new session: handoff_session --name NAME --prompt "the task".',
+    "  Never type into a session that already exists.",
+    "- Who is running, who launched whom, what a session shows: session_peers [--tree | --peek NAME | --me]",
+    "- bcast is the user's command, never yours: it types into other sessions as them.",
+    # the first send wording (resolved a BIN directory at run time)
+    '- Message another live session: python3 BIN/session_bus.py send --to NAME "text" (BIN is the bin',
+    '  directory `wt` is linked from: dirname "$(readlink -f "$(command -v wt)")"). session_peers lists NAMEs.',
+)
+SEND_LINE = re.compile(r'^- Message another live session: python3 \S+/bin/session_bus\.py send --to NAME "text" '
+                       r'\(session_peers lists NAMEs\)\.$')
+
+
 def refresh_section(args, current, snippet, first):
     """The session-notes section is already in CLAUDE.md: bring it to the current rendered snippet.
-    Only the lines from its heading to the next heading (or EOF) change, and blank lines after it stay;
-    everything else is byte-identical, so a user's own lines survive. Idempotent."""
+    Strict: only the heading plus the consecutive lines after it that are known snippet wording (current,
+    older, or the send line naming another checkout) may be rewritten. The span stops at the first other
+    line, and nothing past it is touched (user lines, the global-store block). An unknown line sitting
+    among known ones is never removed: the change is shown and left to the user."""
     lines = current.splitlines(keepends=True)
-    start = next(i for i, ln in enumerate(lines) if ln.rstrip("\r\n") == first)
-    end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("#")), len(lines))
-    core_end = end
-    while core_end > start + 1 and not lines[core_end - 1].strip():
-        core_end -= 1
-    old = [ln.rstrip("\r\n") for ln in lines[start:core_end]]
-    new = snippet.splitlines()
+    bare = [ln.rstrip("\r\n") for ln in lines]
+    known = set(snippet.splitlines()) | set(OLD_SNIPPET_LINES)
+    is_known = lambda t: t in known or bool(SEND_LINE.match(t))
+    start = bare.index(first)
+    end = start + 1
+    while end < len(lines) and is_known(bare[end]):
+        end += 1
+    old, new = bare[start:end], snippet.splitlines()
     if old == new:
         print("CLAUDE.md: %s already has the current %r section." % (tilde(args.file), first))
         return 0
-    print("CLAUDE.md: %s has an older %r section. It becomes:" % (tilde(args.file), first))
-    print("".join("  " + line + "\n" for line in new), end="")
+    # a known line further down the same section (before the next heading) means an unknown line sits inside it
+    stray = []
+    for k in range(end, len(lines)):
+        if bare[k].startswith("#"):
+            break
+        if is_known(bare[k]) and bare[k] != first:
+            stray.append(bare[k])
+    diff = "".join("  %s\n" % ln for ln in difflib.unified_diff(old, new, "current", "new", lineterm="", n=1))
+    if stray:
+        print("CLAUDE.md: %s has an edited %r section: an unrecognised line sits among the snippet lines, so "
+              "nothing was changed." % (tilde(args.file), first))
+        print("The snippet lines it would replace and what would replace them:")
+        print(diff, end="")
+        print("Edit the section by hand to match the new lines.")
+        return 0
+    print("CLAUDE.md: %s has an older %r section. Change:" % (tilde(args.file), first))
+    print(diff, end="")
     if ask("Update it?", args.yes):
-        tail = lines[core_end:]
-        write_atomic(args.file, "".join(lines[:start]) + snippet + "".join(tail))
+        write_atomic(args.file, "".join(lines[:start]) + snippet + "".join(lines[end:]))
         print("Updated (backup: %s)." % tilde(args.file + BACKUP))
     else:
-        print("Skipped. Paste the lines above over the old section by hand.")
+        print("Skipped. Paste the new lines over the old section by hand.")
     return 0
 
 
@@ -279,38 +312,66 @@ def selftest():
         fresh = os.path.join(d, "fresh.md")
         write_atomic(fresh, "a\n")
         check("a new file is not left 0600", (os.stat(fresh).st_mode & 0o777) != 0o600)
-    # N3/N2: a re-install refreshes the section in place, renders the {SESSION_BUS} token, keeps the user's lines
+    # a re-install refreshes only the snippet's own lines, renders {SESSION_BUS}, keeps everything else
     import rules_block
     with tempfile.TemporaryDirectory() as d:
-        sn = os.path.join(d, "snippet.md")
-        with open(sn, "w") as fh:
-            fh.write("## Session tools (session-notes)\n- hand off\n- send: {SESSION_BUS} send --to NAME\n- bcast\n")
+        sn = os.path.join(rules_block.REPO, "CLAUDE.snippet.md")
         want_cmd = rules_block.session_bus_cmd(rules_block.REPO)
+        cur = rules_block.snippet_text(sn)
+        cur = cur.rstrip("\n") + "\n"
+        head = cur.splitlines()[0] + "\n"
+        old5 = head + "".join(ln + "\n" for ln in (
+            '- Hand a task to a new session: handoff_session --name NAME --prompt "the task".',
+            "  Never type into a session that already exists.",
+            "- Who is running, who launched whom, what a session shows: session_peers [--tree | --peek NAME | --me]",
+            "- bcast is the user's command, never yours: it types into other sessions as them."))
         cp = os.path.join(d, "CLAUDE.md")
-        mine_top, mine_bot = "# mine\nmy own line\n\n", "\n## My notes\n- keep me\n"
-        old_sec = "## Session tools (session-notes)\n- hand off\n- bcast\n"
-        with open(cp, "w") as fh:
-            fh.write(mine_top + old_sec + mine_bot)
         args = argparse.Namespace(file=cp, snippet=sn, yes=True)
-        cmd_claude_md(args)
-        text = open(cp).read()
-        sec = "## Session tools (session-notes)\n- hand off\n- send: %s send --to NAME\n- bcast\n" % want_cmd
-        check("claude-md refresh: an old section is upgraded in place, rendered, user lines untouched",
-              text == mine_top + sec + mine_bot)
-        check("claude-md refresh: the written file has no {SESSION_BUS} token and the rendered send command",
-              "{SESSION_BUS}" not in text and want_cmd + " send" in text)
-        check("claude-md refresh: the old file is kept as a backup", open(cp + BACKUP).read() == mine_top + old_sec + mine_bot)
-        cmd_claude_md(args)
-        check("claude-md refresh: a second run changes nothing", open(cp).read() == text)
-        with open(cp, "w") as fh:
-            fh.write(mine_top + sec.replace(want_cmd, "python3 /old/checkout/bin/session_bus.py") + mine_bot)
-        cmd_claude_md(args)
-        check("claude-md refresh: a section naming another checkout gets the current path",
-              open(cp).read() == mine_top + sec + mine_bot)
-        with open(cp, "w") as fh:
-            fh.write(mine_top + old_sec.rstrip("\n"))  # section last, no final newline
-        cmd_claude_md(args)
-        check("claude-md refresh: a section at EOF is refreshed", open(cp).read() == mine_top + sec)
+        top, bot = "# mine\nmy own line\n\n", "\n## My notes\n- keep me\n"
+        user = "Always use pnpm, never npm.\n@~/notes/prefs.md\n"
+        gblock = ("<!-- session-notes:global-store:begin (install.sh rewrites this block; edit outside it) -->\n"
+                  "@~/store/MEMORY.md\n<!-- session-notes:global-store:end -->\n")
+
+        def put(text):
+            with open(cp, "w") as fh:
+                fh.write(text)
+
+        def run():
+            cmd_claude_md(args)
+            return open(cp).read()
+
+        put(top + old5 + bot)
+        text = run()
+        check("claude-md refresh: an old section is upgraded to the current one, user lines untouched",
+              text == top + cur + bot and want_cmd + " send" in text and "{SESSION_BUS}" not in text)
+        check("claude-md refresh: the old file is kept as a backup", open(cp + BACKUP).read() == top + old5 + bot)
+        check("claude-md refresh: a second run changes nothing", run() == text)
+        put(top + cur.replace(want_cmd, "python3 /old/checkout/bin/session_bus.py") + bot)
+        check("claude-md refresh: a section naming another checkout gets the current path", run() == top + cur + bot)
+        put(top + old5.rstrip("\n"))
+        check("claude-md refresh: a section at EOF is refreshed", run() == top + cur)
+        put(top + old5 + user)
+        text = run()
+        check("claude-md refresh: user lines with no heading right under the section survive byte-identical",
+              text == top + cur + user)
+        check("claude-md refresh: ... and a second run is a no-op", run() == text)
+        put(top + old5 + gblock)
+        text = run()
+        check("claude-md refresh: the global-store block right under the section survives", text == top + cur + gblock)
+        check("claude-md refresh: ... and a second run is a no-op", run() == text)
+        put(top + cur + user + gblock)
+        check("claude-md refresh: a current section with user lines and the block below is left alone",
+              run() == top + cur + user + gblock)
+        edited = old5.replace("  Never type", "  MY EDIT: never type")
+        put(top + edited + bot)
+        before = open(cp).read()
+        after = run()
+        check("claude-md refresh: an unknown line inside the section means no write", after == before == top + edited + bot)
+        mid = old5.splitlines(keepends=True)
+        mid.insert(2, "my own rule in the middle\n")
+        put(top + "".join(mid) + bot)
+        before = open(cp).read()
+        check("claude-md refresh: an unknown line among the known ones means no write", run() == before)
         # the install.sh paste path: `rules_block.py snippet --file` prints the rendered text
         out = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "rules_block.py"),
                               "snippet", "--file", sn], capture_output=True, text=True)
