@@ -14,12 +14,15 @@ guard and teardown. This file only adds the scenes. Never run it where the OpenA
 capped selftest key: Codex is launched live.
 """
 import glob
+import inspect
 import json
 import os
 import re
 import shlex
 import shutil
+import subprocess
 import sys
+import tempfile
 import time
 
 import selftest_live as sl
@@ -51,6 +54,7 @@ PASS, FAIL = sl.PASS, sl.FAIL
 # Per-scene step tables (feature id, table title, scope). The ids are scene names; `realdirs`
 # is the harness's own closing isolation check and keeps its title and chapter.
 FEATURES = [
+    ("install", "scene 0: install, one setup for both agents", "cli"),
     ("setup", "scene 1: both sessions boot (rules, clock)", "cli"),
     ("mail", "scene 2: mail between the two models", "cli"),
     ("poem", "scene 3: a poem over the bus", "cli"),
@@ -62,6 +66,7 @@ FEATURES = [
     ("realdirs", "real dirs untouched", "both"),
 ]
 CHAPTERS = {
+    "install": "Install once, both agents",
     "setup": "Two agents, one setup",
     "mail": "Mail between models",
     "poem": "A poem, one line each",
@@ -198,6 +203,7 @@ class Dance(sl.Live):
     CHAPTERS = CHAPTERS
     PANE_ROWS = PANE_ROWS
     CLAUDE_PANE, CODEX_PANE = "cA", "xA"
+    INSTALL_AFTER_TMUX = True  # the window opens first: scene 0 shows the install, then the stores are seeded
     WORKFLOW_PACK = True  # wt new / wt pr / wt merge come from rules/workflow.md, which both agents load
 
     def __init__(self, a):
@@ -212,7 +218,7 @@ class Dance(sl.Live):
 
     # -- plan -------------------------------------------------------------------------------
     def build_plan(self):
-        """The 8 scenes in order, then the isolation check."""
+        """The 9 scenes in order (scene 0 is the install), then the isolation check."""
         return [(fid, "both") for fid, _t, _s in self.FEATURES]
 
     # -- helpers ----------------------------------------------------------------------------
@@ -385,16 +391,89 @@ class Dance(sl.Live):
             self.wait_idle(n, 150)
 
     # -- orchestration --------------------------------------------------------------------------
-    def run_steps(self):
+    def need_both(self):
         if not (self.have["claude"] and self.have["codex"]):
             raise sl.Abort("the dance needs both CLIs (%s)" % "; ".join(
                 "%s: %s" % (c, self.why.get(c, "login failed" if self.login_failed else "unavailable"))
                 for c in ("claude", "codex") if not self.have[c]))
+
+    def run_steps(self):
+        self.need_both()  # the keys and binaries, before any cost
+        self.do("install", "both", self.scene_install)
+        if any(r["feature"] == "install" and r["status"] != PASS for r in self.results):
+            raise sl.Abort("the install failed; no later scene can run (see the install row's log)")
+        self.need_both()  # the Codex login ran after the install
         self.prepare()
         for fid, fn in (("setup", self.scene_setup), ("mail", self.scene_mail), ("poem", self.scene_poem),
                         ("guard", self.scene_guard), ("review", self.scene_review), ("news", self.scene_news),
                         ("memory", self.scene_memory), ("replay", self.scene_replay)):
             self.do(fid, "both", fn)
+
+    # -- scene 0 --------------------------------------------------------------------------------
+    def install_script(self, cmds, rcdir, silent=None):
+        """A sh script that runs each (log, argv) in the repo, shows its output and tees it to its log,
+        and keeps the command's own exit code in rcdir/<n> (tee's would hide it). Stops at the first failure.
+        `silent` maps a step index to a shell line run, not shown, just before that step."""
+        silent = silent or {}
+        head = ('step() {\n  rcf=$1; lg=$2; shift 2\n  printf \'$ %s\\n\' "$*" | tee -a "$lg"\n'
+                '  { "$@" </dev/null; echo $? >"$rcf"; } 2>&1 | tee -a "$lg"\n'
+                '  test "$(cat "$rcf" 2>/dev/null)" = 0\n}\n')
+        steps = " && ".join(("%s && " % silent[i] if i in silent else "") +
+                            "step %s %s %s" % (shlex.quote(os.path.join(rcdir, str(i))),
+                                               shlex.quote(os.path.join(self.logs, log)),
+                                               " ".join(shlex.quote(x) for x in argv))
+                            for i, (log, argv) in enumerate(cmds))
+        return head + steps + "\nsleep 4\n"
+
+    def scene_install_commands(self):
+        """Scene 0's commands: the suite's two installs, then the render env_apply runs (same script, same args)."""
+        return self.install_commands() + [("env-apply.txt", ["python3", "bin/environment_render.py", "apply", "--yes"])]
+
+    def scene_install(self):
+        """What a new user runs, on screen: both installs, then the environment render. The same argv and
+        log files as the suite's off-screen install; the exit codes are the commands' own."""
+        cmds = self.scene_install_commands()
+        rcdir = os.path.join(self.root, "install-rc")
+        os.makedirs(rcdir, exist_ok=True)
+        # The filled-in environment.md lands after the installs, as a new user's would: the installs see no
+        # file and copy the blank template, then (off screen) the user's entries replace it before the render.
+        staged = os.path.join(rcdir, "environment.md")
+        self.env_write_source(staged)
+        fill = "cp %s %s" % (shlex.quote(staged), shlex.quote(os.path.join(self.root, "environment.md")))
+        script = os.path.join(self.root, "install-scene.sh")
+        with open(script, "w") as fh:
+            fh.write(self.install_script(cmds, rcdir, {len(cmds) - 1: fill}))
+        self.write_status(note="the install a new user runs")
+        self.hold(sl.TITLE_HOLD)
+        self.launch_eph("inst", ["sh", script], cwd=self.repo)
+        self.focus("claude", "inst")
+        try:
+            gone = self.wait_for(lambda: self.tmux("has-session", "-t", "=inst").returncode != 0, 600, 0.5)
+        finally:  # an abort or quit mid-install still leaves redacted logs in a kept sandbox
+            self.write_status(note="")
+            for log, _argv in cmds:  # tee wrote them raw: the same redaction the suite's logs get
+                path = os.path.join(self.logs, log)
+                try:
+                    with open(path, encoding="utf-8", errors="replace") as fh:
+                        text = fh.read()
+                    with open(path, "w") as fh:
+                        fh.write(sl.redact(text))
+                except OSError:
+                    pass
+        if not gone:
+            return FAIL, "the install did not finish in 600s", cmds[0][0]
+        for i, (log, argv) in enumerate(cmds):
+            try:
+                with open(os.path.join(rcdir, str(i))) as fh:
+                    rc = fh.read().strip()
+            except OSError:
+                rc = ""
+            if rc != "0":
+                return FAIL, "`%s` %s" % (" ".join(argv[:4]), "exited rc=%s" % rc if rc else "did not run or end"), log
+        self._env_applied = ""  # the shown render is the one prepare() would run: do not apply twice
+        key, self.deferred_key = self.deferred_key, None
+        self.seed_and_login(key)
+        return PASS, "both installs and the environment render ran on screen and exited 0; the stores were seeded after", None
 
     # -- scene 1 --------------------------------------------------------------------------------
     def scene_setup(self):
@@ -698,8 +777,8 @@ def offline_checks(check):
     check("dance: chapter titles have no dash, at most 8 words, no jargon",
           all(not sl.title_problems(v) for v in CHAPTERS.values()),
           str({k: sl.title_problems(v) for k, v in CHAPTERS.items() if sl.title_problems(v)}))
-    check("dance: the 8 scene titles are the planned ones", [CHAPTERS[f] for f in ids[:8]] == [
-        "Two agents, one setup", "Mail between models", "A poem, one line each", "The guard says no",
+    check("dance: the 9 scene titles are the planned ones", [CHAPTERS[f] for f in ids[:9]] == [
+        "Install once, both agents", "Two agents, one setup", "Mail between models", "A poem, one line each", "The guard says no",
         "One builds, the other reviews", "Everyone hears about it", "Separate memories", "The whole story, replayed"])
     check("dance: negative control, a dashed title is caught", bool(sl.title_problems("Two agents - one setup")))
     ns = argparse.Namespace(only=None, feature=None, keep=False, selftest=False, watch=True, pace=0.0, step=False,
@@ -707,9 +786,47 @@ def offline_checks(check):
     d = Dance(ns)
     try:
         plan = d.build_plan()
-        check("dance: build_plan is the 8 scenes in order, then realdirs, each for both CLIs",
-              plan == [(f, "both") for f in ["setup", "mail", "poem", "guard", "review", "news", "memory", "replay", "realdirs"]],
+        check("dance: build_plan is the 9 scenes in order, then realdirs, each for both CLIs",
+              plan == [(f, "both") for f in ["install", "setup", "mail", "poem", "guard", "review", "news", "memory", "replay", "realdirs"]],
               str(plan))
+        check("dance: the plan starts with the install scene", plan[0] == ("install", "both") and ids[0] == "install", str(plan[:2]))
+        check("dance: only the dance installs after the window opens; the suite installs in setup before tmux",
+              Dance.INSTALL_AFTER_TMUX is True and sl.Live.INSTALL_AFTER_TMUX is False)
+        tdir = tempfile.mkdtemp(prefix="sn-inst-")
+        try:
+            rcd = os.path.join(tdir, "rc")
+            os.makedirs(rcd)
+            saved_logs, d.logs = d.logs, tdir
+            marker = os.path.join(tdir, "silent-ran")
+            try:
+                script = d.install_script([("a.txt", ["sh", "-c", "echo out-a; echo err-a >&2; exit 3"]), ("b.txt", ["true"])],
+                                          rcd, {1: "touch %s" % shlex.quote(marker)})
+            finally:
+                d.logs = saved_logs
+            sp = os.path.join(tdir, "s.sh")
+            with open(sp, "w") as fh:
+                fh.write(script.replace("\nsleep 4\n", "\n"))
+            r = subprocess.run(["sh", sp], cwd=tdir, capture_output=True, text=True, timeout=30)
+            rc0 = open(os.path.join(rcd, "0")).read().strip() if os.path.exists(os.path.join(rcd, "0")) else ""
+            alog = open(os.path.join(tdir, "a.txt")).read() if os.path.exists(os.path.join(tdir, "a.txt")) else ""
+            check("dance: the install script keeps the command's own exit code, tees stdout and stderr, and stops at a failure",
+                  rc0 == "3" and not os.path.exists(os.path.join(rcd, "1")) and not os.path.exists(marker)
+                  and "out-a" in alog and "err-a" in alog and r.returncode != 0, "rc0=%r log=%r" % (rc0, alog))
+            ok_script = d.install_script([("c.txt", ["true"]), ("e.txt", ["true"])], rcd, {1: "touch %s" % shlex.quote(marker)})
+            r2 = subprocess.run(["sh", "-c", ok_script.replace("\nsleep 4\n", "\n")], cwd=tdir, capture_output=True, text=True, timeout=30)
+            check("dance: the silent line runs before its step and is not shown",
+                  r2.returncode == 0 and os.path.exists(marker) and "touch" not in r2.stdout, r2.stdout + r2.stderr)
+        finally:
+            shutil.rmtree(tdir, ignore_errors=True)
+        sc = d.scene_install_commands()
+        check("dance: scene 0's render is the suite env_apply's script and args",
+              sc[-1][0] == "env-apply.txt" and sc[-1][1][1:] == ["bin/environment_render.py", "apply", "--yes"]
+              and "os.path.join(self.repo, \"bin\", \"environment_render.py\"), \"apply\", \"--yes\"]"
+              in inspect.getsource(sl.Live.env_apply), str(sc[-1]))
+        cmds = d.install_commands()
+        check("dance: scene 0 runs the suite's own install argv",
+              [a[:3] for _l, a in cmds] == [["sh", "install.sh", "--all"], ["sh", "install.sh", "--codex"]]
+              and cmds[0][1][-2:] == ["--bin-dir", d.bin], str(cmds))
         check("dance: Live's own tables are untouched", sl.Live.FEATURES is sl.FEATURES and Dance.FEATURES is not sl.FEATURES)
         check("dance: Claude runs Sonnet unless the environment says otherwise",
               d.claude_model == os.environ.get("SELFTEST_CLAUDE_MODEL", "sonnet"), d.claude_model)
