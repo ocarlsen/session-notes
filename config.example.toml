@@ -88,6 +88,16 @@ sweep_roots = ["~/Projects"]
 # path = "~/.claude/CLAUDE.md"
 # bytes = 8000
 
+# [global]
+# # true = the GLOBAL store (MEMORY.md, REFERENCE.md, RESUME.md, memory files) is ONE store shared by
+# # your installed agents, at <shared_stores_dir>/<encoded home>, in every folder (isolated scopes
+# # included; an isolated scope still never shares its SCOPE store). Opt-in and experimental:
+# # nothing turns it on for you. Do NOT uncomment this by
+# # hand: `python3 bin/shared_store.py global-plan` previews the switch and `enable-global`
+# # copies the old stores, verifies, keeps them, and writes this block for you. An existing [global] table makes enable-global ask you to
+# # set the flag yourself and rerun it.
+# shared = true
+
 [wt]
 # bin/wt.py: a worktree per change, and a PR lifecycle gated on a review verdict.
 # Shell command whose stdout is a GitHub token; wt exports it as GH_TOKEN for every gh call.

@@ -16,6 +16,7 @@ import lines already in the file alone (it says so on stderr).
     rules_block.py apply --file PATH [--dry-run]      rewrite the block in PATH
     rules_block.py claude-lines                       the @import lines for a CLAUDE.md
     rules_block.py claude-apply --file PATH [--dry-run]
+    rules_block.py global-import --file PATH [--dry-run]   @import the global store (marked block)
     rules_block.py codex-defaults --config PATH [--dry-run]   set model + effort if unset
     rules_block.py profiles --dir CODEX_DIR [--dry-run]       create build/review profiles
     rules_block.py --selftest
@@ -532,6 +533,57 @@ def cmd_claude_apply(path, dry, repo=REPO, local=None, workflow=None):
             text += "\n"
         new = text + CLAUDE_HEADING + "\n" + "".join(m + "\n" for m in missing)
     return finish(path, old, new, dry, "added the rules to")
+
+
+GLOBAL_BEGIN = "<!-- session-notes:global-store:begin (install.sh rewrites this block; edit outside it) -->"
+GLOBAL_END = "<!-- session-notes:global-store:end -->"
+
+
+def global_import_targets(cfg=None):
+    """[(line, file)]: the @import lines that put the global store's MEMORY.md and RESUME.md in
+    Claude's boot set (REFERENCE.md stays the cold index and is never imported)."""
+    if cfg is None:
+        import notes_config
+        try:
+            cfg = notes_config.load(env=dict(os.environ, SESSION_NOTES_AGENT="claude"))
+        except notes_config.ConfigError as exc:
+            raise RulesError("config: %s" % exc)
+    store = cfg["paths"]["global_store"]
+    return [("@%s" % tilde(os.path.join(store, n)), os.path.join(store, n)) for n in ("MEMORY.md", "RESUME.md")]
+
+
+def cmd_global_import(path, dry, cfg=None):
+    """Wire the global store into a CLAUDE.md (issue #118): a MARKED block of @import lines. A
+    store file the file already imports outside the block (any spelling, resolved the way Claude
+    does) is not repeated, and a stale block is rewritten or removed. Only the block is ever
+    touched; a hand-written line pointing at an OLD store is left for the user to remove."""
+    old = load_existing(path)
+    text = old or ""
+    b, e = text.find(GLOBAL_BEGIN), text.find(GLOBAL_END)
+    if (b < 0) != (e < 0) or e < b and b >= 0:
+        raise RulesError("%s has a damaged session-notes global-store block (one marker, or out of order); "
+                         "fix or remove it by hand" % tilde(path))
+    outside = text if b < 0 else text[:b] + text[e + len(GLOBAL_END):]
+    here = os.path.dirname(os.path.abspath(path))
+    imported = set()
+    for ln in outside.splitlines():
+        t = ln.strip()
+        if t.startswith("@") and len(t) > 1:
+            p = os.path.expanduser(t[1:])
+            imported.add(os.path.realpath(p if os.path.isabs(p) else os.path.join(here, p)))
+    missing = [line for line, target in global_import_targets(cfg) if os.path.realpath(target) not in imported]
+    block = "%s\n%s\n%s\n" % (GLOBAL_BEGIN, "\n".join(missing), GLOBAL_END) if missing else ""
+    if b >= 0:
+        tail = text[e + len(GLOBAL_END):]
+        new = text[:b] + block + (tail[1:] if tail.startswith("\n") else tail)
+    elif block:
+        new = (ensure_nl(text) + "\n" if text.strip() else "") + block
+    else:
+        new = old
+    if new == old or (old is None and not new):
+        print("unchanged: %s" % tilde(path))
+        return 0
+    return finish(path, old, new, dry, "wired the global store into")
 
 
 _KEY_RE = re.compile(r"""^(?:([A-Za-z0-9_-]+)|"([^"\\]*)"|'([^']*)')\s*(?:=|\.)""")
@@ -1631,6 +1683,10 @@ def main(argv=None):
     sub.add_parser("claude-lines")
     p = sub.add_parser("snippet")
     p.add_argument("--file", required=True)
+    p = sub.add_parser("global-import")
+    p.add_argument("--file", required=True)
+    p.add_argument("--dry-run", "-n", action="store_true")
+    p.add_argument("--yes", "-y", action="store_true", help="accepted for install.sh; never prompts")
     p = sub.add_parser("codex-defaults")
     p.add_argument("--config", required=True)
     p.add_argument("--dry-run", "-n", action="store_true")
@@ -1659,6 +1715,8 @@ def main(argv=None):
         if args.cmd == "claude-lines":
             print("\n".join(claude_lines()))
             return 0
+        if args.cmd == "global-import":
+            return cmd_global_import(args.file, args.dry_run)
         if args.cmd == "codex-defaults":
             return cmd_codex_defaults(args.config, args.dry_run)
         if args.cmd == "profiles":

@@ -153,8 +153,150 @@ def main():
         e3 = dict(env, HOME=home3, SESSION_NOTES_CONFIG=cfg3)
         r3 = subprocess.run(["sh", "install.sh", "--codex", "--yes", "--bin-dir", os.path.join(tmp, "bin3")],
                             cwd=repo, env=e3, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
-        check("a Claude home present: state_dir is not pinned", r3.returncode == 0 and open(cfg3).read() == "",
+        # The default flipped to opt-in: `--yes` never enables the shared global store, so the config
+        # stays empty (the earlier version of this check accepted the marked block too).
+        sys.path.insert(0, os.path.join(ROOT, "bin"))
+        import shared_store
+        check("a Claude home present: state_dir is not pinned",
+              r3.returncode == 0 and open(cfg3).read() in ("", shared_store.config_block()),
               (r3.stdout + r3.stderr)[-300:])
+        # stricter twin of the check above: both agent homes, a new install, --yes: the shared store
+        # is opt-in now (it was the default), so the config has no [global] block at all and the state is `new`
+        st3 = subprocess.run([sys.executable, "bin/shared_store.py", "global-state"], cwd=repo, env=e3,
+                             capture_output=True, text=True)
+        check("a Claude home present, new install: the config has NO [global] block and the state is `new`",
+              open(cfg3).read() == "" and shared_store.CONFIG_BEGIN not in open(cfg3).read()
+              and st3.stdout.strip() == "new", repr(open(cfg3).read())[:300] + st3.stdout + st3.stderr[-200:])
+        check("--yes install: prints the enable command instead of enabling the shared global store",
+              "enable-global" in r3.stdout and "opt-in" in r3.stdout, r3.stdout[-400:])
+
+        # a new install answered with empty input (no tty, stdin closed or empty): not enabled either.
+        # install.sh only asks on a terminal; with no terminal it prints the command and enables nothing.
+        home5 = os.path.join(tmp, "home5")
+        os.makedirs(os.path.join(home5, ".claude"))
+        cfg5 = os.path.join(tmp, "config5.toml")
+        open(cfg5, "w").close()
+        e5 = dict(env, HOME=home5, SESSION_NOTES_CONFIG=cfg5)
+        r5 = subprocess.run(["sh", "install.sh", "--codex", "--bin-dir", os.path.join(tmp, "bin5")],
+                            cwd=repo, env=e5, capture_output=True, text=True, timeout=120, input="\n")
+        check("new install, empty answer, no --yes: the config has no [global] block",
+              r5.returncode == 0 and open(cfg5).read() == "", (r5.stdout + r5.stderr)[-400:])
+        check("new install, empty answer: no 'recommended' or [Y/n] wording, opt-in stated",
+              "(recommended)" not in r5.stdout and "[Y/n]" not in r5.stdout and "opt-in" in r5.stdout,
+              r5.stdout[-400:])
+
+        # N1: a user who ALREADY turned the flag on (state `unmigrated`: copy pending) keeps the old
+        # behavior: `--yes` completes the copy. Opt-in only changes the new/upgrade states.
+        home6 = os.path.join(tmp, "home6")
+        os.makedirs(os.path.join(home6, ".claude"))
+        os.makedirs(os.path.join(home6, ".codex", "session-notes", "global"))
+        with open(os.path.join(home6, ".codex", "session-notes", "global", "fact.md"), "w") as fh:
+            fh.write("an old fact\n")
+        cfg6 = os.path.join(tmp, "config6.toml")
+        with open(cfg6, "w") as fh:
+            fh.write(shared_store.config_block())
+        e6 = dict(env, HOME=home6, SESSION_NOTES_CONFIG=cfg6)
+        st6 = subprocess.run([sys.executable, "bin/shared_store.py", "global-state"], cwd=repo, env=e6,
+                             capture_output=True, text=True).stdout.strip()
+        r6 = subprocess.run(["sh", "install.sh", "--codex", "--yes", "--bin-dir", os.path.join(tmp, "bin6")],
+                            cwd=repo, env=e6, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+        st6b = subprocess.run([sys.executable, "bin/shared_store.py", "global-state"], cwd=repo, env=e6,
+                              capture_output=True, text=True).stdout.strip()
+        check("flag already on, copy pending: --yes completes the copy (state unmigrated -> shared)",
+              r6.returncode == 0 and st6 == "unmigrated" and st6b == "shared",
+              "%s -> %s\n%s" % (st6, st6b, (r6.stdout + r6.stderr)[-400:]))
+
+        # N1r: flag on, copy pending, no terminal, no --yes: the text must not say "Not enabled ... opt-in"
+        # (the flag IS on); it names the pending copy and the command that finishes it.
+        home7 = os.path.join(tmp, "home7")
+        os.makedirs(os.path.join(home7, ".claude"))
+        os.makedirs(os.path.join(home7, ".codex", "session-notes", "global"))
+        with open(os.path.join(home7, ".codex", "session-notes", "global", "fact.md"), "w") as fh:
+            fh.write("an old fact\n")
+        cfg7 = os.path.join(tmp, "config7.toml")
+        with open(cfg7, "w") as fh:
+            fh.write(shared_store.config_block())
+        e7 = dict(env, HOME=home7, SESSION_NOTES_CONFIG=cfg7)
+        r7 = subprocess.run(["sh", "install.sh", "--codex", "--bin-dir", os.path.join(tmp, "bin7")],
+                            cwd=repo, env=e7, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+        check("flag on, copy pending, no terminal: says the copy is pending, not 'Not enabled'",
+              r7.returncode == 0 and "copy is still pending" in r7.stdout and "enable-global" in r7.stdout
+              and "Not enabled" not in r7.stdout, r7.stdout[-500:])
+
+        # N2 (round 2 of the global-store review): the [y/N] default on a REAL terminal. Everything above
+        # runs without one, so the prompt was never reached; a pty answers every question with Enter.
+        import pty
+        import select
+        import time
+        home8 = os.path.join(tmp, "home8")
+        os.makedirs(os.path.join(home8, ".claude"))
+        os.makedirs(os.path.join(home8, ".codex"))      # both agents installed: the question is asked
+        cfg8 = os.path.join(tmp, "config8.toml")
+        open(cfg8, "w").close()
+        e8 = dict(env, HOME=home8, SESSION_NOTES_CONFIG=cfg8)
+        mfd, sfd = pty.openpty()
+        proc = subprocess.Popen(["sh", "install.sh", "--codex", "--bin-dir", os.path.join(tmp, "bin8")],
+                                cwd=repo, env=e8, stdin=sfd, stdout=sfd, stderr=sfd, close_fds=True)
+        os.close(sfd)
+        seen, deadline, last = b"", time.time() + 90, 0
+        while proc.poll() is None and time.time() < deadline:
+            ready, _w, _x = select.select([mfd], [], [], 0.5)
+            if ready:
+                try:
+                    chunk = os.read(mfd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                seen += chunk
+            if seen.count(b"[y/N]") > last:     # answer each question with a bare Enter
+                last = seen.count(b"[y/N]")
+                os.write(mfd, b"\n")
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+        os.close(mfd)
+        text8 = seen.decode("utf-8", "replace")
+        check("a real terminal: the global-store question is asked with [y/N]",
+              "Use ONE global store shared by your installed agents" in text8 and "[y/N]" in text8, text8[-500:])
+        check("a real terminal, bare Enter: the global store is NOT enabled (default no)",
+              proc.returncode == 0 and open(cfg8).read() == "" and "Skipped; the global store stays per agent" in text8,
+              str((proc.returncode, open(cfg8).read(), text8[-700:])))
+
+        # Reinstall over a #144 copy, then simulate a normal reflect editing the shared copy.
+        import notes_config
+        slug = notes_config.encode_project_dir(home3)
+        # the shared store is opt-in now: enable it explicitly first, as a user who opted in would
+        en = subprocess.run([sys.executable, "bin/shared_store.py", "enable-global"], cwd=repo, env=e3,
+                            capture_output=True, text=True)
+        check("explicit enable-global on the new install succeeds", en.returncode == 0, (en.stdout + en.stderr)[-300:])
+        legacy = os.path.join(home3, ".codex", "session-notes", "global")
+        dest = os.path.join(home3, ".local", "share", "session-notes", "stores", slug)
+        os.makedirs(legacy, exist_ok=True)
+        for folder in (legacy, dest):
+            with open(os.path.join(folder, "fact.md"), "w") as fh:
+                fh.write("copied fact\n")
+        receipt = ("Merged by shared_store.py migrate from:\n  claude: %s\n  codex:  %s\n"
+                   "Those stores were left untouched; delete them when you are satisfied.\n"
+                   "A scope manifest (the `manifest` key) was NOT copied: it stays where the config "
+                   "points, so do not delete it with the old store.\n"
+                   % (os.path.join(home3, ".claude", "projects", slug, "memory"), legacy))
+        with open(os.path.join(dest, "MIGRATED-FROM.txt"), "w") as fh:
+            fh.write(receipt)
+        preview = subprocess.run(["sh", "install.sh", "--codex", "--dry-run"], cwd=repo, env=e3,
+                                 capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+        check("legacy reinstall preview leaves confirmation for the apply step",
+              preview.returncode == 0 and "already shared" not in preview.stdout
+              and not os.path.exists(os.path.join(dest, ".MIGRATED-FROM.v2.txt")), preview.stdout[-300:])
+        reinstall = subprocess.run(r3.args, cwd=repo, env=e3, capture_output=True, text=True,
+                                   timeout=120, stdin=subprocess.DEVNULL)
+        with open(os.path.join(dest, "fact.md"), "a") as fh:
+            fh.write("edited since verification\n")
+        state = subprocess.run([sys.executable, "bin/shared_store.py", "global-state"], cwd=repo,
+                               env=e3, capture_output=True, text=True, check=True)
+        check("installer records the verified legacy copy before the next reflect",
+              reinstall.returncode == 0 and state.stdout.strip() == "shared",
+              state.stdout + reinstall.stderr[-300:])
 
         # 4. no --bin-dir: nothing linked, and it says so
         rc, out, err = install("--dry-run")

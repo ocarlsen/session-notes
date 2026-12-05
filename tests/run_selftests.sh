@@ -62,6 +62,31 @@ if out=$(python3 "$ROOT/tests/test_state_home.py" 2>&1); then
 else
   echo "FAIL tests/test_state_home.py"; echo "$out" | grep -v '^ok' | sed 's/^/    /'; fail=1
 fi
+if out=$(python3 "$ROOT/tests/test_global_store.py" 2>&1); then
+  echo "PASS tests/test_global_store.py"
+else
+  echo "FAIL tests/test_global_store.py"; echo "$out" | grep -v '^ok' | sed 's/^/    /'; fail=1
+fi
+if out=$(python3 "$ROOT/tests/test_default_deny.py" 2>&1); then
+  echo "PASS tests/test_default_deny.py"
+else
+  echo "FAIL tests/test_default_deny.py"; echo "$out" | grep -v '^ok' | sed 's/^/    /'; fail=1
+fi
+if out=$(python3 "$ROOT/tests/test_fence_legacy.py" 2>&1); then
+  echo "PASS tests/test_fence_legacy.py"
+else
+  echo "FAIL tests/test_fence_legacy.py"; echo "$out" | grep -v '^ok' | sed 's/^/    /'; fail=1
+fi
+if out=$(python3 "$ROOT/tests/test_custom_store_memo.py" 2>&1); then
+  echo "PASS tests/test_custom_store_memo.py"
+else
+  echo "FAIL tests/test_custom_store_memo.py"; echo "$out" | grep -v '^ok' | sed 's/^/    /'; fail=1
+fi
+if out=$(python3 "$ROOT/tests/test_codex_save_hardening.py" 2>&1); then
+  echo "PASS tests/test_codex_save_hardening.py"
+else
+  echo "FAIL tests/test_codex_save_hardening.py"; echo "$out" | grep -v '^ok' | sed 's/^/    /'; fail=1
+fi
 
 if out=$(python3 "$ROOT/tests/consent_guard.py" --selftest 2>&1); then
   echo "PASS tests/consent_guard.py"
