@@ -158,7 +158,7 @@ def main():
         sys.path.insert(0, os.path.join(ROOT, "bin"))
         import shared_store
         check("a Claude home present: state_dir is not pinned",
-              r3.returncode == 0 and open(cfg3).read() in ("", shared_store.config_block()),
+              r3.returncode == 0 and open(cfg3).read() == "",
               (r3.stdout + r3.stderr)[-300:])
         # stricter twin of the check above: both agent homes, a new install, --yes: the shared store
         # is opt-in now (it was the default), so the config has no [global] block at all and the state is `new`
