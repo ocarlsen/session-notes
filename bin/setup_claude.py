@@ -22,6 +22,7 @@ import argparse
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 
@@ -157,6 +158,32 @@ def cmd_hooks(args):
     return 0
 
 
+def refresh_section(args, current, snippet, first):
+    """The session-notes section is already in CLAUDE.md: bring it to the current rendered snippet.
+    Only the lines from its heading to the next heading (or EOF) change, and blank lines after it stay;
+    everything else is byte-identical, so a user's own lines survive. Idempotent."""
+    lines = current.splitlines(keepends=True)
+    start = next(i for i, ln in enumerate(lines) if ln.rstrip("\r\n") == first)
+    end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("#")), len(lines))
+    core_end = end
+    while core_end > start + 1 and not lines[core_end - 1].strip():
+        core_end -= 1
+    old = [ln.rstrip("\r\n") for ln in lines[start:core_end]]
+    new = snippet.splitlines()
+    if old == new:
+        print("CLAUDE.md: %s already has the current %r section." % (tilde(args.file), first))
+        return 0
+    print("CLAUDE.md: %s has an older %r section. It becomes:" % (tilde(args.file), first))
+    print("".join("  " + line + "\n" for line in new), end="")
+    if ask("Update it?", args.yes):
+        tail = lines[core_end:]
+        write_atomic(args.file, "".join(lines[:start]) + snippet + "".join(tail))
+        print("Updated (backup: %s)." % tilde(args.file + BACKUP))
+    else:
+        print("Skipped. Paste the lines above over the old section by hand.")
+    return 0
+
+
 def cmd_claude_md(args):
     import rules_block  # the one home of the {SESSION_BUS} rendering
     snippet = rules_block.snippet_text(args.snippet).rstrip("\n") + "\n"
@@ -167,8 +194,7 @@ def cmd_claude_md(args):
     except FileNotFoundError:
         current = ""
     if first in current.splitlines():
-        print("CLAUDE.md: %s already has %r." % (tilde(args.file), first))
-        return 0
+        return refresh_section(args, current, snippet, first)
     print("Lines to add to %s, so Claude knows the commands:" % tilde(args.file))
     print("".join("  " + line + "\n" for line in snippet.splitlines()), end="")
     if ask("Add them?", args.yes):
@@ -253,6 +279,43 @@ def selftest():
         fresh = os.path.join(d, "fresh.md")
         write_atomic(fresh, "a\n")
         check("a new file is not left 0600", (os.stat(fresh).st_mode & 0o777) != 0o600)
+    # N3/N2: a re-install refreshes the section in place, renders the {SESSION_BUS} token, keeps the user's lines
+    import rules_block
+    with tempfile.TemporaryDirectory() as d:
+        sn = os.path.join(d, "snippet.md")
+        with open(sn, "w") as fh:
+            fh.write("## Session tools (session-notes)\n- hand off\n- send: {SESSION_BUS} send --to NAME\n- bcast\n")
+        want_cmd = rules_block.session_bus_cmd(rules_block.REPO)
+        cp = os.path.join(d, "CLAUDE.md")
+        mine_top, mine_bot = "# mine\nmy own line\n\n", "\n## My notes\n- keep me\n"
+        old_sec = "## Session tools (session-notes)\n- hand off\n- bcast\n"
+        with open(cp, "w") as fh:
+            fh.write(mine_top + old_sec + mine_bot)
+        args = argparse.Namespace(file=cp, snippet=sn, yes=True)
+        cmd_claude_md(args)
+        text = open(cp).read()
+        sec = "## Session tools (session-notes)\n- hand off\n- send: %s send --to NAME\n- bcast\n" % want_cmd
+        check("claude-md refresh: an old section is upgraded in place, rendered, user lines untouched",
+              text == mine_top + sec + mine_bot)
+        check("claude-md refresh: the written file has no {SESSION_BUS} token and the rendered send command",
+              "{SESSION_BUS}" not in text and want_cmd + " send" in text)
+        check("claude-md refresh: the old file is kept as a backup", open(cp + BACKUP).read() == mine_top + old_sec + mine_bot)
+        cmd_claude_md(args)
+        check("claude-md refresh: a second run changes nothing", open(cp).read() == text)
+        with open(cp, "w") as fh:
+            fh.write(mine_top + sec.replace(want_cmd, "python3 /old/checkout/bin/session_bus.py") + mine_bot)
+        cmd_claude_md(args)
+        check("claude-md refresh: a section naming another checkout gets the current path",
+              open(cp).read() == mine_top + sec + mine_bot)
+        with open(cp, "w") as fh:
+            fh.write(mine_top + old_sec.rstrip("\n"))  # section last, no final newline
+        cmd_claude_md(args)
+        check("claude-md refresh: a section at EOF is refreshed", open(cp).read() == mine_top + sec)
+        # the install.sh paste path: `rules_block.py snippet --file` prints the rendered text
+        out = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "rules_block.py"),
+                              "snippet", "--file", sn], capture_output=True, text=True)
+        check("snippet paste path: rendered, no token", out.returncode == 0 and "{SESSION_BUS}" not in out.stdout
+              and want_cmd + " send" in out.stdout)
     print("%d failed" % len(fails) if fails else "all ok")
     return 1 if fails else 0
 
