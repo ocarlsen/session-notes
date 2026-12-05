@@ -603,7 +603,7 @@ Next steps (by hand, on purpose):
 $HOOKS_JSON
 
 3. Paste into a CLAUDE.md (~/.claude/CLAUDE.md, or one project's), so Claude knows the commands:
-$(cat "$REPO/CLAUDE.snippet.md")
+$(python3 "$REPO/bin/rules_block.py" snippet --file "$REPO/CLAUDE.snippet.md" 2>&1)
 
 4. Add the standing rules to the same CLAUDE.md (or run: python3 $SHOWN/bin/rules_block.py claude-apply --file ~/.claude/CLAUDE.md):
 $(python3 "$REPO/bin/rules_block.py" claude-lines 2>&1)

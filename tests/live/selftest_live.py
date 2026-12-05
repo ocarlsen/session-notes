@@ -2262,6 +2262,8 @@ class Quit(Abort):
 
 class Live:
     CLAUDE_TOOLS = ["Bash", "Write", "Edit", "Read", "Skill"]
+    # True = the sandbox config turns the workflow pack on (the dance: wt and review come from the loaded rules).
+    WORKFLOW_PACK = False
     # The step tables a scenario subclass overrides (the defaults are the module-level suite).
     FEATURES = FEATURES
     CHAPTERS = CHAPTERS
@@ -2287,6 +2289,8 @@ class Live:
             os.makedirs(self.claude_dir, exist_ok=True)
         with open(self.cfg, "w") as fh:  # defaults, except where the Claude store lives
             fh.write('[paths]\nglobal_store = "%s/store-claude"\n' % self.root)
+            if self.WORKFLOW_PACK:
+                fh.write('\n[workflow]\nenabled = true\n')
         self.results = []
         self.panes = set()
         self.t0 = time.time()
