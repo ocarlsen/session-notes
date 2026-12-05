@@ -525,48 +525,12 @@ fi
 
 link_commands
 
-PR="python3 $SHOWN/hooks/session_pane_registry.py"
-BUS="python3 $SHOWN/hooks/session_bus_hook.py"
-CONSENT="python3 $SHOWN/hooks/merge_consent.py"
-LIVE="python3 $SHOWN/bin/live.py hook"
-hook() { printf '    {"hooks": [{"type": "command", "command": "%s"}]}' "$1"; }
+# The hook table lives in bin/setup_claude.py (CLAUDE_HOOKS), the one source the nightly check reads too.
 if [ "$ALL" = 1 ]; then
-  EXTRA_PROMPT=",
-$(hook "python3 $SHOWN/hooks/time_sense.py")"
-  EXTRA_EVENTS=',
-  "PostToolUse": [
-    {"matcher": "Write|Edit", "hooks": [{"type": "command", "command": "python3 '"$SHOWN"'/hooks/em_dash_guard.py"}]}
-  ]'
+  HOOKS_JSON=$(python3 "$REPO/bin/setup_claude.py" hooks-json --shown "$SHOWN" --all)
 else
-  EXTRA_PROMPT="" EXTRA_EVENTS=""
+  HOOKS_JSON=$(python3 "$REPO/bin/setup_claude.py" hooks-json --shown "$SHOWN")
 fi
-
-HOOKS_JSON=$(cat <<EOF
-{
-  "SessionStart": [
-$(hook "$PR"),
-$(hook "$LIVE"),
-    {"matcher": "startup|resume", "hooks": [{"type": "command", "command": "python3 $SHOWN/hooks/launch_warning.py"}]}
-  ],
-  "UserPromptSubmit": [
-$(hook "$PR"),
-$(hook "$BUS"),
-$(hook "$CONSENT")$EXTRA_PROMPT
-  ],
-  "Stop": [
-$(hook "$PR"),
-$(hook "$BUS")
-  ],
-  "Notification": [
-    {"matcher": "idle_prompt", "hooks": [{"type": "command", "command": "$PR"}]}
-  ],
-  "PreToolUse": [
-    {"matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash", "hooks": [{"type": "command", "command": "python3 $SHOWN/hooks/checkout_guard.py"}]},
-    {"matcher": "Edit|Write|MultiEdit|Bash", "hooks": [{"type": "command", "command": "python3 $SHOWN/hooks/resume_size_guard.py"}]}
-  ]$EXTRA_EVENTS
-}
-EOF
-)
 
 if [ "$ASK" = 1 ]; then
   set -- ; [ "$YES" = 1 ] && set -- --yes

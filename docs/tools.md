@@ -48,6 +48,17 @@ The README covers the default install: three skills and four commands (`handoff_
   `agent.codex_boot_bytes`. Each run records itself in `paths.last_check`;
   `nightly_check.py status [--max-age-days 8]` prints one line from that record
   (nothing when clean, warning-free and fresh; a warnings-only run prints a one-line count; loud when crashed, stale or never run).
+  It also checks, per installed agent, that the live config registers every hook install
+  writes (`hook_registration.py`): Claude's `settings.json` against the table `CLAUDE_HOOKS` in
+  `bin/setup_claude.py` (the same table `install.sh` builds its hooks block from), Codex's
+  `hooks.json` against `codex_hooks.desired()`. A hook counts as registered when the same event
+  has a command with the same script name, from any directory; the hooks only `install.sh --all`
+  adds (`time_sense`, `em_dash_guard`) are never flagged. Each missing one is a line like
+  `HOOK claude PreToolUse resume_size_guard.py: not registered in ~/.claude/settings.json (...)`;
+  an unreadable or missing config is one `BLIND` line; nothing prints when all is registered. To
+  silence a hook you deliberately run under another name:
+  `python3 bin/hook_registration.py ack add claude PreToolUse resume_size_guard.py` (`ack remove`
+  undoes it, `ack list` shows them; local state in `hook-acks.json` under the shared state dir).
 
 ## Talking between sessions: native first, the bus for two jobs
 

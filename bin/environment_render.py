@@ -1454,6 +1454,14 @@ def selftest():
                     class R(object):
                         returncode, stdout, stderr = 0, "", ""
                     return R()
+            # nightly_check also checks hook registration (fixture only: this test is about the
+            # environment drift, so give both fake homes a config that registers every hook)
+            import codex_hooks, setup_claude
+            sj = os.path.join(ch, "settings.json")
+            prior = json.load(open(sj)) if os.path.exists(sj) else {}
+            prior["hooks"] = json.loads(setup_claude.hooks_json("~/sn"))
+            json.dump(prior, open(sj, "w"))
+            json.dump({"hooks": codex_hooks.desired("/x/session-notes")}, open(os.path.join(xh, "hooks.json"), "w"))
             buf = io.StringIO()
             rc = nightly_check.run_all(env, NoRun(), buf)
             check("nightly_check reports the environment drift (rc 3)",

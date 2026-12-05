@@ -79,7 +79,8 @@ def checks_for(kind):
 
 
 # boot_budget's finding lines (SHARED STORE / GLOBAL STORE are the shared-memory ones)
-FINDING_PREFIXES = ("FILE ", "SCOPE ", "BLIND ", "SHARED STORE ", "GLOBAL STORE")
+# (HOOK is hook_registration's: an expected hook the agent's config does not register)
+FINDING_PREFIXES = ("FILE ", "SCOPE ", "BLIND ", "SHARED STORE ", "GLOBAL STORE", "HOOK ")
 
 
 def count_findings(name, text):
@@ -205,6 +206,7 @@ def _run_checks(env, run, out, checks, models_opener=None):
                 worst = 1
             elif worst != 1:
                 worst = EXIT_FINDINGS
+    worst = max_rc(worst, _hooks_check(env, out, checks, kinds))
     worst = max_rc(worst, _environment_check(env, out, checks))
     return max_rc(worst, _models_check(env, out, checks, models_opener))
 
@@ -214,6 +216,30 @@ def max_rc(a, b):
     if 1 in (a, b):
         return 1
     return max(a, b)
+
+
+def _hooks_check(env, out, checks, kinds):
+    """hook_registration's check per installed agent, in-process: an expected hook the agent's
+    live config (settings.json / hooks.json) does not register is a `HOOK` finding; an unreadable
+    config is one BLIND line. Silent (nothing printed or recorded) when all is registered. Returns 0, 1 or 3."""
+    worst = 0
+    for kind in kinds:
+        try:
+            import hook_registration
+            lines = hook_registration.check_kind(
+                kind, notes_config.load(env=dict(env, SESSION_NOTES_AGENT=kind)))
+        except Exception as exc:  # a crash of THIS check; the others already ran
+            checks.append({"agent": kind, "check": "hook_registration", "status": "crashed", "findings": 0})
+            out.write("== %s: hook_registration (CRASHED %s: %s) ==\n" % (kind, type(exc).__name__, exc))
+            worst = 1
+            continue
+        if not lines:   # silence is the all-clear: no record row either, like the models check
+            continue
+        checks.append({"agent": kind, "check": "hook_registration", "status": "findings",
+                       "findings": sum(1 for ln in lines if ln.startswith(FINDING_PREFIXES))})
+        out.write("== %s: hook_registration (findings) ==\n%s\n" % (kind, "\n".join(lines)))
+        worst = max_rc(worst, EXIT_FINDINGS)
+    return worst
 
 
 def _environment_check(env, out, checks):
@@ -358,6 +384,19 @@ def selftest():
                      % (claude_home, os.path.join(d, "state"), codex_home))
         env = {"SESSION_NOTES_CONFIG": conf, "HOME": d}
 
+        def write_registered_hooks(kind):
+            """A hooks config that registers everything, so the hook_registration check stays
+            silent in the fake homes (its own cases are below and in hook_registration.py)."""
+            import codex_hooks
+            import setup_claude
+            assert os.path.realpath(d) == os.path.realpath(os.path.dirname(claude_home))
+            if kind == "claude":
+                doc, path = {"hooks": json.loads(setup_claude.hooks_json("~/sn"))}, os.path.join(claude_home, "settings.json")
+            else:
+                doc, path = {"hooks": codex_hooks.desired("/x/session-notes")}, os.path.join(codex_home, "hooks.json")
+            with open(path, "w") as fh:
+                json.dump(doc, fh)
+
         def fake(results):
             calls = []
 
@@ -383,6 +422,7 @@ def selftest():
         command_rm = __import__("shutil").rmtree
         command_rm(claude_home)
         os.makedirs(claude_home)
+        write_registered_hooks("claude")
         run, calls = fake({})
         buf = _Buf()
         rc = run_all(env, run, buf)
@@ -391,6 +431,7 @@ def selftest():
                   ("claude", "memory_hygiene_canary.py"), ("claude", "boot_budget.py")])
 
         os.makedirs(codex_home)
+        write_registered_hooks("codex")
         run, calls = fake({("codex", "memory_hygiene_canary.py"): R(3, "## Store: global\n- x")})
         buf = _Buf()
         rc = run_all(env, run, buf)
@@ -510,6 +551,34 @@ def selftest():
             mc.run_check = saved_run_check
         check("models_check: a crash is rc 1, recorded crashed",
               crc == 1 and cchecks[0]["status"] == "crashed" and "CRASHED ZeroDivisionError" in cbuf.text)
+
+        # --- hook_registration through run_all ---
+        run, _ = fake({})
+        sp = os.path.join(claude_home, "settings.json")
+        with open(sp) as fh:
+            good = fh.read()
+        with open(sp, "w") as fh:
+            fh.write(good.replace("resume_size_guard.py", "other_guard.py"))
+        buf = _Buf()
+        rc = run_all(env, run, buf)
+        check("an unregistered hook: rc 3 and one HOOK line naming it",
+              rc == EXIT_FINDINGS and buf.text.count("HOOK claude PreToolUse resume_size_guard.py: not registered in ") == 1
+              and "== claude: hook_registration (findings) ==" in buf.text)
+        with open(os.path.join(d, "state", "last-check.json")) as fh:
+            rows = [c for c in json.load(fh)["checks"] if c["check"] == "hook_registration"]
+        check("... recorded as one findings row", rows == [{"agent": "claude", "check": "hook_registration",
+                                                            "status": "findings", "findings": 1}])
+        check("count_findings-style prefix: HOOK lines are findings",
+              "HOOK " in FINDING_PREFIXES and "BLIND " in FINDING_PREFIXES)
+        os.unlink(sp)
+        buf = _Buf()
+        rc = run_all(env, run, buf)
+        check("no settings.json: rc 3 with one BLIND line, no crash",
+              rc == EXIT_FINDINGS and buf.text.count("BLIND claude: cannot read ") == 1)
+        with open(sp, "w") as fh:
+            fh.write(good)
+        buf = _Buf()
+        check("registered again: silent rc 0", run_all(env, run, buf) == 0 and buf.text == "")
 
         # --- the status record ---
         status_file = os.path.join(d, "state", "last-check.json")
