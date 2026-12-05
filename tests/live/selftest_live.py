@@ -2264,6 +2264,8 @@ class Live:
     CLAUDE_TOOLS = ["Bash", "Write", "Edit", "Read", "Skill"]
     # True = the sandbox config turns the workflow pack on (the dance: wt and review come from the loaded rules).
     WORKFLOW_PACK = False
+    INSTALL_AFTER_TMUX = False  # the suite installs off screen in setup; the dance installs on screen as scene 0
+    deferred_key = None
     # The step tables a scenario subclass overrides (the defaults are the module-level suite).
     FEATURES = FEATURES
     CHAPTERS = CHAPTERS
@@ -2794,14 +2796,23 @@ class Live:
             if os.path.realpath(got or "/nonexistent") != os.path.realpath(os.path.join(self.ghdir, "gh")):
                 raise Abort("a %s login shell in the sandbox resolves gh to %r, not the stub: a real gh could run" % (shell, got))
 
-    def clone_and_install(self):
+    def clone_repo(self):
         head = subprocess.run(["git", "-C", SRC_REPO, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
         self.run(["git", "clone", "-q", "--no-hardlinks", SRC_REPO, self.repo], "clone.txt", check=True)
         self.run(["git", "-C", self.repo, "checkout", "-q", head], "clone.txt", check=True)
         # No remote: nothing in the sandbox clone can push or fetch anywhere.
         self.run(["git", "-C", self.repo, "remote", "remove", "origin"], "clone.txt", check=True)
         self.installed = True  # from here on a stray write could reach the real dirs: always check
+
+    def clone_and_install(self):
+        self.clone_repo()
         self.install_steps()
+
+    def install_commands(self):
+        """The two installs a new user runs, as (log file, argv). One home for the argv: the suite runs them
+        off screen (install_steps) and the dance shows them (scene 0)."""
+        return [("install-claude.txt", ["sh", "install.sh", "--all", "--yes", "--bin-dir", self.bin]),
+                ("install-codex.txt", ["sh", "install.sh", "--codex", "--yes"])]
 
     def install_steps(self):
         """The install a new user runs. Codex-alone: ONLY `install.sh --codex`, commands linked into
@@ -2813,9 +2824,8 @@ class Live:
             if problems:
                 raise Abort("codex-alone install is wrong: " + "; ".join(problems))
             return
-        self.run(["sh", "install.sh", "--all", "--yes", "--bin-dir", self.bin], "install-claude.txt",
-                 cwd=self.repo, check=True)
-        self.run(["sh", "install.sh", "--codex", "--yes"], "install-codex.txt", cwd=self.repo, check=True)
+        for log, argv in self.install_commands():
+            self.run(argv, log, cwd=self.repo, check=True)
 
     def seed_claude(self):
         if self.alone:  # no Claude config; the guard repo the Codex rows use still exists
@@ -3867,14 +3877,18 @@ class Live:
         return PASS, "verdict comment APPROVE at the PR head recorded; wt merge --dry-run passes the gate on it", None
 
     # -- env: render into the sandbox, then judge what each CLI actually loaded ------------------
-    def env_apply(self):
-        """Render a synthetic environment.md into the sandbox once. -> None, or a failure detail."""
-        if getattr(self, "_env_applied", None) is not None:
-            return self._env_applied or None
+    def env_write_source(self):
+        """The synthetic environment.md the render applies."""
         src = os.path.join(self.root, "environment.md")
         with open(src, "w") as fh:
             fh.write("# Environment\n\n- The selftest marker for this run is ENVMARK%s.\n"
                      "- example.invalid is a trusted internal host.\n" % self.tok)
+
+    def env_apply(self):
+        """Render a synthetic environment.md into the sandbox once. -> None, or a failure detail."""
+        if getattr(self, "_env_applied", None) is not None:
+            return self._env_applied or None
+        self.env_write_source()
         r = self.run([sys.executable, os.path.join(self.repo, "bin", "environment_render.py"), "apply", "--yes"],
                      "env-apply.txt", cwd=self.repo, timeout=120)
         self._env_applied = "" if r.returncode == 0 else "environment_render apply rc=%d: %s" % (
@@ -4102,13 +4116,25 @@ class Live:
                 "%s: %s" % kv for kv in sorted(self.why.items())))
         self.plan = self.build_plan()
         self.stub_bins()
+        if self.INSTALL_AFTER_TMUX:  # the dance: the window opens first, its scene 0 installs and then seeds
+            self.clone_repo()
+            self.deferred_key, ok = ok, None
+            self.open_window()
+            return
         self.clone_and_install()
+        self.seed_and_login(ok)
+        ok = None
+        self.open_window()
+
+    def seed_and_login(self, ok):
+        """What needs the install's output files: the seeded stores and the Codex login."""
         self.seed_claude()
         self.seed_codex()
         self.seed_shared()
         if self.have["codex"] and not self.codex_login(ok):
             self.have["codex"], self.login_failed = False, True
-        ok = None
+
+    def open_window(self):
         self.start_tmux()
         if self.watch:
             self.link_socket()

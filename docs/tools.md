@@ -928,6 +928,13 @@ session (right, gpt-6.2-sol) work together in the sandbox, one chapter per scene
 selftest keys (never your own login). It needs both CLIs; `--scenario` requires `--watch` and refuses
 `--feature`, `--only` and `--codex-alone`. The scenes, in order:
 
+0. Install once, both agents: the window opens first, then a visible pane runs what a new user types, in the
+   sandbox: `sh install.sh --all --yes --bin-dir <sandbox bin>`, `sh install.sh --codex --yes`, and
+   `python3 bin/environment_render.py apply --yes` (the dance writes a synthetic `environment.md` first). The
+   output also lands in the same `install-claude.txt`, `install-codex.txt` and `env-apply.txt` logs as the suite's
+   off-screen install, and each command's own exit code decides: a failure fails the scene and stops the run.
+   Only after it passes are the stores seeded and Codex logged in (the suite still installs, seeds and logs in
+   before its window opens).
 1. Two agents, one setup: both sessions boot in the fresh sandbox; the `boot` row's checks (the standing
    rules for Claude, the session-start marker for Codex, a clock line in both).
 2. Mail between models: Claude sends Codex a note over the bus, it arrives through Codex's prompt hook, Codex
