@@ -24,6 +24,10 @@ Commands (each also takes [--scope NAME], see below):
   selftest                   identity + stale-break contract, in a temp dir; 0 = OK
   (--selftest works too)
 
+A shared GLOBAL store ([global] shared = true) adds <global store>/.reflect.lock to every
+reflect, in either agent and in any folder (the lock list is state lock, then the store locks
+sorted by store folder, the order codex_save.py commit uses too).
+
 Lock file: <state_dir>/reflect.lock (state_dir from the config).
 (JSON: id, session, pid, pid_source, ts).
 One GLOBAL lock on purpose: reflects are short (minutes) and rare, and a scope session
@@ -104,6 +108,16 @@ def shared_scope_lock(cfg, scope_name=None, cwd=None):
     return None
 
 
+def global_store_lock(cfg):
+    """<global store>/.reflect.lock when the global store is shared by both agents
+    ([global] shared), else None. EVERY reflect takes it, in either agent and in any folder:
+    a reflect may write the global store, and the state-dir lock alone is two different files
+    (Claude's and Codex's state dirs differ)."""
+    if notes_config.global_shared(cfg):
+        return os.path.join(cfg["paths"]["global_store"], ".reflect.lock")
+    return None
+
+
 def lock_paths(cfg=None):
     """Every lock a reflect takes, in the ONE order they are taken: the state-dir lock first,
     then, for a shared-store scope, <shared store>/.reflect.lock. A LOCK override (selftests)
@@ -112,10 +126,16 @@ def lock_paths(cfg=None):
         return [LOCK]
     cfg = cfg or notes_config.load()
     paths = [notes_config.state_path("reflect.lock", cfg=cfg)]
+    stores = []
     shared = shared_scope_lock(cfg, SCOPE)
     if shared:
-        paths.append(shared)
-    return paths
+        stores.append(shared)
+    glock = global_store_lock(cfg)
+    if glock:
+        stores.append(glock)
+    # The store locks sort by their STORE folder (codex_save.commit_lock_paths sorts the same
+    # way), so every writer takes them in one order.
+    return paths + sorted(stores, key=lambda p: os.path.realpath(os.path.dirname(p)))
 
 
 def lock_path():
@@ -584,6 +604,30 @@ def _selftest_shared_scope():
             check("(c) store lock held elsewhere: refused, and the state lock taken first is released again",
                   r not in ("acquired", "mine") and not os.path.exists(px[0]), (r, os.path.exists(px[0])))
             os.unlink(store_lock)
+
+            # a shared GLOBAL store: every reflect, either agent, any folder, also takes its lock
+            gcfgf = os.path.join(d, "g.toml")
+            with open(cfgf) as src, open(gcfgf, "w") as fh:
+                fh.write(src.read() + "[global]\nshared = true\n")
+            os.environ["SESSION_NOTES_CONFIG"] = gcfgf
+            glock = os.path.join(shared_root, notes_config.global_slug(), ".reflect.lock")
+            gc, gx = setup("claude", qroot), setup("codex", qroot)
+            check("shared global store: a plain folder takes the state lock, then the global lock, in both agents",
+                  len(gc) == len(gx) == 2 and gc[1] == gx[1] == glock and gx[0].startswith(os.path.join(d, "codex")), (gc, gx))
+            check("shared global store: outside every scope too", setup("claude", outside)[-1] == glock)
+            check("shared global store + shared scope: state, global, store (sorted by store folder, as codex_save)",
+                  setup("claude", proot) == [pc[0], glock, store_lock] and setup("codex", proot) == [px[0], glock, store_lock])
+            setup("claude", qroot)
+            cm = me()
+            check("claude plain-folder reflect takes the global lock", acquire_all(*cm) == "acquired" and os.path.isfile(glock))
+            setup("codex", outside)
+            r = acquire_all(*me())
+            check("a Codex reflect elsewhere waits on it (the two state locks are different files)",
+                  r not in ("acquired", "mine") and not os.path.exists(gx[0]), r)
+            setup("claude", qroot)
+            release_all(*cm[:2])
+            check("released: the global lock is gone", not os.path.exists(glock))
+            check("every global-store lock path sits under the sandbox", all(x.startswith(d + os.sep) for x in gc + gx))
     finally:
         os.chdir(real_cwd)
         LOCK, SCOPE = real_lock, real_scope
@@ -870,6 +914,21 @@ def _selftest():
     return 1 if fails else 0
 
 
+def _unmigrated_refusal():
+    """Default-deny: the text refusing a reflect whose shared store (the scope's, or the global
+    one) has no completed migration while an old per-agent store still holds content, else None.
+    A write then would create the shared store ahead of its migration and fork it."""
+    if LOCK is not None:
+        return None
+    cfg = notes_config.load()
+    import shared_store
+    for lock in lock_paths(cfg)[1:]:
+        text = shared_store.check_or_record(cfg, os.path.dirname(lock))
+        if text:
+            return text
+    return None
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     if "--selftest" in sys.argv[1:]:
@@ -894,6 +953,11 @@ def main():
         print("reflect_lock: cannot tell which scope this is: the working folder is gone (%s). "
               "cd to the scope folder or pass --scope NAME." % exc, file=sys.stderr)
         return 3
+    if args.cmd in ("acquire", "wait"):
+        refusal = _unmigrated_refusal()
+        if refusal:
+            print("reflect_lock: " + refusal, file=sys.stderr)
+            return 4
     ident, label, pid, pid_source = my_identity()
     if args.session:
         # An explicit --session names BOTH, so a caller that passes one keeps the

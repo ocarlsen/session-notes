@@ -262,20 +262,22 @@ def global_store():
     return _cfg()["paths"]["global_store"]
 
 
-def budget_table():
+def budget_table(cfg=None):
     """{absolute path: char budget} for every budgeted boot file, BUDGETS merged last."""
-    claude_md = _budget_setting("claude_md_bytes")
-    resume = _budget_setting("resume_bytes")
-    table = {os.path.join(_config_dir(), "CLAUDE.md"): claude_md}
-    gs = global_store()
-    table[os.path.join(gs, "MEMORY.md")] = _budget_setting("global_index_bytes")
+    cfg = cfg or _cfg()
+    budgets = cfg["budgets"]
+    claude_md = budgets["claude_md_bytes"]
+    resume = budgets["resume_bytes"]
+    table = {os.path.join(_config_dir(cfg), "CLAUDE.md"): claude_md}
+    gs = cfg["paths"]["global_store"]
+    table[os.path.join(gs, "MEMORY.md")] = budgets["global_index_bytes"]
     table[os.path.join(gs, "RESUME.md")] = resume
-    for s in _cfg().get("scopes", []):
+    for s in cfg["scopes"]:
         table[os.path.join(s["root"], "CLAUDE.md")] = claude_md
-        table[os.path.join(s["store"], "MEMORY.md")] = _budget_setting("scope_index_bytes")
+        table[os.path.join(s["store"], "MEMORY.md")] = budgets["scope_index_bytes"]
         table[os.path.join(s["store"], "RESUME.md")] = resume
     # Per-file [[budget_file]] entries win over the per-kind defaults above.
-    for b in _cfg().get("budget_file", []):
+    for b in cfg["budget_file"]:
         table[b["path"]] = b["bytes"]
     table.update(BUDGETS)
     return table
@@ -292,12 +294,12 @@ def _tilde(path):
     return path
 
 
-def _config_dir():
+def _config_dir(cfg=None):
     """Claude Code's config dir: the selftest override, else $CLAUDE_CONFIG_DIR (what
     Claude Code itself honors), else paths.claude_home from the config."""
     if CONFIG_DIR_OVERRIDE:
         return CONFIG_DIR_OVERRIDE
-    return os.environ.get("CLAUDE_CONFIG_DIR") or _cfg()["paths"]["claude_home"]
+    return os.environ.get("CLAUDE_CONFIG_DIR") or (cfg or _cfg())["paths"]["claude_home"]
 
 
 def _display(path):
@@ -449,6 +451,52 @@ def native_memory_path(root):
     return os.path.join(_config_dir(), "projects", scope_slug(root), "memory", "MEMORY.md")
 
 
+def unmigrated_findings():
+    """One finding per shared-store scope that is unmigrated (the old per-agent stores hold
+    content and the shared store has no completed migration): its writes are refused until
+    `shared_store.py migrate` runs. Agent-independent, so both check modes report it."""
+    import shared_store
+    out = []
+    for s in _cfg().get("scopes", []):
+        if s.get("shared_store") and shared_store.scope_state(_cfg(), s) == "unmigrated":
+            out.append(f"SHARED STORE {s['name']}: unmigrated: the old per-agent stores hold content and the "
+                       f"shared store has no completed migration, so writes to it are refused. "
+                       f"{shared_store.remedy_text(s['name'], _cfg(), s, include_existing=shared_store.has_content(s['store']))}")
+    return out
+
+
+LATE_LIST_MAX = 5
+
+
+def late_write_findings():
+    """One finding per shared store (an opted-in scope, or the shared global store) whose old
+    per-agent stores hold a file NEWER than the store's completed-migration record: a session
+    wrote there after the switch (one alive across it, native auto memory with the settings line
+    missing, a session started from ~ or a nested folder), where no agent boots from, so the
+    memory is saved and never read or merged. Agent-independent: both check modes report it."""
+    import shared_store
+    cfg = _cfg()
+    targets = [("SHARED STORE %s" % s["name"], s, s["name"]) for s in cfg.get("scopes", [])
+               if s.get("shared_store")]
+    if notes_config.global_shared(cfg):
+        targets.append(("GLOBAL STORE", shared_store.global_scope(cfg), "global"))
+    out = []
+    for label, scope, name in targets:
+        record, late, errors = shared_store.late_writes(cfg, scope)
+        for e in errors:
+            out.append(f"{label}: cannot read an old per-agent store, so late writes there cannot be checked: {e}")
+        if not late:
+            continue
+        shown = ", ".join(_display(p) for p in late[:LATE_LIST_MAX])
+        more = f" (+{len(late) - LATE_LIST_MAX} more)" if len(late) > LATE_LIST_MAX else ""
+        out.append(f"{label}: {len(late)} .md file(s) in an old per-agent store are newer than the migration "
+                   f"record in {_display(scope['store'])}, so they were written where no agent boots from: "
+                   f"{shown}{more}. Fold them in: {shared_store.fold_late_command(name)} (copies a file the "
+                   f"shared store lacks; for one that differs it prints a diff, never overwrites, and you merge by "
+                   f"hand then re-run with --done FILE; each folded original moves to <old store>/.folded/).")
+    return out
+
+
 def shared_store_findings():
     """One finding per shared-store scope whose Claude settings do not point native auto memory
     at the shared store: until `autoMemoryDirectory` is set in the scope's
@@ -480,6 +528,53 @@ def shared_store_findings():
             for f in stale:
                 out.append(f"SHARED STORE {s['name']}: Claude's boot set still imports {_display(f)} from the "
                            f"old store; replace it with the shared store's file (settings-line prints the line)")
+    return out
+
+
+def global_common_findings():
+    """Findings that hold for a shared global store whichever agent runs the check: the old
+    stores have not been copied, and Codex's second
+    SessionStart handler is not registered (Codex would load no global memory)."""
+    cfg = _cfg()
+    if not notes_config.global_shared(cfg):
+        return []
+    out = []
+    store = cfg["paths"]["global_store"]
+    import shared_store
+    populated = shared_store.has_content(store)
+    if not populated or shared_store.global_state(cfg) == "unmigrated":
+        detail = ("does not record a copy of the old stores" if populated else "is missing or empty")
+        out.append(f"GLOBAL STORE: the shared global store {_display(store)} {detail} while "
+                   f"[global] shared is on. Run: python3 bin/shared_store.py enable-global "
+                   f"(it copies the old stores and leaves the config alone)")
+    advice = _codex_hooks().global_handler_advice(cfg["agent"]["codex_home"])
+    if advice:
+        out.append("GLOBAL STORE: " + advice)
+    return out
+
+
+def global_store_findings():
+    """Findings for a SHARED global store ([global] shared): Claude's boot set (the global and ~
+    CLAUDE.md chain) must import the shared MEMORY.md and RESUME.md and nothing under an old
+    per-agent global store, or Claude boots stale files while /reflect writes the shared one.
+    [] when the global store is not shared."""
+    cfg = _cfg()
+    if not notes_config.global_shared(cfg):
+        return []
+    out = global_common_findings()
+    store = cfg["paths"]["global_store"]
+    boot = [os.path.realpath(f) for f in boot_files_for_scope("~")]
+    claude_md = os.path.join(_config_dir(), "CLAUDE.md")
+    for name in ("MEMORY.md", "RESUME.md"):
+        f = os.path.join(store, name)
+        if os.path.isfile(f) and os.path.realpath(f) not in boot:
+            out.append(f"GLOBAL STORE: Claude's boot set does not import {_display(f)}. "
+                       f"Run: rules_block.py global-import --file {_display(claude_md)}")
+    for old in (cfg["paths"]["claude_global_store"], cfg["paths"]["codex_global_store"]):
+        for f in boot:
+            if notes_config._under(f, old):
+                out.append(f"GLOBAL STORE: Claude's boot set still imports {_display(f)} from the old "
+                           f"global store; remove that @import line (the shared store replaces it)")
     return out
 
 
@@ -542,11 +637,11 @@ def is_auto_memory_enabled(root=None):
     return value is not False
 
 
-def budget_for(path):
+def budget_for(path, cfg=None):
     """Return the per-file budget for `path`, matched by realpath against budget_table()
     keys. None if unbudgeted."""
     rp = os.path.realpath(os.path.abspath(_tilde(str(path))))
-    for key, val in budget_table().items():
+    for key, val in budget_table(cfg).items():
         krp = os.path.realpath(os.path.abspath(_tilde(key)))
         if krp == rp:
             return val
@@ -731,6 +826,26 @@ def _codex_hook():
     return codex_session_start
 
 
+def _codex_hooks():
+    import codex_hooks
+    return codex_hooks
+
+
+def _codex_global_hook():
+    """hooks/codex_global_start.py (the second SessionStart handler), imported like _codex_hook."""
+    _codex_hook()
+    had = "SESSION_NOTES_AGENT" in os.environ
+    saved = os.environ.get("SESSION_NOTES_AGENT")
+    try:
+        import codex_global_start
+    finally:
+        if had:
+            os.environ["SESSION_NOTES_AGENT"] = saved
+        else:
+            os.environ.pop("SESSION_NOTES_AGENT", None)
+    return codex_global_start
+
+
 def _codex_cfg():
     """The config as Codex sees it, whatever agent this process runs as."""
     env = dict(os.environ)
@@ -802,16 +917,20 @@ def codex_boot_report(cfg=None, scopes=None):
             continue
         cap, chain, used, problem = codex_agents_chain(s["root"], cfg)
         text, hook_entries = hook.plan_context(s["root"], cfg)
+        # The shared global store loads through its own handler and cap (codex_global_start.py).
+        gtext, global_entries = _codex_global_hook().plan_global(cfg) if notes_config.global_shared(cfg) else ("", [])
         entries = list(chain) + [(e["path"], e["bytes"], e["status"], e["reason"])
-                                 for e in hook_entries]
+                                 for e in global_entries + hook_entries]
         out.append({"name": s["name"], "root": s["root"], "entries": entries,
                     "agents_cap": cap, "agents_used": used,
                     "boot_cap": cfg["agent"]["codex_boot_bytes"], "boot_total": len(text),
+                    "global_cap": _codex_hooks().GLOBAL_BOOT_BYTES if global_entries else 0,
+                    "global_total": len(gtext),
                     "boot_bytes": len(text.encode("utf-8")),
                     # the live block only uses what the files leave, by design: shown, never a finding
                     "soft": {e["path"] for e in hook_entries if e["label"] == "live"},
                     # RESUME blocks near the cliff (plan_context's own warn mark): path -> (used, room)
-                    "warn": {e["path"]: (e["block_chars"], e["room"]) for e in hook_entries
+                    "warn": {e["path"]: (e["block_chars"], e["room"]) for e in global_entries + hook_entries
                              if e.get("warn") and e["status"] == "loaded"},
                     "problem": problem})
     return out
@@ -829,6 +948,9 @@ def codex_violations(reports):
             if status != "loaded" and path not in rep["soft"]:
                 out.append(f"FILE {_display(path)}: {status.upper()} for scope {rep['name']} "
                            f"({size:,} bytes): {reason}")
+        if rep.get("global_total", 0) > rep.get("global_cap", 0) > 0:
+            out.append(f"SCOPE {rep['name']}: global SessionStart output {rep['global_total']:,} chars "
+                       f"> the global handler's {rep['global_cap']:,} (codex_hooks.GLOBAL_BOOT_BYTES)")
         if rep["boot_total"] > rep["boot_cap"]:
             out.append(f"SCOPE {rep['name']}: SessionStart output {rep['boot_total']:,} chars "
                        f"> agent.codex_boot_bytes {rep['boot_cap']:,}")
@@ -885,6 +1007,9 @@ def codex_check_mode():
     blind_reset()
     reports = codex_boot_report()
     violations = codex_violations(reports)
+    violations.extend(unmigrated_findings())
+    violations.extend(late_write_findings())
+    violations.extend(global_common_findings())
     violations.extend(blind_lines())
     warnings = codex_warnings(reports)
     for w in warnings:
@@ -941,7 +1066,10 @@ def check_mode():
     for path, chars, budget in file_violations():
         violations.append(f"FILE {_display(path)}: {chars:,} chars over budget {budget:,}")
     violations.extend(unlisted_claude_md_findings())
+    violations.extend(unmigrated_findings())
+    violations.extend(late_write_findings())
     violations.extend(shared_store_findings())
+    violations.extend(global_store_findings())
     violations.extend(blind_lines())
     if not violations:
         return 0  # silent when clean

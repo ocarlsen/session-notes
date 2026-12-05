@@ -452,6 +452,52 @@ home, and outside the state dir, which holds no memory.
   store is not copied (it is structural), and `MIGRATED-FROM.txt` says to keep it. Both commands
   warn when the merged RESUME.md is over its budget. A Codex RESUME keeps its `##` sections in
   the merge (heading, then the lines Claude lacks, one blank line between sections).
+- **Unmigrated stores refuse writes.** `scope_state` / `global_state` call a shared store
+  `unmigrated` when it has no completed-migration record (`MIGRATED-FROM.txt`) while an old
+  per-agent store for it still holds content. A scope that had a custom `store` must drop the key
+  to opt in, so its old folder is remembered: every session that runs on such a scope (the boot
+  hook) and every writer (`codex_save.py commit`, `reflect_lock.py acquire` / `wait`) records the
+  folder in the custom-store ledger, `custom-stores.json` in the shared state dir
+  (`{scope root: [{path, first_seen, last_seen, consumed}]}`; written atomically; loading the config
+  stays side-effect free). A recorded folder that still exists and holds content makes the opted-in
+  scope `unmigrated` like a default old store, and the refusal and boot line pre-fill
+  `--claude-store "<that folder>"`. With several such folders (or one plus the default Claude store)
+  the text lists them all and asks you to merge them into ONE folder and move the others away (so
+  they no longer hold memory files), then run the command with that folder filled in, since
+  `migrate` takes one `--claude-store`. `migrate` of a scope refuses
+  with exit 2 and writes nothing, and `plan` reads RED and exits 1, whenever any old Claude store with content would be left behind:
+  every recorded folder and the default Claude store, except the one migrated (the
+  `--claude-store` passed, else the default store); the message lists each one. A successful
+  `migrate --claude-store PATH` marks the folder consumed, and a consumed folder is not an old
+  store while the shared store has its completed-migration record; if that record is gone (the
+  shared folder was deleted) the folder counts as an old store again, like a default one. An
+  unreadable ledger fails closed (the scope reads `unmigrated`, naming the file; fix or delete it),
+  except that on a scope whose migration record exists the record wins: `migrate` warns, naming
+  the file, and proceeds. In the unmigrated state `codex_save.py commit` (queue kept,
+  exit 2) and `reflect_lock.py acquire` / `wait` (exit 4) refuse, naming the exact
+  `shared_store.py migrate --scope NAME` command, so a write can never create the shared store
+  ahead of its migration (which `migrate` would then refuse forever). The Claude boot hook
+  (`launch_warning.py`) and both Codex start hooks add one line naming that command (after whatever the store holds), and
+  `boot_budget.py check` reports an `unmigrated` finding in both agent modes (exit 1). Every other
+  state is silent, and a new user with no old content writes as before. Limit: a custom `store`
+  that no session-notes session ever ran with is never recorded, so a scope opted in before this
+  check existed, or whose `store` was never used under session-notes, reads `shared` and a write
+  before `migrate --claude-store PATH` forks the store (recover it with `--include-existing`).
+- **Recovery and fresh stores.** "Old content" means files `migrate` would merge (a scope
+  `manifest` file, dot entries and lock files do not count). The first writer to a shared scope
+  with nothing to copy writes its `MIGRATED-FROM.txt` ("nothing to copy"), so a later stray write
+  to an old path never locks it out; `migrate` also records a store that already matches the
+  merge. A store written before its migration (it has files, no record) is recovered with
+  `migrate --scope NAME --include-existing`: the shared store's files are kept byte for byte, a
+  same-name file that differs is NOT overwritten (the command lists those names and what to do),
+  and the previous folder is kept as `.before-migrate-*` beside it (a dot folder under the shared
+  stores root that nothing boots, indexes or scans; dot entries of the old shared folder, such as a
+  `.backups` folder, stay in it, and a backup of that root will include it). The command printed by the
+  refusal is pasteable: it adds `--<agent>-store "$(mktemp -d)"` for an agent that never had a
+  store folder, and `--include-existing` when the shared store already has files.
+- **Migration takes locks.** `migrate` (a scope or global) holds both agents' state locks until its
+  last verification, so a reflect cannot write mid-copy and a second `migrate` of the same store
+  is refused with the held lock named instead of racing it in the shared staging directory.
 - **Two reflect locks.** An opted-in scope takes the state-dir lock first (so it still excludes a
   reflect in another scope that writes the global store), then `<shared store>/.reflect.lock`, so
   a Claude and a Codex reflect on the same store take turns on one file. Always that order, in
@@ -463,6 +509,76 @@ home, and outside the state dir, which holds no memory.
   only the state-dir lock.
 - **No built-in backup.** The shared store is plain files under `paths.shared_stores_dir`. Nothing
   here copies it anywhere; route that folder through your own backup.
+
+### The shared global store
+
+**Opt-in and experimental.** Nothing turns this on by default: a new install or an upgrade asks one
+`[y/N]` (default no), and `install.sh --yes` never enables it, it prints the command (it only finishes a
+copy for a user who already turned the flag on). Turn it on with
+`python3 bin/shared_store.py enable-global`.
+
+**Turning it off.** (1) Delete the marked `[global]` block from the config (if you wrote `[global] shared = true` by hand, set `shared = false` or remove the key); with `shared` off, Codex
+reads its own store again with no rerun. (2) For Claude, run
+`python3 bin/rules_block.py global-import --file ~/.claude/CLAUDE.md`: it rewrites the marked
+`@import` block in CLAUDE.md to point at the per-agent (old) global store, or removes the block if
+CLAUDE.md already imports those files itself. (3) If you set `autoMemoryDirectory` for your home folder
+(`shared_store.py settings-line --scope global`), remove that line from
+`<home>/.claude/settings.local.json`. The old stores were copied, never moved, so they are still there;
+anything written to the shared store since is not copied back.
+
+`[global] shared = true` in the config makes the GLOBAL store one store shared by your installed agents, at
+`<paths.shared_stores_dir>/<slug of ~>`. It holds everything (MEMORY.md, REFERENCE.md, RESUME.md,
+the memory files), both agents read all of it, and `harness:` frontmatter stays optional. It is
+shared in EVERY folder, isolated scopes (`live` other than `shared`) included; an isolated scope
+still never shares its SCOPE store. `notes_config` resolves the one path for both agents
+(`paths.global_store` then names only the old Claude store, the migration source; a
+`[[budget_file]]` entry on an old global store follows the file).
+
+- **The switch.** `shared_store.py global-state` prints `shared`, `single-agent`, `new` or
+  `upgrade`. A new install or an upgrade is one `[y/N]` (default no) in
+  `install.sh`, after `global-plan` (a dry run that says the global store becomes shared in every
+  folder, lists what merges, and names every CLAUDE.md `@import` line of the old store to remove).
+  `enable-global` copies (never moves) the old Claude and Codex global stores into the shared one
+  with the same merge and check as a scope's `migrate`, then adds a marked `[global]` block to the
+  config, keeping a copy of the old config. It refuses on a symlink or an unknown file in an old
+  store, never touches or deletes an old store, and edits no file except the config and, through
+  `rules_block.py global-import`, a marked block in CLAUDE.md.
+- **Claude** loads it through that block of `@import` lines (issue #118: install wires them);
+  `boot_budget.py check` reports a `GLOBAL STORE` finding for a boot set that lacks them or still
+  imports the old store.
+- **Codex** loads it through a second SessionStart handler (`hooks/codex_global_start.py`) with
+  `additionalContextLimit = 30000` tokens, the full index plus the global RESUME. The project
+  handler loads only the project store and live context.
+- **Lock.** Every reflect, in either agent and any folder, takes `<global store>/.reflect.lock`
+  after the state lock (store locks sorted by store folder, `codex_save.py commit` the same).
+- **Launch folder warning.** Both agents' SessionStart hooks (`hooks/launch_warning.py`) print one
+  line when the launch folder is a git checkout nested under a scope root (Codex stops AGENTS.md
+  at the git root; Claude's `autoMemoryDirectory` applies only at the scope root). Silent at the
+  scope root, outside every scope, and when the scope root is its own git root.
+
+### Fencing the old stores after a switch
+
+Migration copies; the old per-agent stores (every agent's, Claude, Codex or a later one) stay behind
+and nothing boots from them. A session alive across the switch, native auto memory with the settings
+line missing, a session started from `~` or a nested folder can still write there.
+`boot_budget.py check` (every agent's mode, so the nightly run too) reports it: `SHARED STORE <scope>`
+or `GLOBAL STORE` names (first 5, then a count) any top-level `.md` file of an old store that is newer
+than the shared store's completed-migration record (`MIGRATED-FROM.txt`, and the global v2
+confirmation). Dot entries, `*.md.lock` files, a scope manifest, and a symlink into the shared store
+are skipped. Directories and non-`.md` files are not memory (migration reports them NOT MIGRATED), so
+they are never named. An old store that cannot be read is its own finding.
+
+The finding prints the fix: `shared_store.py fold-late --scope NAME` (`--scope global` for the global
+store). For each late file it copies one the shared store lacks, drops one identical to the shared
+copy, and for one that differs prints a unified diff and never overwrites (the shared file is live:
+merge the lines by hand, then re-run with `--done FILE`). Each folded original moves to
+`<old store>/.folded/<timestamp>/`, which clears the finding. It takes the same reflect locks as
+migrate. Known limit: the signal is mtime only, so a touch or a restore that does not keep times of an
+unchanged old file also fires; fold-late clears it (identical files are just moved).
+
+The old per-agent global RESUME.md is refused too once `[global] shared` is on (a legacy path that
+resolves to the shared RESUME itself is not fenced; an unmigrated global store gets the migrate
+wording instead).
 
 ### RESUME size guard
 
@@ -476,8 +592,9 @@ text, as a multiset. A file can be trimmed back in steps, but nothing new goes i
 swap is refused. Anything else is refused with "move finished items to RESUME-archive.md beside
 it, verbatim, then retry". A write that is allowed but leaves a Codex-booted RESUME at 90% or more
 of the room the pack has for it prints a non-blocking warning (`codex_boot_warning`; JSON on stdout
-from the Claude hook, stderr from `codex_save`). The old RESUME.md of a scope that migrated to a shared store is no
-longer read, so a write to it is refused ("write the shared store's RESUME.md instead"). The budget is `boot_budget.budget_for(path)`, never a number typed in the
+from the Claude hook, stderr from `codex_save`). The old RESUME.md of a scope that migrated to a shared store, and the
+old per-agent global RESUME.md once `[global] shared` is on, are no longer read, so a write to
+them is refused ("write the shared store's RESUME.md instead"). The budget is `boot_budget.budget_for(path)`, never a number typed in the
 guard. Callers: `codex_save.py` (at `stage` and again at `commit`) and the Claude PreToolUse hook
 `hooks/resume_size_guard.py` (matcher `Edit|Write|MultiEdit|Bash`, installed by default). The hook
 judges the simulated result of an Edit, Write or MultiEdit on a configured store's RESUME.md,

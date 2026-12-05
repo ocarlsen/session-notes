@@ -22,7 +22,23 @@ tool moves an existing scope into it and prints the one line Claude needs:
       shared RESUME.md that replaces the old one (boot_budget.py check flags a boot set that
       still reaches a file under an old store, or lacks the shared RESUME).
 
-A source store that does not exist, or a migration of 0 files, is RED. A scope that had a
+GLOBAL STORE (session-notes #118, global store). The same merge serves the one global store:
+
+  shared_store.py global-state            one word: shared | verified-legacy | unmigrated | single-agent | new | upgrade
+  shared_store.py global-plan [--claude-store P] [--codex-store P]
+      Dry run, writes nothing: what would merge into <shared_stores_dir>/<slug of ~>, what the
+      switch changes (the global store becomes shared in EVERY folder, isolated scopes too;
+      an isolated scope never shares its SCOPE store), and which CLAUDE.md lines still point at
+      the old store.
+  shared_store.py enable-global [--claude-store P] [--codex-store P]
+      Copies (never moves) the old global stores into the shared one, verifies every original
+      entry landed exactly once, and only then adds a marked `[global] shared = true` block to
+      the config (a copy of the old config is kept first). The old stores are never touched or
+      deleted. A symlink or an unknown file in an old store refuses the whole switch. A missing
+      old store is fine (a new install has none). Nothing is written to CLAUDE.md here:
+      `rules_block.py global-import` adds the @import block there.
+
+A source store that does not exist, or a migration of 0 files, is RED (for a scope). A scope that had a
 custom `store` key must drop it to opt in; pass the old folder with --claude-store. Each source
 is printed with its file count. A scope `manifest` that sits in an old store is never copied.
 
@@ -50,19 +66,30 @@ what does not apply, it hides nothing (Claude's native load cannot filter).
 """
 import argparse
 import collections
+import fcntl
+import json
 import os
 import re
+import shlex
 import shutil
 import sys
+import tempfile
+import time
+from contextlib import ExitStack, contextmanager
 
 BIN = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, BIN)
 import notes_config  # noqa: E402
+import reflect_lock  # noqa: E402
 
 HARNESSES = ("claude", "codex")
 LINE_FILES = ("MEMORY.md", "REFERENCE.md", "RESUME.md", "RESUME-archive.md")
 MARKER = "<!-- merged from the Codex store by shared_store.py -->"
 MARKED_FILES = ("RESUME.md", "RESUME-archive.md")
+MIGRATION_MANIFEST = "MIGRATED-FROM.txt"
+MIGRATION_HEADER = "Merged by shared_store.py migrate from:"
+GLOBAL_MIGRATION_VERSION = "Global migration receipt version: 2"
+GLOBAL_MIGRATION_CONFIRMATION = ".MIGRATED-FROM.v2.txt"
 _LINK_RE = re.compile(r"\]\(([^)\s]+)\)")
 # the same separators as memory_index_lint.INDEX_LINE_RE: a hyphen-minus or an em dash (escape)
 _INDEX_RE = re.compile(r"^(- \[[^\]]*\]\([^)]*\)\s*[\u2014-]\s*)(.*)$")
@@ -114,6 +141,8 @@ def label_index_line(line, harness):
 
 # ---------------------------------------------------------------- scope + stores
 def find_scope(cfg, name):
+    if name in ("global", "(global)"):  # global mode: the one global store, as a pseudo-scope
+        return global_scope(cfg)
     for s in cfg["scopes"]:
         if s["name"] == name:
             return s
@@ -121,12 +150,23 @@ def find_scope(cfg, name):
         name, ", ".join(s["name"] for s in cfg["scopes"]) or "none configured"))
 
 
+def global_scope(cfg):
+    """The global store as a pseudo-scope, so the scope merge, check and migration serve it
+    unchanged (global mode of find_scope). `is_global` makes legacy_stores read the per-agent
+    global stores, and build() tolerate a missing one."""
+    return {"name": "(global)", "root": os.path.expanduser("~"), "shared_store": True,
+            "store": notes_config.shared_global_store(cfg), "manifest": "", "is_global": True}
+
+
 def legacy_stores(cfg, scope, over=None):
     """{agent: the per-harness store the scope had before it opted in}, from the one resolver.
     `over` ({agent: path}) names a store the resolver cannot know (a scope that had a custom
     `store` key, which opting in forbids): it replaces that agent's derived path."""
-    plain = {"root": scope["root"], "shared_store": False}
-    out = {a: notes_config.store_for(plain, a, cfg) for a in notes_config.AGENTS}
+    if scope.get("is_global"):
+        out = {"claude": cfg["paths"]["claude_global_store"], "codex": cfg["paths"]["codex_global_store"]}
+    else:
+        plain = {"root": scope["root"], "shared_store": False}
+        out = {a: notes_config.store_for(plain, a, cfg) for a in notes_config.AGENTS}
     for a, path in (over or {}).items():
         if path:
             out[a] = os.path.abspath(os.path.expanduser(path))
@@ -141,21 +181,49 @@ def _skip_names(scope, store):
     return set()
 
 
-def _entries(store, skip=()):
+def has_memory_files(scope, store):
+    """THE definition of "this old per-agent store holds content for `scope`": at least one file
+    build() would merge (the scope manifest, dot entries and writer locks are not memory).
+    build(), scope_state() and record_fresh_store() count through here. A .md file that is not
+    valid UTF-8 counts too (it cannot be read, so it can never be shown absent: fail closed)."""
+    files, problems = _entries(store, _skip_names(scope, store))
+    return bool(files) or any(NOT_UTF8 in p for p in problems)
+
+
+def _is_memory_name(name, skip=()):
+    """THE test for "a top-level entry of an old store that migration cares about": not a dot
+    entry, not a skipped (structural) name, not a writer's `<name>.md.lock`."""
+    return not (name.startswith(".") or name in skip or name.endswith(".md.lock"))
+
+
+NOT_UTF8 = "not valid UTF-8"
+
+
+def _entries(store, skip=(), refuse_links=False, dest=False):
     """({name: text}, [problem]) for a store's top-level files; a missing store is empty (the
-    callers that need it to exist say so)."""
+    callers that need it to exist say so). A `<name>.md.lock` file is a writer's lock, never a
+    memory file: skipped. With refuse_links (the global switch) a symlinked entry is a problem."""
     files, problems = {}, []
     if not os.path.isdir(store):
         return files, problems
     for name in sorted(os.listdir(store)):
-        if name.startswith(".") or name in skip:
+        if not _is_memory_name(name, skip):
             continue
         p = os.path.join(store, name)
-        if os.path.isdir(p) or not name.endswith(".md"):
-            problems.append("%s: not a top-level .md file (NOT MIGRATED; move it by hand)" % p)
+        if refuse_links and os.path.islink(p):
+            problems.append("%s: a symlink (refused: the switch copies real files only; replace it "
+                            "with the file, then retry)" % p)
             continue
-        with open(p, encoding="utf-8") as fh:
-            files[name] = fh.read()
+        if os.path.isdir(p) or not name.endswith(".md"):
+            problems.append("%s: not a top-level .md file (%s)" % (p, "not read; move it out of the shared store"
+                                                                   if dest else "NOT MIGRATED; move it by hand"))
+            continue
+        try:
+            with open(p, encoding="utf-8") as fh:
+                files[name] = fh.read()
+        except UnicodeDecodeError:
+            problems.append("%s: %s (%s)" % (p, NOT_UTF8, "not read; fix its encoding or move it out of the shared store"
+                                             if dest else "NOT MIGRATED; fix its encoding or move it out by hand"))
     return files, problems
 
 
@@ -265,13 +333,15 @@ def build(cfg, scope, labels=None, over=None):
     stores = legacy_stores(cfg, scope, over)
     files, problems, head = {}, [], []
     for a in HARNESSES:
-        files[a], pr = _entries(stores[a], _skip_names(scope, stores[a]))
+        files[a], pr = _entries(stores[a], _skip_names(scope, stores[a]), bool(scope.get("is_global")))
         problems += pr
-        if not os.path.isdir(stores[a]):
+        if os.path.islink(stores[a]) and scope.get("is_global"):
+            problems.append("%s store %s is a symlink (refused; the switch copies a real folder)" % (a, stores[a]))
+        if not os.path.isdir(stores[a]) and not scope.get("is_global"):
             problems.append("%s store %s does not exist (point --%s-store at the real folder, or at an "
                             "empty one if that agent never had a store)" % (a, stores[a], a))
         head.append("source %s: %s (%d files)" % (a, stores[a], len(files[a])))
-    if not files["claude"] and not files["codex"]:
+    if not any(has_memory_files(scope, stores[a]) for a in HARNESSES) and not scope.get("is_global"):
         problems.append("both stores hold 0 files: nothing to migrate (wrong path? see --claude-store)")
     relabel = _relabel_map(files, labels)
     for name in labels:
@@ -328,14 +398,25 @@ def _expected_entries(name, c, x, relabel):
     return want
 
 
-def verify(cfg, scope, dest, labels=None, over=None):
+_WARNED = set()   # destination warnings already printed in this run (one migrate prints each once)
+
+
+def _warn_dest(problems):
+    for pr in problems:
+        if pr not in _WARNED:
+            _WARNED.add(pr)
+            print("WARNING " + pr, file=sys.stderr)
+
+
+def verify(cfg, scope, dest, labels=None, over=None, existing=None):
     """Re-read `dest` and the two legacy stores. Returns [finding] (empty = every original entry
     landed exactly once). Does not use build()'s output text: it checks the files on disk."""
     labels = labels or {}
     stores = legacy_stores(cfg, scope, over)
     files = {a: _entries(stores[a], _skip_names(scope, stores[a]))[0] for a in HARNESSES}
     relabel = _relabel_map(files, labels)
-    got, _ = _entries(dest)
+    got, dprob = _entries(dest, (MIGRATION_MANIFEST,), dest=True)
+    _warn_dest(dprob)   # an unreadable or non-memory file in the shared store is never silently ignored
     got = {n: t for n, t in got.items()}
     bad, expected_names = [], set()
     for name in sorted(set(files["claude"]) | set(files["codex"])):
@@ -368,7 +449,14 @@ def verify(cfg, scope, dest, labels=None, over=None):
             elif got[new] != with_harness(text, h):
                 bad.append("%s: text differs from its source" % new)
     for name in sorted(set(got) - expected_names):
+        if existing and name in existing:  # --include-existing: kept as it was, byte for byte
+            if got[name] != existing[name]:
+                bad.append("%s: the shared store's own file was changed" % name)
+            continue
         bad.append("%s: in the shared store but in neither source (appears from nowhere)" % name)
+    for name, text in (existing or {}).items():
+        if name not in got:
+            bad.append("%s: the shared store's own file went missing" % name)
     return bad
 
 
@@ -382,20 +470,79 @@ def _over(args):
     return {"claude": getattr(args, "claude_store", None), "codex": getattr(args, "codex_store", None)}
 
 
-def _budget_warn(scope, outputs):
+def _budget_warn(scope, outputs, cfg=None):
     r = outputs.get("RESUME.md")
     if r is None:
         return
+    path = os.path.join(scope["store"], "RESUME.md")
     import resume_guard
-    msg = resume_guard.check_write(os.path.join(scope["store"], "RESUME.md"), "", r)
+    budget = None
+    if cfg is not None:
+        import boot_budget
+        budget = boot_budget.budget_for(path, cfg=cfg)
+        if len(r) <= budget:
+            return
+    msg = resume_guard.check_write(path, "", r, budget=budget)
     if msg:
         print("  WARN merged RESUME.md is over its budget: " + msg)
+
+
+FILL_IN_FOLDER = "<the one folder you merged into>"   # template the user fills in (several old stores)
+
+
+def recorded_conflict(cfg, scope, over, include_existing=False):
+    """None, or why `migrate` must refuse: any old Claude store with content would be left behind
+    (an unconsumed recorded custom folder, or the default Claude store, other than the one
+    migrated: the --claude-store passed, else the default store), or the ledger cannot be read
+    while the scope has no migration record (fail closed; a migration record wins over a corrupt
+    ledger, with a warning). Global: never."""
+    if scope.get("is_global"):
+        return None
+    found = _old_store_findings(cfg, scope)
+    if found["ledger_error"]:
+        if _read_migration_manifest(scope["store"]) is None:
+            return ("the custom-store ledger %s is unreadable (%s), so a recorded custom `store` cannot be ruled "
+                    "out. Fix or delete that file, then retry." % (ledger_path(cfg), found["ledger_error"]))
+        print("WARN the custom-store ledger %s is unreadable (%s); this scope is already migrated, so it is "
+              "ignored. Fix or delete that file." % (ledger_path(cfg), found["ledger_error"]), file=sys.stderr)
+    passed = (over or {}).get("claude")
+    passed = os.path.expanduser(passed) if passed else None
+    default = legacy_stores(cfg, scope)["claude"]
+    left = [p for p in found["recorded"] if not (passed and _same_path(p, passed))]
+    if found["default_claude"] and passed and not _same_path(default, passed) \
+            and not any(_same_path(default, q) for q in left):
+        left.append(default)
+    if not left:
+        return None
+    name = scope["name"]
+    # A scope that already has a migration record (a re-run) needs --include-existing, or the
+    # printed command would hit the "already has different content" refusal.
+    include_existing = include_existing or _read_migration_manifest(scope["store"]) is not None
+    cmd = migrate_command(name, cfg, scope, include_existing=include_existing)
+    every = list(found["recorded"]) + ([default] if found["default_claude"] else [])
+    if passed and not any(_same_path(passed, q) for q in every) and has_memory_files(scope, passed):
+        every.append(passed)
+    if len(left) == 1 and len(found["recorded"]) == 1 and len(every) == 1:
+        return ("scope %s has a recorded custom Claude store with content that this migrate would leave behind: "
+                "%s. Run: %s" % (name, left[0], cmd))
+    if "--claude-store" not in cmd:
+        cmd += ' --claude-store "%s"' % FILL_IN_FOLDER
+    return ("scope %s has several old Claude stores with content: %s. This migrate would leave behind: %s. "
+            "migrate takes ONE --claude-store: merge them all into one folder and move the others away (so "
+            "they no longer hold memory files), then fill in that folder and run: %s"
+            % (name, ", ".join('"%s"' % p for p in every), ", ".join('"%s"' % p for p in left), cmd))
 
 
 def cmd_plan(args):
     cfg, scope = _scope_args(name=args.scope)
     labels = _parse_labels(args.label)
     over = _over(args)
+    why = recorded_conflict(cfg, scope, over)
+    if why:
+        print("scope %s -> %s" % (scope["name"], scope["store"]))
+        print("  PROBLEM " + why)
+        print("RED: fix the PROBLEM lines first.")
+        return 1
     outputs, report, problems = build(cfg, scope, labels, over)
     print("scope %s -> %s" % (scope["name"], scope["store"]))
     if not scope.get("shared_store"):
@@ -409,14 +556,49 @@ def cmd_plan(args):
     return 1 if problems else 0
 
 
-def cmd_migrate(args):
+def cmd_migrate(args, retry):
     cfg, scope = _scope_args(name=args.scope)
     if not scope.get("shared_store"):
         print("shared_store: scope %s is not opted in; set `shared_store = true` in its [[scopes]] "
               "entry first" % scope["name"], file=sys.stderr)
         return 2
-    labels = _parse_labels(args.label)
-    over = _over(args)
+    labels, over = _parse_labels(args.label), _over(args)
+    include_existing = bool(getattr(args, "include_existing", False))
+    is_global = bool(scope.get("is_global"))
+    if include_existing and is_global:
+        print("shared_store: --include-existing is for a scope; the global store has its own recovery "
+              "(enable-global)", file=sys.stderr)
+        return 2
+    # Both agents' state locks, held until the last verification: a reflect cannot write the
+    # old stores or the destination mid-copy, and a second migration of the same destination
+    # (one shared staging directory) is refused instead of racing the first.
+    with _global_reflect_locks("migration of %s" % scope["name"]) as current:
+        scope = find_scope(current, args.scope)  # the config may have changed while we waited
+        if not scope.get("shared_store"):
+            print("shared_store: scope %s is not opted in any more; nothing migrated" % scope["name"],
+                  file=sys.stderr)
+            return 2
+        why = recorded_conflict(current, scope, over, include_existing)
+        if why:
+            print("shared_store: refusing to migrate: " + why, file=sys.stderr)
+            return 2
+        rc = _do_migrate(current, scope, labels, over, retry=None if is_global else retry,
+                         include_existing=include_existing)
+        if rc == 0 and not is_global:
+            mark_consumed(current, scope, over.get("claude"))
+        return rc
+
+
+def _existing_files(scope, dest):
+    """{name: text} of the shared store's own current files (the MIGRATED-FROM.txt record and
+    dot entries are not files), plus the problems reading them."""
+    return _entries(dest, skip={MIGRATION_MANIFEST})
+
+
+def _do_migrate(cfg, scope, labels, over, budget_cfg=None, retry=None, include_existing=False):
+    """Merge the old stores into scope["store"] (staged, verified, then renamed into place).
+    0 = migrated or already identical; 1 = RED (nothing in place); 2 = refused."""
+    _WARNED.clear()
     outputs, report, problems = build(cfg, scope, labels, over)
     if problems:
         for ln in report[:2]:
@@ -430,37 +612,81 @@ def cmd_migrate(args):
     if not notes_config._under(dest, root):
         raise MigrationError("destination %s is outside the shared stores root %s" % (dest, root))
     names = os.listdir(dest) if os.path.isdir(dest) else []
+    manifest_text = _migration_manifest(cfg, scope, over)
+    if scope.get("is_global"):
+        problem = _global_destination_problem(scope, outputs, manifest_text)
+        if problem:
+            print("shared_store: " + problem, file=sys.stderr)
+            return 2
     if ".reflect.lock" in names and not [n for n in names if not n.startswith(".")]:
         print("shared_store: %s holds a reflect lock (.reflect.lock): a reflect is running on, or crashed "
               "in, this store; wait for it or run reflect_lock.py status, then retry" % dest, file=sys.stderr)
         return 2
-    if [n for n in names if not n.startswith(".")]:
-        have, _ = _entries(dest)
-        if have != outputs:
-            print("shared_store: %s already has different content; refusing to overwrite it" % dest, file=sys.stderr)
+    existing = {}
+    if include_existing and has_content(dest):
+        existing, eprob = _existing_files(scope, dest)
+        clash = sorted(n for n, t in existing.items() if n in outputs and outputs[n] != t)
+        if eprob or clash:
+            for pr in eprob:
+                print("PROBLEM " + pr, file=sys.stderr)
+            if clash:
+                print("shared_store: --include-existing will not overwrite: %s differ between the shared "
+                      "store (%s) and the merge of the old stores. Resolve each: copy the lines you want to "
+                      "keep into the old store's file of that name (or keep only one version), move the "
+                      "shared store's copy out of %s, then run the same command again."
+                      % (", ".join(clash), dest, dest), file=sys.stderr)
             return 2
+    elif has_content(dest):
+        dgot, dprob = _entries(dest, (MIGRATION_MANIFEST,), dest=True)
+        _warn_dest(dprob)
+        if not scope.get("is_global") and dgot != outputs:
+            print("shared_store: %s already has different content; refusing to overwrite it. If it was "
+                  "written before the migration, fold it in with: %s (it never overwrites a file that "
+                  "differs; it lists those)"
+                  % (dest, migrate_command(scope["name"], cfg, scope, include_existing=True)), file=sys.stderr)
+            return 2
+        if scope.get("is_global"):
+            bad = verify(cfg, scope, dest, labels, over)
+            if bad:
+                for b in bad:
+                    print("RED " + b, file=sys.stderr)
+                return 1
+            manifest = _global_receipt_target(dest)
+            if not os.path.lexists(manifest):
+                _publish_global_receipt(manifest, manifest_text)
+            _budget_warn(scope, outputs, budget_cfg)
+        elif _read_migration_manifest(dest) is None:
+            # identical to the merge but never recorded: record it, or the writers stay refused
+            _write_record_once(dest, manifest_text)
+            print("recorded the migration of %s (its files already matched the merge)." % dest)
         print("already migrated: %s matches the merge of the old stores." % dest)
         return 0
     tmp = os.path.join(root, ".migrating-%s" % os.path.basename(dest))
     shutil.rmtree(tmp, ignore_errors=True)
     os.makedirs(tmp)
     try:
-        for name, text in outputs.items():
+        for name, text in {**existing, **outputs}.items():
             with open(os.path.join(tmp, name), "w", encoding="utf-8") as fh:
                 fh.write(text)
-        st = legacy_stores(cfg, scope, over)
-        with open(os.path.join(tmp, "MIGRATED-FROM.txt"), "w", encoding="utf-8") as fh:
-            fh.write("Merged by shared_store.py migrate from:\n  claude: %s\n  codex:  %s\n"
-                     "Those stores were left untouched; delete them when you are satisfied.\n"
-                     "A scope manifest (the `manifest` key) was NOT copied: it stays where the config "
-                     "points, so do not delete it with the old store.\n" % (st["claude"], st["codex"]))
-        bad = verify_dir(cfg, scope, tmp, labels, over)
+        with open(os.path.join(tmp, MIGRATION_MANIFEST), "w", encoding="utf-8") as fh:
+            fh.write(manifest_text)
+        bad = verify_dir(cfg, scope, tmp, labels, over, existing)
         if bad:
             for b in bad:
                 print("RED " + b, file=sys.stderr)
             print("RED: an original entry did not land exactly once; nothing was moved into place.", file=sys.stderr)
             return 1
         os.makedirs(os.path.dirname(dest), exist_ok=True)
+        if include_existing and has_content(dest):
+            # the shared store's files (or only its record) are in the staged copy: keep the old
+            # folder, never delete it; a second recovery in the same second gets its own suffix
+            aside = os.path.join(root, ".before-migrate-%s-%d" % (os.path.basename(dest), int(time.time())))
+            n = 1
+            while os.path.lexists(aside + ("" if n == 1 else "-%d" % n)):
+                n += 1
+            aside += "" if n == 1 else "-%d" % n
+            os.rename(dest, aside)
+            print("kept the shared store's previous folder as %s (nothing deleted)" % aside)
         if os.path.isdir(dest):
             # no entries (checked above); a leftover mutex file of a broken stale lock is not content
             try:
@@ -470,29 +696,60 @@ def cmd_migrate(args):
             try:
                 os.rmdir(dest)
             except OSError:
-                print("shared_store: %s is not empty (%s); refusing to move into place"
-                      % (dest, ", ".join(sorted(os.listdir(dest)))), file=sys.stderr)
+                entries = ", ".join(sorted(os.listdir(dest)))
+                if retry:
+                    print("shared_store: %s is not empty (%s); refusing to move into place. Move those "
+                          "entries out or move the directory to a backup location.\nRetry with:\n  %s"
+                          % (dest, entries, retry), file=sys.stderr)
+                else:
+                    print("shared_store: %s is not empty (%s); refusing to move into place. By hand: move those "
+                          "entries out (for example `mv %s/.backups ~/shared-store-aside`) or remove the empty "
+                          "folder, then run enable-global again" % (dest, entries, dest), file=sys.stderr)
                 return 2
         os.rename(tmp, dest)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    bad = verify(cfg, scope, dest, labels, over)
+    bad = verify(cfg, scope, dest, labels, over, existing)
     for ln in report:
         print("  " + ln)
-    _budget_warn(scope, outputs)
+    _budget_warn(scope, outputs, budget_cfg)
     if bad:
         for b in bad:
             print("RED " + b, file=sys.stderr)
         return 1
     print("migrated %d files into %s; every original entry landed exactly once." % (len(outputs), dest))
-    print("The old stores were not touched. Next: shared_store.py settings-line --scope %s "
-          "(it prints BOTH lines Claude needs)" % scope["name"])
+    print("The old stores were not touched.")
+    if not scope.get("is_global"):
+        print("Next: shared_store.py settings-line --scope %s (it prints BOTH lines Claude needs)" % scope["name"])
     return 0
 
 
-def verify_dir(cfg, scope, directory, labels, over=None):
+def _migration_manifest(cfg, scope, over):
+    stores = legacy_stores(cfg, scope, over)
+    if scope.get("is_global"):
+        sources = [
+            ("%s%s: %s" % (agent, "" if _legacy_has_content(store) else " (no files copied)",
+                            os.path.realpath(store)))
+            for agent, store in stores.items()
+        ]
+    else:
+        sources = []
+        for agent in HARNESSES:
+            # an empty stand-in folder (`--<agent>-store "$(mktemp -d)"`) is not a store: do not
+            # record a temp path the OS will purge as if it were an old store
+            standin = bool((over or {}).get(agent)) and not has_memory_files(scope, stores[agent])
+            sources.append("%s:%s%s" % (agent, " " * (7 - len(agent)), "(none: an empty stand-in was used)" if standin
+                                        else stores[agent]))
+    version = GLOBAL_MIGRATION_VERSION + "\n" if scope.get("is_global") else ""
+    return ("%s\n  %s\n  %s\n%s"
+            "Those stores were left untouched; delete them when you are satisfied.\n"
+            "A scope manifest (the `manifest` key) was NOT copied: it stays where the config "
+            "points, so do not delete it with the old store.\n" % (MIGRATION_HEADER, *sources, version))
+
+
+def verify_dir(cfg, scope, directory, labels, over=None, existing=None):
     """verify() against a staging directory (the MIGRATED-FROM.txt file is not an entry)."""
-    return [b for b in verify(cfg, scope, directory, labels, over)]
+    return [b for b in verify(cfg, scope, directory, labels, over, existing)]
 
 
 def cmd_settings_line(args):
@@ -514,6 +771,887 @@ def cmd_settings_line(args):
     return 0
 
 
+# ---------------------------------------------------------------- the global switch
+CONFIG_BEGIN = "# session-notes:global-store begin (shared_store.py enable-global wrote this block)"
+CONFIG_END = "# session-notes:global-store end"
+_GLOBAL_TABLE_RE = re.compile(r"^\s*\[global\]\s*(#.*)?$", re.M)
+
+
+def has_content(store):
+    """A store folder with at least one non-dot entry."""
+    return os.path.isdir(store) and any(not n.startswith(".") for n in os.listdir(store))
+
+
+def _legacy_has_content(store):
+    """An old store with a non-dot, non-lock entry. One that cannot be listed counts as having
+    content (it cannot be shown empty), so a check reports it instead of crashing."""
+    if not os.path.isdir(store):
+        return False
+    try:
+        return any(not n.startswith(".") and not n.endswith(".md.lock") for n in os.listdir(store))
+    except OSError:
+        return True
+
+
+def _read_migration_manifest(store, name=MIGRATION_MANIFEST):
+    path = os.path.join(store, name)
+    if not os.path.islink(path) and os.path.isfile(path):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                return fh.read()
+        except (OSError, UnicodeDecodeError):
+            pass
+    return None
+
+
+def _is_global_receipt_v2(text):
+    lines = (text or "").splitlines()
+    return len(lines) >= 4 and lines[0] == MIGRATION_HEADER and lines[3] == GLOBAL_MIGRATION_VERSION
+
+
+def _global_receipt_target(dest):
+    """Confirm an older receipt in a separate file, preserving the original."""
+    previous = _read_migration_manifest(dest)
+    name = MIGRATION_MANIFEST
+    if previous and not _is_global_receipt_v2(previous):
+        name = GLOBAL_MIGRATION_CONFIRMATION
+    return os.path.join(dest, name)
+
+
+def _publish_global_receipt(path, text):
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".migration-receipt-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            raise MigrationError("%s appeared during verification; retry the global migration" % path) from None
+    finally:
+        os.unlink(tmp)
+
+
+def _copied_global_sources(text):
+    """Read source paths from versioned and older migration records."""
+    lines = (text or "").splitlines()
+    if len(lines) < 3 or lines[0] != MIGRATION_HEADER:
+        return {}
+    sources = {}
+    for agent, line in zip(HARNESSES, lines[1:3]):
+        prefix = "  %s: " % agent
+        if line.startswith(prefix):
+            path = line[len(prefix):].lstrip(" ")
+            if os.path.isabs(path):
+                sources[agent] = os.path.realpath(path)
+    return sources
+
+
+def _matching_global_markdown(dest, outputs):
+    if os.path.islink(dest):
+        return False
+    try:
+        have, problems = _entries(dest, skip={MIGRATION_MANIFEST}, refuse_links=True)
+    except (OSError, UnicodeDecodeError):
+        return False
+    return have == outputs and not problems
+
+
+def _global_copy_state(cfg, scope, over):
+    dest = scope["store"]
+    sources = {a: os.path.realpath(s) for a, s in legacy_stores(cfg, scope, over).items() if _legacy_has_content(s)}
+    if not sources:
+        return "shared"
+    primary = _read_migration_manifest(dest)
+    receipt = primary if _is_global_receipt_v2(primary) else _read_migration_manifest(dest, GLOBAL_MIGRATION_CONFIRMATION)
+    if _is_global_receipt_v2(receipt):
+        copied = _copied_global_sources(receipt)
+        return "shared" if all(copied.get(a) == p for a, p in sources.items()) else "unmigrated"
+    old_paths = _copied_global_sources(primary)
+    if all(old_paths.get(a) == p for a, p in sources.items()):
+        # Old receipts listed absent sources as well. Verify the files before
+        # accepting the old record so a restored store cannot be missed.
+        try:
+            outputs, _, problems = build(cfg, scope, {}, over)
+            if not problems and _matching_global_markdown(dest, outputs) and not verify(cfg, scope, dest, {}, over):
+                return "verified-legacy"
+        except (MigrationError, OSError, ValueError):
+            pass
+    return "unmigrated"
+
+
+def global_state(cfg, over=None):
+    """shared | verified-legacy | unmigrated | single-agent | new | upgrade.
+    shared = [global] shared is on and the old stores were copied or have nothing to copy.
+    verified-legacy = the copied files verify but still need a versioned receipt.
+    unmigrated = the flag is on, but a nonempty old store has no record of a completed copy.
+    enable-global copies and the config stays. single-agent = only one agent's home exists (nothing
+    to share yet). new = both exist and neither has a global store with content (still opt-in:
+    install.sh asks one [y/N], default no). upgrade = both exist and some old global store has content (a preview and
+    one [y/N] first)."""
+    p = cfg["paths"]
+    if cfg["global"]["shared"]:
+        return _global_copy_state(cfg, global_scope(cfg), over)
+    if not (os.path.isdir(p["claude_home"]) and os.path.isdir(cfg["agent"]["codex_home"])):
+        return "single-agent"
+    for store in (p["claude_global_store"], p["codex_global_store"]):
+        if os.path.isdir(store) and any(not n.startswith(".") for n in os.listdir(store)):
+            return "upgrade"
+    return "new"
+
+
+def _is_late_candidate(name, skip=()):
+    """A top-level entry of an old store that can be a LATE memory write: a memory name
+    (_is_memory_name) that is a markdown file. A directory or other file type is not memory (build()
+    reports it NOT MIGRATED and fold-late cannot place it), so it is never a late write."""
+    return _is_memory_name(name, skip) and name.endswith(".md")
+
+
+def _is_or_under_by_identity(path, root):
+    """True when `path`, or any ancestor of its realpath, is the SAME directory as `root` by device +
+    inode (os.path.samefile). Path strings can differ for one folder (case on a case-insensitive
+    volume, firmlinks), so identity is the test. An unstattable path is not proven identical."""
+    cur = os.path.realpath(path)
+    while True:
+        try:
+            if os.path.samefile(cur, root):
+                return True
+        except OSError:
+            pass
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return False
+        cur = parent
+
+
+def late_writes(cfg, scope, over=None):
+    """(record_mtime, [paths], [errors]) for a shared store whose migration is RECORDED: the
+    top-level .md files of its old per-agent stores (every agent in legacy_stores) that are newer
+    than the completed-migration record (MIGRATED-FROM.txt, and the global v2 confirmation). They
+    were written after the switch, where no agent boots from, and migration never saw them. A
+    symlink into the shared store is not a write. An old store that cannot be read is an error
+    string, not an exception. (None, [], []) when there is no record."""
+    times = []
+    for name in (MIGRATION_MANIFEST, GLOBAL_MIGRATION_CONFIRMATION):
+        try:
+            if _read_migration_manifest(scope["store"], name) is not None:
+                times.append(os.stat(os.path.join(scope["store"], name)).st_mtime)
+        except OSError:
+            pass
+    if not times:
+        return None, [], []
+    record, out, errors = max(times), [], []
+    shared = os.path.realpath(scope["store"])
+    for store in legacy_stores(cfg, scope, over).values():
+        if not os.path.isdir(store):
+            continue
+        if notes_config._under(store, shared) or _is_or_under_by_identity(store, scope["store"]):
+            continue    # the old folder is, or sits under, the shared store: it is the live store, not an old one
+        skip = _skip_names(scope, store)
+        try:
+            names = sorted(os.listdir(store))
+        except OSError as exc:
+            errors.append("%s: %s" % (store, exc.strerror or exc))
+            continue
+        for name in names:
+            if not _is_late_candidate(name, skip):
+                continue
+            p = os.path.join(store, name)
+            try:
+                if os.path.islink(p) and notes_config._under(os.path.realpath(p), shared):
+                    continue
+                if _same_existing_file(p, os.path.join(scope["store"], name)):
+                    continue    # a hard link or case-variant link of the shared file: not a write
+                if os.lstat(p).st_mtime > record:
+                    out.append(p)
+            except OSError:
+                pass
+    return record, out, errors
+
+
+def _same_existing_file(a, b):
+    """True when both exist and are the same file on disk (device + inode)."""
+    try:
+        return os.path.lexists(b) and os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def fold_late_command(name):
+    """The exact pasteable fold-late command for scope `name` ("global" for the global store)."""
+    return "python3 %s fold-late --scope %s" % (shlex.quote(os.path.realpath(__file__)), shlex.quote(name))
+
+
+def cmd_fold_late(args):
+    """Fold the late writes of old per-agent stores into the shared store, never over a file:
+    a name absent from the shared store is copied; an identical one is just folded; a differing one
+    prints a unified diff and waits (merge by hand into the shared file, then pass `--done FILE`).
+    A folded original moves into <old store>/.folded/<timestamp>/, which clears the finding.
+    The shared store's existing files are never written."""
+    import difflib
+    cfg, scope = _scope_args(name=args.scope)
+    if not scope.get("shared_store"):
+        print("shared_store: scope %s is not opted in" % scope["name"], file=sys.stderr)
+        return 2
+    done = {os.path.basename(d) for d in (args.done or [])}
+    with _global_reflect_locks("fold-late of %s" % scope["name"]) as current:
+        scope = find_scope(current, args.scope)
+        dest = scope["store"]
+        record, late, errors = late_writes(current, scope)
+        for e in errors:
+            print("PROBLEM cannot read old store %s" % e, file=sys.stderr)
+        if record is None:
+            print("shared_store: %s has no completed-migration record; run migrate first" % dest, file=sys.stderr)
+            return 2
+        inside = [o for o in late if notes_config._under(os.path.dirname(o), dest)
+                  or _is_or_under_by_identity(os.path.dirname(o), dest)
+                  or _same_existing_file(o, os.path.join(dest, os.path.basename(o)))]
+        if inside:
+            print("shared_store: refusing to fold: %s resolves inside the shared store %s; nothing was moved"
+                  % (inside[0], dest), file=sys.stderr)
+            return 2
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        pending = 0
+        copied = []
+        for unused in sorted(done - {os.path.basename(o) for o in late}):
+            print("NOTE --done %s matches no late file; ignored" % unused)
+        for old in late:
+            name = os.path.basename(old)
+            target = os.path.join(dest, name)
+            if os.path.isdir(old):
+                print("PENDING %s: a folder named like a memory file; move it out of the old store by hand" % old)
+                pending += 1
+                continue
+            try:
+                with open(old, encoding="utf-8") as fh:
+                    text = fh.read()
+            except (OSError, UnicodeDecodeError) as exc:
+                print("PENDING %s: cannot read it (%s); copy it by hand" % (old, exc))
+                pending += 1
+                continue
+            action = None
+            if not os.path.lexists(target):
+                try:
+                    with open(target, "x", encoding="utf-8") as fh:
+                        fh.write(text)
+                except OSError as exc:
+                    print("PENDING %s: cannot copy it into %s (%s); copy it by hand" % (old, target, exc))
+                    pending += 1
+                    continue
+                action = "copied into %s" % target
+                copied.append(name)
+            else:
+                try:
+                    with open(target, encoding="utf-8") as fh:
+                        have = fh.read()
+                except (OSError, UnicodeDecodeError):
+                    have = None
+                if have == text:
+                    action = "identical to %s" % target
+                elif name in done:
+                    action = "merged by hand into %s (--done)" % target
+                else:
+                    pending += 1
+                    print("PENDING %s differs from the shared copy %s. Merge the lines you want into the shared "
+                          "file by hand (the shared file is live: do not move it), then re-run with --done %s. "
+                          "Diff (shared -> old):" % (old, target, name))
+                    diff = difflib.unified_diff((have or "").splitlines(True), text.splitlines(True),
+                                                fromfile=target, tofile=old)
+                    sys.stdout.write("".join(diff))
+                    continue
+            keep = os.path.join(os.path.dirname(old), ".folded", stamp)
+            try:
+                os.makedirs(keep, exist_ok=True)
+                moved = os.path.join(keep, name)
+                n = 1
+                while os.path.lexists(moved):   # a same-second rerun never replaces an earlier folded copy
+                    n += 1
+                    moved = os.path.join(keep, "%s.%d" % (name, n))
+                os.rename(old, moved)
+            except OSError as exc:
+                print("PENDING %s: %s, but the old copy could not be moved (%s); move it out by hand"
+                      % (old, action, exc))
+                pending += 1
+                continue
+            print("folded %s: %s; the old copy moved to %s" % (name, action, moved))
+        if copied:
+            print("NOTE %s copied in without an index line: add a line for %s to the shared MEMORY.md."
+                  % (", ".join(copied), "it" if len(copied) == 1 else "each"))
+        if not late:
+            print("nothing to fold: no old-store file is newer than the migration record.")
+        return 1 if pending or errors else 0
+
+
+def migrate_command(name, cfg=None, scope=None, include_existing=False):
+    """The exact command that migrates scope `name` ("global" for the global store), pasteable as
+    printed: an agent that never had a store folder gets `--<agent>-store "$(mktemp -d)"` (migrate
+    wants an empty folder named for it), and a shared store that already has files gets
+    `--include-existing`."""
+    cmd = "python3 %s migrate --scope %s" % (shlex.quote(os.path.realpath(__file__)), shlex.quote(name))
+    if cfg is not None and scope is not None and not scope.get("is_global"):
+        found = _old_store_findings(cfg, scope)
+        one = found["recorded"][0] if len(found["recorded"]) == 1 and not found["default_claude"] else None
+        for a, st in legacy_stores(cfg, scope).items():
+            if a == "claude" and found["recorded"]:   # several: a template the user fills in
+                cmd += ' --claude-store "%s"' % (_dq(one) if one else FILL_IN_FOLDER)
+            elif not os.path.isdir(st):
+                cmd += ' --%s-store "$(mktemp -d)"' % a
+    if include_existing:
+        cmd += " --include-existing"
+    return cmd
+
+
+LEDGER_NAME = "custom-stores.json"
+
+
+def _dq(path):
+    """`path` safe inside double quotes in a shell command."""
+    return re.sub(r'([\\"$`])', r"\\\1", path)
+
+
+def ledger_path(cfg):
+    return notes_config.shared_state_path(LEDGER_NAME, cfg=cfg)
+
+
+def _read_ledger(cfg):
+    """(ledger, error): {root realpath: [entry]}. A missing file is ({}, None). A file that cannot be
+    read, parsed or has the wrong shape is ({}, reason): never silently empty (scope_state fails closed)."""
+    path = ledger_path(cfg)
+    if not os.path.lexists(path):
+        return {}, None
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        ok = isinstance(data, dict) and all(
+            isinstance(v, list) and all(isinstance(e, dict) and isinstance(e.get("path"), str) and e["path"]
+                                        for e in v) for v in data.values())
+        if not ok:
+            return {}, "not a {root: [entry, ...]} object"
+        return data, None
+    except (OSError, ValueError, UnicodeDecodeError) as exc:
+        return {}, str(exc) or exc.__class__.__name__
+
+
+def _write_ledger(cfg, data):
+    path = ledger_path(cfg)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".custom-stores-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=1, sort_keys=True)
+            fh.write("\n")
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+@contextmanager
+def _ledger_lock(cfg):
+    lock = ledger_path(cfg) + ".lock"
+    os.makedirs(os.path.dirname(lock), exist_ok=True)
+    with open(lock, "a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def _now():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _same_path(a, b):
+    return os.path.realpath(a) == os.path.realpath(b)
+
+
+def _update_ledger(cfg, change):
+    """Read-modify-write the ledger under its lock; `change(data)` returns True when it edited.
+    A corrupt ledger is left in place (the evidence) and warned about on stderr."""
+    with _ledger_lock(cfg):
+        data, err = _read_ledger(cfg)
+        if err:
+            print("session-notes: the custom-store ledger %s is unreadable (%s); not updating it"
+                  % (ledger_path(cfg), err), file=sys.stderr)
+            return
+        if change(data):
+            _write_ledger(cfg, data)
+
+
+def record_custom_stores(cfg, cwd=None):
+    """Remember each custom Claude `store` a (not yet shared) scope runs with, keyed by the scope's
+    root: `scope_state` needs it after the scope drops the key to opt in. With `cwd`, only the scope
+    holding it. Never raises: a read-only state dir must not break a boot or a write."""
+    try:
+        scopes = [s for s in cfg["scopes"] if not s.get("shared_store") and s.get("custom_claude_store")]
+        if cwd is not None:
+            name = notes_config.stores_for(cwd, cfg).get("scope")
+            scopes = [s for s in scopes if s["name"] == name]
+        if not scopes:
+            return
+
+        def change(data):
+            edited = False
+            now = _now()
+            for s in scopes:
+                entries = data.setdefault(os.path.realpath(s["root"]), [])
+                hit = next((e for e in entries if _same_path(e["path"], s["custom_claude_store"])), None)
+                if hit is None:
+                    entries.append({"path": s["custom_claude_store"], "first_seen": now, "last_seen": now,
+                                    "consumed": False})
+                    edited = True
+                elif hit.get("last_seen", "")[:10] != now[:10]:
+                    hit["last_seen"] = now   # at most one rewrite a day
+                    edited = True
+            return edited
+        _update_ledger(cfg, change)
+    except Exception as exc:
+        print("session-notes: could not record the custom store (%s)" % exc, file=sys.stderr)
+
+
+def mark_consumed(cfg, scope, path):
+    """A successful `migrate --claude-store PATH` consumed that recorded path: it stops being an old
+    store while the shared store has a migration record (without one it counts again)."""
+    if not path or scope.get("is_global"):
+        return
+    path = os.path.expanduser(path)
+
+    def change(data):
+        edited = False
+        for e in data.get(os.path.realpath(scope["root"]), []):
+            if _same_path(e["path"], path) and not e.get("consumed"):
+                e["consumed"] = True
+                e["consumed_at"] = _now()
+                edited = True
+        return edited
+    _update_ledger(cfg, change)
+
+
+def _old_store_findings(cfg, scope, over=None):
+    """What makes an opted-in scope's old stores count: `default` (a default per-agent store holds
+    content), `default_claude` (the default CLAUDE one does), `recorded` (recorded custom Claude
+    stores that exist and hold content, unconsumed or with no migration record in the shared store), `ledger_error` (the ledger is unreadable)."""
+    found = {"default": False, "default_claude": False, "recorded": [], "ledger_error": None}
+    for a, st in legacy_stores(cfg, scope, over).items():
+        if has_memory_files(scope, st):
+            found["default"] = True
+            found["default_claude"] = found["default_claude"] or a == "claude"
+    if scope.get("is_global"):
+        return found
+    data, err = _read_ledger(cfg)
+    found["ledger_error"] = err
+    here = [legacy_stores(cfg, scope, over)[a] for a in notes_config.AGENTS] + [scope["store"]]
+    # a consumed folder is an old store again while the shared store has no completed-migration record
+    migrated = _read_migration_manifest(scope["store"]) is not None
+    for e in data.get(os.path.realpath(scope["root"]), []):
+        p = e["path"]
+        if ((not e.get("consumed") or not migrated) and not any(_same_path(p, h) for h in here)
+                and not any(_same_path(p, q) for q in found["recorded"]) and has_memory_files(scope, p)):
+            found["recorded"].append(p)
+    return found
+
+
+def scope_state(cfg, scope, over=None):
+    """"shared" | "unmigrated" for a scope that opted in. unmigrated = the shared store has no
+    completed-migration record (MIGRATED-FROM.txt) while an old store for the scope still holds
+    content: a default per-agent store, or a custom Claude `store` a session once ran with
+    (recorded in the custom-store ledger; the scope had to drop the key to opt in). A write then
+    would fork the store (migrate refuses a destination whose content differs). An unreadable
+    ledger also reads unmigrated (fail closed). A scope with no old content (a new user) is shared."""
+    if _read_migration_manifest(scope["store"]) is not None:
+        return "shared"
+    f = _old_store_findings(cfg, scope, over)
+    return "unmigrated" if f["default"] or f["recorded"] or f["ledger_error"] else "shared"
+
+
+def remedy_text(name, cfg=None, scope=None, include_existing=False):
+    """The one place that says what to do about an unmigrated scope: the pasteable migrate command
+    (with `--claude-store "<recorded path>"` when a recorded custom store is the reason), or why
+    there is no single command (several custom stores; an unreadable ledger)."""
+    found = _old_store_findings(cfg, scope) if cfg is not None and scope and not scope.get("is_global") else None
+    if found and found["ledger_error"] and not (found["default"] or found["recorded"]):
+        return ("Cannot check for a custom store: the ledger %s is unreadable (%s). Fix or delete that file "
+                "(it only remembers which custom `store` paths this scope used), then retry."
+                % (ledger_path(cfg), found["ledger_error"]))
+    if found and (len(found["recorded"]) > 1 or (found["recorded"] and found["default_claude"])):
+        paths = list(found["recorded"]) + ([legacy_stores(cfg, scope)["claude"]] if found["default_claude"] else [])
+        return ("Several old Claude stores hold content: %s. migrate takes ONE --claude-store: merge them "
+                "into one folder and move the others away (so they no longer hold memory files), then fill in "
+                "that folder and run: %s"
+                % (", ".join('"%s"' % p for p in paths),
+                   migrate_command(name, cfg, scope, include_existing=include_existing)))
+    return "Run: " + migrate_command(name, cfg, scope, include_existing=include_existing)
+
+
+def unmigrated_line(name, cfg=None, scope=None):
+    forked = bool(scope) and has_content(scope["store"])
+    extra = (" The shared store already holds files; this command keeps them (it refuses, naming "
+             "them, if any differs from an old store's copy).") if forked else ""
+    return ("session-notes: shared memory for %s is not migrated yet (the old per-agent stores still hold "
+            "content), so writes to it are refused. %s%s"
+            % ("the global store" if name == "global" else "scope " + name,
+               remedy_text(name, cfg, scope, include_existing=forked), extra))
+
+
+def scope_boot_line(cfg, scope):
+    """The one boot line for an unmigrated shared scope, else None."""
+    if scope and scope.get("shared_store") and scope_state(cfg, scope) == "unmigrated":
+        return unmigrated_line(scope["name"], cfg, scope)
+    return None
+
+
+def global_boot_line(cfg):
+    """The one boot line for an unmigrated shared global store, else None."""
+    if notes_config.global_shared(cfg) and global_state(cfg) == "unmigrated":
+        return unmigrated_line("global")
+    return None
+
+
+def boot_lines(cfg, cwd, which=("scope", "global")):
+    """The unmigrated boot lines for a session started in `cwd`: the scope holding cwd (if it
+    opted in and is unmigrated) and/or the global store. [] in every other state."""
+    out = []
+    record_custom_stores(cfg, cwd)
+    if "scope" in which:
+        name = notes_config.stores_for(cwd, cfg).get("scope")
+        scope = next((s for s in cfg["scopes"] if s["name"] == name), None) if name else None
+        line = scope_boot_line(cfg, scope)
+        if line:
+            out.append(line)
+    if "global" in which:
+        line = global_boot_line(cfg)
+        if line:
+            out.append(line)
+    return out
+
+
+def _write_record_once(dest, text):
+    """Write dest/MIGRATED-FROM.txt unless one is there (atomic, exclusive: two writers racing
+    to record the same fresh store both leave one intact file)."""
+    os.makedirs(dest, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=dest, prefix=".migration-record-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        try:
+            os.link(tmp, os.path.join(dest, MIGRATION_MANIFEST))
+        except FileExistsError:
+            pass
+    finally:
+        os.unlink(tmp)
+
+
+def record_fresh_store(cfg, scope):
+    """A shared scope with nothing to copy gets its completed-migration record when a writer first
+    touches it, so "shared" is recorded, not inferred from absence: a later stray write to an old
+    per-agent path can never turn a working store into a refused one."""
+    if _read_migration_manifest(scope["store"]) is not None:
+        return
+    f = _old_store_findings(cfg, scope)
+    if f["default"] or f["recorded"] or f["ledger_error"]:
+        return
+    _write_record_once(scope["store"],
+                       "%s\n  (nothing to copy: the shared store was created with no old per-agent content)\n"
+                       "Created by %s; the old stores were not touched.\n" % (MIGRATION_HEADER, "a first write"))
+
+
+def check_or_record(cfg, store):
+    """For the writers (codex_save commit, reflect_lock acquire): the refusal text, or None after
+    recording a fresh shared scope store. Default-deny: refuse only while an old store has content."""
+    record_custom_stores(cfg)
+    text = store_refusal(cfg, store)
+    if text:
+        return text
+    real = os.path.realpath(store)
+    for s in cfg["scopes"]:
+        if s.get("shared_store") and os.path.realpath(s["store"]) == real:
+            record_fresh_store(cfg, s)
+    return None
+
+
+def store_refusal(cfg, store):
+    """None, or the refusal text, when `store` is a shared store (a shared_store scope's, or the
+    shared global store) that is unmigrated. The writers (codex_save commit, reflect_lock acquire)
+    call this: default-deny, so a write can never create a shared store ahead of its migration."""
+    real = os.path.realpath(store)
+    if notes_config.global_shared(cfg) and real == os.path.realpath(cfg["paths"]["global_store"]):
+        return unmigrated_line("global") if global_state(cfg) == "unmigrated" else None
+    for s in cfg["scopes"]:
+        if s.get("shared_store") and os.path.realpath(s["store"]) == real:
+            return scope_boot_line(cfg, s)
+    return None
+
+
+def _global_cfg(agent="claude", text=None):
+    """Resolve the config for an explicit agent, independent of the command's caller."""
+    return notes_config.load(env=dict(os.environ, SESSION_NOTES_AGENT=agent), text=text)
+
+
+def _global_reflect_paths(cfg):
+    codex = _global_cfg(agent="codex")
+    return list(dict.fromkeys(os.path.realpath(notes_config.state_path("reflect.lock", cfg=c))
+                              for c in (cfg, codex)))
+
+
+@contextmanager
+def _global_reflect_locks(what="global migration"):
+    """Hold both agents' state locks (the global switch and a project migration both use it).
+    Every cooperating writer takes its state lock before its store locks, so the destination
+    can be installed by directory rename."""
+    cfg = _global_cfg()
+    paths = _global_reflect_paths(cfg)
+    # A migration must conflict even with a reflect in the same session.
+    label = "%s (pid %d)" % (what, os.getpid())
+    with ExitStack() as held:
+        for path in paths:
+            result = reflect_lock.acquire_all(label, label, os.getpid(), "shell", paths=[path])
+            if result != "acquired":
+                raise MigrationError("reflect lock held by %s; wait for it to finish, then retry" % result)
+            held.callback(reflect_lock.release_all, label, label, paths=[path])
+        cfg = _global_cfg()
+        if _global_reflect_paths(cfg) != paths:
+            raise MigrationError("the reflect lock locations changed; retry the migration")
+        yield cfg
+
+
+def _global_destination_problem(scope, outputs, manifest_text):
+    dest = scope["store"]
+    if os.path.islink(dest) or (os.path.lexists(dest) and not os.path.isdir(dest)):
+        return "%s is not a real directory; move it aside, then run enable-global again" % dest
+    if not os.path.isdir(dest):
+        return None
+    names = set(os.listdir(dest))
+    if ".reflect.lock" in names:
+        return ("%s holds a reflect lock (.reflect.lock); wait for it or run reflect_lock.py "
+                "status, then retry" % dest)
+    if has_content(dest):
+        manifest = os.path.join(dest, MIGRATION_MANIFEST)
+        previous = _read_migration_manifest(dest)
+        expected = _copied_global_sources(manifest_text)
+        recorded = _copied_global_sources(previous)
+        # A compatible legacy record can have a different path spelling or layout.
+        # Leave existing provenance and recovery notes byte-for-byte intact.
+        same_sources = expected and all(recorded.get(agent) == store for agent, store in expected.items())
+        valid_manifest = not os.path.lexists(manifest) or previous == manifest_text or same_sources
+        target = _global_receipt_target(dest)
+        if target != manifest and os.path.lexists(target):
+            confirmation = _read_migration_manifest(dest, GLOBAL_MIGRATION_CONFIRMATION)
+            valid_manifest = valid_manifest and confirmation == manifest_text
+        if valid_manifest and _matching_global_markdown(dest, outputs):
+            return None
+        return ("%s already has different content; refusing to overwrite it. With reflects stopped, move the "
+                "shared directory to a backup location, run enable-global again, then reconcile the backed-up "
+                "files with the migrated store." % dest)
+    extra = names - {".reflect.lock.breaking"}
+    if extra:
+        return ("%s is not empty (%s); refusing to move into place. By hand: move those entries out "
+                "(for example `mv %s/.backups ~/shared-store-aside`) or remove the empty folder, then run "
+                "enable-global again" % (dest, ", ".join(sorted(extra)), dest))
+    return None
+
+
+def old_global_imports(cfg):
+    """[(line, path)] of CLAUDE.md lines @importing a file under an OLD per-agent global store.
+    They stay (this tool edits only its own marked blocks) and would load the old copy beside
+    the shared one, so the plan names each one for the user to remove."""
+    cdir = os.environ.get("CLAUDE_CONFIG_DIR") or cfg["paths"]["claude_home"]
+    path = os.path.join(cdir, "CLAUDE.md")
+    out = []
+    try:
+        with open(path, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+    except (OSError, UnicodeDecodeError):
+        return out
+    for ln in lines:
+        b = ln.strip()
+        if b.startswith("@") and len(b) > 1:
+            target = os.path.expanduser(b[1:])
+            if not os.path.isabs(target):
+                target = os.path.join(os.path.dirname(path), target)
+            if any(notes_config._under(target, old) for old in
+                   (cfg["paths"]["claude_global_store"], cfg["paths"]["codex_global_store"])):
+                out.append((b, target))
+    return out
+
+
+def config_block():
+    return "%s\n[global]\nshared = true\n%s\n" % (CONFIG_BEGIN, CONFIG_END)
+
+
+def new_config_text(old):
+    """The config text with the marked [global] block added; ValueError when it cannot be added
+    safely (an existing [global] table is the user's own: set shared = true there by hand)."""
+    old = old or ""
+    if CONFIG_BEGIN in old:
+        return old
+    if _GLOBAL_TABLE_RE.search(old):
+        raise ValueError("the config already has a [global] table. Set `shared = true` in it by hand, then run "
+                         "`python3 bin/shared_store.py enable-global` again: it then copies the old stores "
+                         "and leaves the config alone")
+    new = (old if not old or old.endswith("\n") else old + "\n")
+    new = new + ("\n" if new.strip() else "") + config_block()
+    got = notes_config.parse_toml(new)
+    if got.get("global") != {"shared": True}:
+        raise ValueError("the config would not parse as intended with the block added")
+    return new
+
+
+def cmd_global_state(args):
+    print(global_state(_global_cfg()))
+    return 0
+
+
+def _symlink_note(path):
+    return ("%s is a symlink to %s: the block is written to THAT file (it may be tracked in another repo, "
+            "and a second machine that pulls it gets shared = true without the store; run enable-global "
+            "there too)." % (path, os.path.realpath(path)))
+
+
+def _print_codex_advice(cfg, prefix=""):
+    """What Codex needs once the global store is shared: the second handler registered AND trusted."""
+    import codex_hooks
+    chome = cfg["agent"]["codex_home"]
+    reg = codex_hooks.global_handler_registered(chome)
+    if reg:
+        print(prefix + "Codex: the second SessionStart handler is registered; trust it once in /hooks "
+              "if you have not (an untrusted hook silently does not run).")
+    else:
+        print(prefix + "Codex: run `sh install.sh --codex` from the main checkout, then trust the new hook "
+              "(codex_global_start) in /hooks, or Codex loads NO global memory.")
+
+
+def cmd_global_plan(args):
+    cfg = _global_cfg()
+    scope = global_scope(cfg)
+    over = _over(args)
+    st = global_state(cfg, over)
+    print("global store: %s" % scope["store"])
+    print("state: %s" % st)
+    if st == "shared":
+        print("already shared: [global] shared is on; nothing to do.")
+        _print_codex_advice(cfg)
+        return 0
+    if st == "verified-legacy":
+        print("The old migration receipt matches the copied files. Run enable-global --confirm-legacy to record "
+              "that verification before editing the shared files.")
+        _print_codex_advice(cfg)
+        return 0
+    outputs, report, problems = build(cfg, scope, {}, over)
+    for ln in report:
+        print("  " + ln)
+    if not problems:
+        problem = _global_destination_problem(scope, outputs, _migration_manifest(cfg, scope, over))
+        if problem:
+            problems.append(problem)
+    budget_cfg = cfg
+    path = notes_config.config_path()
+    if st == "unmigrated":
+        print("The flag [global] shared is already on but the old stores have not been copied into %s. "
+              "Run enable-global to copy them and leave the config alone." % scope["store"])
+    else:
+        try:
+            new = new_config_text(_config_text(path))
+            budget_cfg = _global_cfg(text=new)
+            _global_cfg(agent="codex", text=new)
+        except (ValueError, OSError, UnicodeDecodeError, notes_config.ConfigError) as exc:
+            problems.append("%s: %s" % (path, exc))
+        if os.path.islink(path):
+            print("  NOTE " + _symlink_note(path))
+    for pr in problems:
+        print("  PROBLEM " + pr)
+    if not problems:
+        _budget_warn(scope, outputs, budget_cfg if notes_config.global_shared(budget_cfg) else None)
+    print("What the switch does:")
+    print("  - the global store becomes SHARED IN EVERY FOLDER, isolated scopes included: Claude and "
+          "Codex both read and write %s." % scope["store"])
+    print("  - an isolated scope still never shares its SCOPE store across agents.")
+    print("  - the old global stores are copied, never moved, changed or deleted; they stay as a fallback.")
+    if st != "unmigrated":
+        print("  - adds a marked [global] shared = true block to %s (a backup copy is kept)." % path)
+    _print_codex_advice(cfg, prefix="  - ")
+    for line, _t in old_global_imports(cfg):
+        print("  - REMOVE `%s` from your CLAUDE.md by hand: it loads the OLD store beside the shared one "
+              "(rules_block.py global-import adds the shared lines in a marked block)." % line)
+    print("  - sessions started in your home folder: also set autoMemoryDirectory to the shared store in "
+          "%s (shared_store.py settings-line --scope global)." % os.path.join(scope["root"], ".claude", "settings.local.json"))
+    print("plan only: nothing was written." if not problems else "RED: fix the PROBLEM lines first.")
+    return 1 if problems else 0
+
+
+def _config_text(path):
+    if os.path.exists(path):
+        with open(path, encoding="utf-8", newline="") as fh:
+            return fh.read()
+    return None
+
+
+def cmd_enable_global(args):
+    with _global_reflect_locks() as cfg:
+        return _enable_global(cfg, _over(args), args.confirm_legacy)
+
+
+def _enable_global(cfg, over, confirm_legacy):
+    scope = global_scope(cfg)
+    shared = notes_config.global_shared(cfg)
+    state = _global_copy_state(cfg, scope, over) if shared else None
+    if confirm_legacy and state != "verified-legacy":
+        raise MigrationError("the legacy receipt is no longer awaiting confirmation; run global-plan again")
+    if shared:
+        if state in ("unmigrated", "verified-legacy"):
+            rc = _do_migrate(cfg, scope, {}, over, budget_cfg=cfg)
+            if rc:
+                return rc
+            if state == "verified-legacy":
+                print("Recorded a verified migration in %s." % scope["store"])
+            else:
+                print("[global] shared was already on; the old stores are now copied into %s." % scope["store"])
+        elif has_content(scope["store"]):
+            print("already shared: [global] shared is on.")
+        else:
+            rc = _do_migrate(cfg, scope, {}, over, budget_cfg=cfg)
+            if rc:
+                return rc
+            print("[global] shared was already on and there are no old stores to copy; nothing was copied.")
+        _print_codex_advice(cfg)
+        return 0
+    path = notes_config.config_path()
+    if os.path.islink(path):
+        print("shared_store: note: " + _symlink_note(path))
+    try:
+        old = _config_text(path)
+        new = new_config_text(old)
+        next_cfg = _global_cfg(text=new)
+        _global_cfg(agent="codex", text=new)
+    except (ValueError, OSError, UnicodeDecodeError, notes_config.ConfigError) as exc:
+        # checked BEFORE any copy, so a refusal leaves nothing half done
+        print("shared_store: %s: %s" % (path, exc), file=sys.stderr)
+        return 2
+    budget_cfg = next_cfg if notes_config.global_shared(next_cfg) else None
+    rc = _do_migrate(cfg, scope, {}, over, budget_cfg=budget_cfg)
+    if rc != 0:
+        print("shared_store: the global switch stopped before the config was touched.", file=sys.stderr)
+        return rc
+    import rules_block
+    if _config_text(path) != old:
+        raise MigrationError("the config changed during the copy; it was left alone, rerun enable-global")
+    bak = rules_block.write_with_backup(path, new, old) if new != old else None
+    cfg = _global_cfg()  # what the config says now, not what this command meant to write
+    if new != old:
+        print("added the [global] shared = true block to %s%s" % (path, " (copy kept as %s)" % bak if bak else ""))
+    else:
+        print("the config at %s already holds the marked [global] block; it was not changed" % path)
+    if cfg["global"]["shared"]:
+        print("Global store is now shared: %s" % scope["store"])
+    else:
+        print("Global store is NOT shared: the config has [global] shared = false (the marked block was edited). "
+              "The old stores were copied into %s. Set `shared = true` in %s to switch." % (scope["store"], path))
+    for line, _t in old_global_imports(cfg):
+        print("REMOVE `%s` from your CLAUDE.md by hand (the old store loads beside the shared one)." % line)
+    _print_codex_advice(cfg)
+    return 0
+
+
 def _parse_labels(items):
     out = {}
     for it in items or []:
@@ -527,6 +1665,18 @@ def _parse_labels(items):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd")
+    sub.add_parser("global-state")
+    for n in ("global-plan", "enable-global"):
+        p = sub.add_parser(n)
+        p.add_argument("--claude-store", metavar="PATH", help="the old Claude global store (default: from the config)")
+        p.add_argument("--codex-store", metavar="PATH", help="the old Codex global store (default: from the config)")
+        if n == "enable-global":
+            p.add_argument("--confirm-legacy", action="store_true",
+                           help="only record a verified older migration")
+    p = sub.add_parser("fold-late")
+    p.add_argument("--scope", required=True)
+    p.add_argument("--done", action="append", metavar="FILE",
+                   help="a late file whose differing lines you merged into the shared copy by hand")
     for n in ("plan", "migrate", "settings-line"):
         p = sub.add_parser(n)
         p.add_argument("--scope", required=True)
@@ -534,14 +1684,28 @@ def main(argv=None):
             p.add_argument("--label", action="append", metavar="FILE=claude|codex")
             p.add_argument("--claude-store", metavar="PATH", help="the Claude store to read (default: derived from the root)")
             p.add_argument("--codex-store", metavar="PATH", help="the Codex store to read (default: derived from the root)")
+        if n == "migrate":
+            p.add_argument("--include-existing", action="store_true",
+                           help="also keep the files the shared store already holds (recovery for a store "
+                                "written before its migration); never overwrites a file that differs")
+    argv = list(sys.argv[1:] if argv is None else argv)
     args = ap.parse_args(argv)
     try:
         if args.cmd == "plan":
             return cmd_plan(args)
         if args.cmd == "migrate":
-            return cmd_migrate(args)
+            retry = shlex.join(["python3", os.path.realpath(__file__), *argv])
+            return cmd_migrate(args, retry)
         if args.cmd == "settings-line":
             return cmd_settings_line(args)
+        if args.cmd == "fold-late":
+            return cmd_fold_late(args)
+        if args.cmd == "global-state":
+            return cmd_global_state(args)
+        if args.cmd == "global-plan":
+            return cmd_global_plan(args)
+        if args.cmd == "enable-global":
+            return cmd_enable_global(args)
     except (MigrationError, notes_config.ConfigError) as exc:
         print("shared_store: %s" % exc, file=sys.stderr)
         return 2
@@ -682,7 +1846,7 @@ sys.exit(c.main(sys.argv[1:]))""" % (BIN, queue)
 
         plain_before = snap(os.path.join(d, "claude", "projects", plain_slug), os.path.join(d, "codex", "session-notes", "projects", plain_slug))
         # Codex writes a fact; Claude's side (claude-mode store) reads it from the same files
-        rc, out, err = cs(["stage", "--store", "project", "--file", "project_from_codex.md"],
+        rc, out, err = cs(["stage", "--store", "project", "--file", "project_from_codex.md", "--base", "absent"],
                           "---\nname: from codex\ndescription: d\nmetadata:\n  type: project\n---\ncodex fact\n")
         check("codex_save stages into the shared store", rc == 0 and shared in out, (rc, out, err))
         cs(["stage", "--store", "project", "--index-line", "- [From Codex](project_from_codex.md) - learned in Codex"])
@@ -692,7 +1856,7 @@ sys.exit(c.main(sys.argv[1:]))""" % (BIN, queue)
         # commit locks the stores its ITEMS write, not the cwd: a held store lock stops a shared-store
         # commit run from a folder outside the scope (red if commit used try_acquire on the state lock alone)
         commit_py = codex_save_py.replace("sys.exit(c.main(sys.argv[1:]))", "sys.exit(c.commit(timeout=1))")
-        rc, out, err = cs(["stage", "--store", "project", "--file", "project_locked.md"],
+        rc, out, err = cs(["stage", "--store", "project", "--file", "project_locked.md", "--base", "absent"],
                           "---\nname: locked\ndescription: d\nmetadata:\n  type: project\n---\nlocked fact\n")
         cs(["stage", "--store", "project", "--index-line", "- [Locked](project_locked.md) - written under a lock"])
         store_lock = os.path.join(shared, ".reflect.lock")
@@ -733,7 +1897,7 @@ sys.exit(c.main(sys.argv[1:]))""" % (BIN, queue)
               plain_before == snap(os.path.join(d, "claude", "projects", plain_slug), os.path.join(d, "codex", "session-notes", "projects", plain_slug)))
 
         # --- harness label: present for both, marked in the index
-        rc, _, err = cs(["stage", "--store", "project", "--file", "feedback_codex_quirk.md", "--harness", "codex"],
+        rc, _, err = cs(["stage", "--store", "project", "--file", "feedback_codex_quirk.md", "--base", "absent", "--harness", "codex"],
                         "---\nname: q\ndescription: d\nmetadata:\n  type: feedback\n---\ncodex-only quirk\n")
         cs(["stage", "--store", "project", "--index-line", "- [Quirk](feedback_codex_quirk.md) - a Codex tool gotcha", "--harness", "codex"])
         rc2, out2, _ = cs(["commit"])

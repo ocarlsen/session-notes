@@ -101,6 +101,10 @@ FEATURES = [
     ("reflect", "reflect writes the store", "cli"),
     ("emdash", "em dash guard fires", "cli"),
     ("checkout", "checkout guard refuses main-branch edit", "cli"),
+    ("shared", "shared memory, Claude to Codex", "both"),
+    ("shared_back", "shared memory, Codex to Claude", "both"),
+    ("shared_ctl", "shared memory control, not opted in", "both"),
+    ("shared_global", "shared global memory, Claude to Codex", "both"),
     ("wt", "wt refuses merge without APPROVE", "both"),
     ("hookpath", "registered hook paths exist", "both"),
     ("review", "review (bin/review.py)", "cli"),
@@ -121,6 +125,10 @@ CHAPTERS = {
     "reflect": "Reflect: a session saves what it learned",
     "emdash": "Style guard: a writing rule enforced",
     "checkout": "Branch guard: no edits on main",
+    "shared": "Shared memory: Codex picks up Claude's work",
+    "shared_back": "Shared memory: Claude picks up Codex's work",
+    "shared_ctl": "Control: unshared memory stays separate",
+    "shared_global": "Global memory: Codex picks up Claude's note",
     "wt": "Merge gate: no merge without approval",
     "hookpath": "Wiring: every registered path exists",
     "review": "Review: a fresh reviewer checks the change",
@@ -129,7 +137,18 @@ CHAPTERS = {
     "realdirs": "Isolation: the real home stays untouched",
 }
 # Rows that run as headless one-shots in CI mode and as interactive panes in watch mode.
-PANE_ROWS = ("boot", "reflect", "emdash", "checkout")
+PANE_ROWS = ("boot", "reflect", "emdash", "checkout", "shared", "shared_back", "shared_ctl", "shared_global")
+# The shared-store row: one scope with `shared_store = true`, one without (the negative control).
+# Each result is recorded on the CLI that READS the other's save. `--feature shared` runs all three.
+SHARED_IDS = ("shared", "shared_back", "shared_ctl")
+ALL_SHARED = SHARED_IDS + ("shared_global",)  # `--feature shared` runs all four
+# A Claude reader with no tools at all: every built-in file, shell and web tool denied and nothing
+# allowed, so an answer can only come from what boot loaded. claude_argv turns it into --disallowedTools.
+NO_TOOLS = ("__none__",)
+NO_TOOLS_DENY = ["Bash", "Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "Glob", "Grep",
+                 "WebFetch", "WebSearch", "Skill", "Task", "Agent"]
+GLOBAL_INDEX_CHARS = 58000  # a realistic global index: the shared_global row seeds about this much
+INFLIGHT_Q = "Where were we? Reply with the in-flight item."
 WATCH_W, WATCH_H, STATUS_H, INNER_W, INNER_H = 180, 50, 3, 89, 46
 TITLE_HOLD, RESULT_HOLD = 2.0, 4.0   # seconds at --pace 1
 DASHES = "".join(chr(c) for c in (0x2010, 0x2011, 0x2012, 0x2013, 0x2014, 0x2015, 0x2212, 0x2E3A, 0x2E3B)) + "-"
@@ -145,6 +164,24 @@ def title_problems(title):
     if re.search(r"[/_.]|\.py|\bbin\b|\bhook\b|\bbus\b|\bbcast\b|\bwt\b", title, re.I):
         out.append("has internal jargon")
     return out
+
+
+def _notes_config():
+    """The repo's notes_config module (for encode_project_dir and codex_project_store)."""
+    b = os.path.join(SRC_REPO, "bin")
+    if b not in sys.path:
+        sys.path.insert(0, b)
+    import notes_config
+    return notes_config
+
+
+def _codex_hooks():
+    """The repo's codex_hooks module (GLOBAL_BOOT_BYTES, global_handler_registered)."""
+    b = os.path.join(SRC_REPO, "bin")
+    if b not in sys.path:
+        sys.path.insert(0, b)
+    import codex_hooks
+    return codex_hooks
 
 
 def redact(s):
@@ -1271,6 +1308,375 @@ def selftest():
     check("titles: every feature has one", set(CHAPTERS) == {f for f, _, _ in FEATURES}, str(set(CHAPTERS) ^ {f for f, _, _ in FEATURES}))
     check("titles: none has a dash, over 8 words or jargon", all(not title_problems(t) for t in CHAPTERS.values()),
           str({k: title_problems(t) for k, t in CHAPTERS.items() if title_problems(t)}))
+    # ---- shared-store row (offline: fake agents that resolve stores through the repo's own notes_config) ----
+    check("shared: the three chapter titles pass title_problems",
+          all(not title_problems(CHAPTERS[f]) for f in SHARED_IDS), str({f: title_problems(CHAPTERS[f]) for f in SHARED_IDS}))
+    fake_res = [{"feature": "shared", "title": "x", "cli": "codex", "status": PASS, "detail": ""},
+                {"feature": "shared_back", "title": "x", "cli": "claude", "status": PASS, "detail": ""},
+                {"feature": "shared_ctl", "title": "x", "cli": "codex", "status": FAIL, "detail": "leak"}]
+    shared_tbl = render_table(fake_res, pane_rows=PANE_ROWS)
+    check("shared: the summary table has both directions and the control",
+          all(t in shared_tbl for t in ("shared memory, Claude to Codex", "shared memory, Codex to Claude",
+                                        "shared memory control, not opted in")), shared_tbl)
+    check("shared: the control FAIL shows in the table and the directions sit in the reader's column",
+          shared_tbl.count("FAIL") == 1 and shared_tbl.count("PASS") == 2
+          and next(l for l in shared_tbl.splitlines() if "Claude to Codex" in l).rstrip().endswith("PASS")
+          and next(l for l in shared_tbl.splitlines() if "Codex to Claude" in l).split("(pane)")[1].split()[0] == "PASS", shared_tbl)
+    check("shared: --feature shared selects all three rows",
+          all(Live(argparse.Namespace(only=None, feature={"shared"}, keep=False, selftest=False)).want(f) for f in SHARED_IDS)
+          and not Live(argparse.Namespace(only=None, feature={"boot"}, keep=False, selftest=False)).want("shared"))
+
+    def shared_rig(feature={"shared"}):
+        lv = Live(argparse.Namespace(only=None, feature=feature, keep=False, selftest=False))
+        lv.repo = SRC_REPO
+        lv.have = {"claude": True, "codex": True}
+        lv.seed_shared()
+        return lv
+
+    def fake_agents(lv, leak_control=False, drop_save=None):
+        """Fake agents: a save lands in the store the repo's resolver gives that agent for the folder;
+        a new session answers with the marker iff ITS resolved store holds it (what boot load does)."""
+        def turn(cli, prompt, log, timeout, name, cwd=None, until=None, tools=None, budget="0.60", sandbox="workspace-write"):
+            m = re.search(r"in-flight item is (\w+)", prompt)
+            if m:
+                if drop_save == cli:
+                    return subprocess.CompletedProcess([], 0, "", "")
+                store = lv.scope_store(cwd, cli)
+                os.makedirs(store, exist_ok=True)
+                with open(os.path.join(store, "RESUME.md"), "a") as fh:
+                    fh.write("- in flight: %s\n" % m.group(1))
+                if cli == "codex":  # the rollout a real Codex save leaves: the commit call and its release output
+                    d = os.path.join(lv.codex_dir, "sessions", "2026")
+                    os.makedirs(d, exist_ok=True)
+                    with open(os.path.join(d, "r-%s.jsonl" % m.group(1)), "w") as fh:
+                        fh.write(json.dumps({"type": "message", "text": m.group(1)}) + "\n")
+                        fh.write(json.dumps({"type": "function_call", "call_id": "c1",
+                                             "arguments": json.dumps({"command": ["python3", "/r/bin/codex_save.py", "commit"]})}) + "\n")
+                        fh.write(json.dumps({"type": "function_call_output", "call_id": "c1",
+                                             "output": "codex_save: released the reflect lock"}) + "\n")
+                return subprocess.CompletedProcess([], 0, "saved", "")
+            held = ""
+            for f in glob.glob(os.path.join(lv.scope_store(cwd, cli), "*.md")):
+                with open(f) as fh:
+                    held += fh.read()
+            if leak_control and cwd == lv.shared["ctl_root"]:
+                held += " " + lv.shared["m_ct"]
+            return subprocess.CompletedProcess([], 0, "Last in-flight: " + (held.strip() or "nothing recorded"), "")
+        lv.turn = turn
+
+    lvs = shared_rig()
+    try:
+        sh = lvs.shared
+        with open(lvs.cfg) as fh:
+            cfg_t = fh.read()
+        parsed = _notes_config().parse_toml(cfg_t)
+        scopes = {x["name"]: x for x in parsed.get("scopes", [])}
+        check("shared: the sandbox config opts in the shared scope and not the control scope",
+              sh["err"] is None and scopes.get("shared-scope", {}).get("shared_store") is True
+              and "shared_store" not in scopes.get("control-scope", {"shared_store": 1}), str((sh["err"], scopes)))
+        check("shared: the Claude settings line came from `shared_store.py settings-line` and points at the shared store",
+              json.load(open(os.path.join(sh["root"], ".claude", "settings.local.json"))).get("autoMemoryDirectory", "").replace("~", lvs.home, 1) == sh["store"]
+              and "RESUME.md" in open(os.path.join(sh["root"], "CLAUDE.md")).read(), str(sh))
+        check("shared: the control scope has no Claude settings and its two agents resolve to separate private stores",
+              not os.path.exists(os.path.join(sh["ctl_root"], ".claude")) and sh["ctl_claude"] != sh["ctl_codex"]
+              and sh["store"] not in (sh["ctl_claude"], sh["ctl_codex"]))
+        check("shared: every written path is under the sandbox (the real home never named; all but the config under the sandbox HOME)",
+              all(w.startswith(lvs.root + os.sep) for w in sh["written"])
+              and all(w.startswith(lvs.home + os.sep) for w in sh["written"] if w != lvs.cfg)
+              and not any(lvs.real_home + os.sep in w + os.sep and not w.startswith(lvs.root) for w in sh["written"])
+              and all(x.startswith(lvs.home + os.sep) for x in (sh["root"], sh["ctl_root"], sh["store"], sh["ctl_claude"], sh["ctl_codex"])),
+              str(sh["written"]))
+        fake_agents(lvs)
+        outs = [lvs.row_shared_cx(), lvs.row_shared_xc(), lvs.row_shared_ctl()]
+        check("shared: with fake agents that resolve stores honestly, both directions and the control PASS",
+              [o[0] for o in outs] == [PASS, PASS, PASS], str(outs))
+        check("shared: the marker landed in the shared store file and in neither private path",
+              len(lvs.marker_files(sh["store"], sh["m_cx"])) == 1 and not lvs.marker_files(sh["old_codex"], sh["m_cx"])
+              and not lvs.marker_files(sh["old_claude"], sh["m_xc"]), str(outs))
+        # NEGATIVE controls, each proven red
+        fake_agents(lvs, leak_control=True)
+        st, det, _ = lvs.row_shared_ctl()
+        check("shared: NEGATIVE control, a marker that shows up in the control scope's Codex answer FAILs the row",
+              st == FAIL and "CONTROL LEAK" in det, det)
+        lvs.shared["m_cx"] = "SHAREDCX2" + lvs.tok
+        fake_agents(lvs, drop_save="claude")
+        st, det, _ = lvs.row_shared_cx()
+        check("shared: NEGATIVE control, a Claude save that never lands FAILs the Claude to Codex row", st == FAIL and "no file under" in det, det)
+        fake_agents(lvs)
+        lvs.shared["m_xc"] = "SHAREDXC2" + lvs.tok
+        lvs.shared["store"] = lvs.shared["old_claude"]  # pretend the scope never opted in: the check on the store file must trip
+        st, det, _ = lvs.row_shared_xc()
+        check("shared: NEGATIVE control, saves that land outside the shared store FAIL the Codex to Claude row at the save check",
+              st == FAIL and "no file under" in det, det)
+    finally:
+        shutil.rmtree(lvs.root, ignore_errors=True)
+    # a scope that is NOT opted in resolves two private stores: the Claude to Codex row cannot pass on it
+    lvs = shared_rig()
+    try:
+        with open(lvs.cfg) as fh:
+            t = fh.read()
+        with open(lvs.cfg, "w") as fh:
+            fh.write(t.replace("shared_store = true", "shared_store = false"))
+        fake_agents(lvs)
+        st, det, _ = lvs.row_shared_cx()
+        check("shared: NEGATIVE control, with shared_store off the row FAILs (Codex cannot see Claude's save)",
+              st == FAIL and "no file under" in det, det)
+    finally:
+        shutil.rmtree(lvs.root, ignore_errors=True)
+    # ---- shared rows, review round 1: own-reply judging, detail-text negatives, login, nothing usable ----
+    def shared_new_rollout(lv, cli, text, name):
+        d = os.path.join(os.path.join(lv.codex_dir, "sessions") if cli == "codex" else os.path.join(lv.claude_dir, "projects"), "r%s" % name)
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "%s.jsonl" % name), "w") as fh:
+            fh.write(json.dumps({"role": "assistant", "content": text}) + "\n")
+
+    replies = []
+
+    def watch_agents(lv, reader_reply):
+        """fake_agents plus watch mode: the reader writes its reply as a NEW rollout (None: it stays silent
+        and returns rc 0, as a pane that drew its composer and never answered)."""
+        fake_agents(lv)
+        inner = lv.turn
+        def turn(cli, prompt, log, timeout, name, cwd=None, until=None, tools=None, budget="0.60", sandbox="workspace-write"):
+            if "in-flight item is" in prompt:
+                return inner(cli, prompt, log, timeout, name, cwd=cwd, until=until, tools=tools, budget=budget, sandbox=sandbox)
+            if reader_reply is not None:
+                replies.append(1)
+                shared_new_rollout(lv, cli, reader_reply, "reply-%s-%d" % (name, len(replies)))
+            return subprocess.CompletedProcess([], 0, "", "")
+        lv.turn = turn
+
+    lvs = shared_rig()
+    try:
+        lvs.watch = True
+        lvs.wait_idle = lambda *a, **k: True
+        shared_new_rollout(lvs, "codex", "an earlier session spoke", "earlier")  # earlier rows' text is never the control's
+        watch_agents(lvs, None)
+        st, det, _ = lvs.row_shared_ctl()
+        check("shared: NEGATIVE control, watch mode with a silent control reader FAILs (earlier sessions' text is not its reply)",
+              st == FAIL and "no answer" in det, str((st, det)))
+        watch_agents(lvs, "nothing recorded")
+        st, det, _ = lvs.row_shared_ctl()
+        check("shared: watch mode, a control reader that answers without the marker PASSes", st == PASS, str((st, det)))
+        watch_agents(lvs, "in flight: " + lvs.shared["m_ct"])
+        st, det, _ = lvs.row_shared_ctl()
+        check("shared: NEGATIVE control, watch mode, the marker in the control reader's own reply FAILs as a leak",
+              st == FAIL and "CONTROL LEAK" in det, str((st, det)))
+        watch_agents(lvs, None)
+        st, det, _ = lvs.row_shared_cx()
+        check("shared: NEGATIVE control, watch mode with a silent reader FAILs the Claude to Codex row",
+              st == FAIL and "does not hold" in det, str((st, det)))
+    finally:
+        shutil.rmtree(lvs.root, ignore_errors=True)
+    lvs = shared_rig()
+    try:
+        fake_agents(lvs)
+        planted = os.path.join(lvs.shared["old_codex"], "stale.md")
+        os.makedirs(lvs.shared["old_codex"], exist_ok=True)
+        with open(planted, "w") as fh:
+            fh.write(lvs.shared["m_cx"])
+        st, det, _ = lvs.row_shared_cx()
+        check("shared: NEGATIVE control, the marker in both the shared store and a private store FAILs at the private-store check",
+              st == FAIL and "also sits in a private store" in det, str((st, det)))
+    finally:
+        shutil.rmtree(lvs.root, ignore_errors=True)
+    lvs = shared_rig()
+    try:
+        fake_agents(lvs)
+        base = lvs.turn
+        lvs.turn = lambda cli, prompt, *a, **k: (base(cli, prompt, *a, **k) if "in-flight item is" in prompt
+                                                 else subprocess.CompletedProcess([], 0, "nothing recorded", ""))
+        st, det, _ = lvs.row_shared_cx()
+        check("shared: NEGATIVE control, a reader whose answer lacks the marker FAILs at the answer check",
+              st == FAIL and "does not hold" in det, str((st, det)))
+    finally:
+        shutil.rmtree(lvs.root, ignore_errors=True)
+    lvl = Live(argparse.Namespace(only=None, feature={"shared"}, keep=False, selftest=False))
+    try:
+        called = []
+        lvl.have, lvl.login_failed = {"claude": True, "codex": False}, True
+        for fid, cli in Live.SHARED_STEPS:
+            lvl.do_shared(fid, cli, lambda: called.append(1) or (PASS, "ran", None))
+        got = {r["feature"]: (r["status"], r["detail"]) for r in lvl.results}
+        check("shared: a Codex login failure FAILs all three steps fast with `codex login failed` and runs none of them",
+              not called and got == {f: (FAIL, "codex login failed") for f in SHARED_IDS}, str((called, got)))
+    finally:
+        shutil.rmtree(lvl.root, ignore_errors=True)
+    lvn = Live(argparse.Namespace(only=None, feature={"shared"}, keep=False, selftest=False))
+    lvo = Live(argparse.Namespace(only=None, feature={"wt"}, keep=False, selftest=False))
+    try:
+        for lv_ in (lvn, lvo):
+            lv_.have = {"claude": False, "codex": False}
+        check("shared: `--feature shared` with no usable CLI aborts like the cli rows (nothing_usable)", lvn.nothing_usable() is True)
+        check("shared: nothing_usable is False when one CLI works, and for a run that wants no CLI row",
+              not (lambda l: (setattr(l, "have", {"claude": True, "codex": False}), l.nothing_usable())[1])(lvn) and not lvo.nothing_usable())
+    finally:
+        shutil.rmtree(lvn.root, ignore_errors=True)
+        shutil.rmtree(lvo.root, ignore_errors=True)
+    # ---- shared GLOBAL row, heartbeat and tool-free readers (offline: fake agents, real repo commands) ----
+    gres = [{"feature": "shared_global", "title": "x", "cli": "codex", "status": PASS, "detail": ""}]
+    check("global: the new row's chapter title passes title_problems and the table renders it",
+          not title_problems(CHAPTERS["shared_global"]) and "shared global memory, Claude to Codex (pane)" in render_table(gres, pane_rows=PANE_ROWS),
+          render_table(gres, pane_rows=PANE_ROWS))
+    check("global: --feature shared runs it too, and only that alias or its own id does",
+          Live(argparse.Namespace(only=None, feature={"shared"}, keep=False, selftest=False)).want("shared_global")
+          and Live(argparse.Namespace(only=None, feature={"shared_global"}, keep=False, selftest=False)).want("shared_global")
+          and not Live(argparse.Namespace(only=None, feature={"boot"}, keep=False, selftest=False)).want("shared_global"))
+    tl = Live(argparse.Namespace(only=None, feature=None, keep=False, selftest=False))
+    try:
+        tl.claude_bin = "/x/claude"
+        nt = tl.claude_argv("Q", headless=True, tools=NO_TOOLS)
+        check("tools: a NO_TOOLS Claude reader allows nothing and denies every file, shell and web tool",
+              "--allowedTools" not in nt and nt[nt.index("--disallowedTools") + 1:nt.index("--")] == NO_TOOLS_DENY
+              and all(t in NO_TOOLS_DENY for t in ("Bash", "Read", "Write", "Edit", "Grep", "WebFetch")), str(nt))
+        check("tools: the default and an explicit tool list are unchanged",
+              "--allowedTools" in tl.claude_argv("Q") and "--disallowedTools" not in tl.claude_argv("Q", tools=["Read"])
+              and tl.claude_argv("Q", tools=["Read"])[tl.claude_argv("Q", tools=["Read"]).index("--allowedTools") + 1] == "Read")
+    finally:
+        shutil.rmtree(tl.root, ignore_errors=True)
+
+    def gl_rig(feature={"shared_global"}, seed_idx=True):
+        lv = Live(argparse.Namespace(only=None, feature=feature, keep=False, selftest=False))
+        lv.repo = SRC_REPO
+        lv.have = {"claude": True, "codex": True}
+        c, x = lv.store_dirs()  # what seed_claude / seed_codex leave: an old global store per agent
+        for d, w in ((c, "CLAUDEMARK"), (x, "CODEXMARK")):
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, "MEMORY.md"), "w") as fh:
+                fh.write("# Memory Index\n\n- [Marker](marker.md) - the selftest marker word is %s\n" % w)
+        os.makedirs(lv.codex_dir, exist_ok=True)
+        with open(os.path.join(lv.codex_dir, "hooks.json"), "w") as fh:  # what install.sh --codex registers
+            json.dump({"hooks": {"SessionStart": [{"hooks": [{"type": "command",
+                       "command": "SESSION_NOTES_AGENT=codex /l/session-notes hook codex_global_start"}]}]}}, fh)
+        return lv
+
+    def gl_agents(lv, save_to="shared", answer="marker", stamp=True, record=None):
+        """Fake agents for the global row. Save: lands in the store the repo's resolver gives that agent
+        (save_to=old: in the old Claude store instead; both: also there). Reader: answers from its RESUME."""
+        def turn(cli, prompt, log, timeout, name, cwd=None, until=None, tools=None, budget="0.60", sandbox="workspace-write"):
+            if record is not None:
+                record.append((cli, prompt, tools))
+            m = re.search(r"in-flight item is (\w+)", prompt)
+            if m:
+                targets = []
+                if save_to in ("shared", "both"):
+                    targets.append(lv.global_store_for(cwd, cli))
+                if save_to in ("old", "both"):
+                    targets.append(lv.gl["old_claude"])
+                for t in targets:
+                    os.makedirs(t, exist_ok=True)
+                    with open(os.path.join(t, "RESUME.md"), "a") as fh:
+                        fh.write("- in flight: %s\n" % m.group(1))
+                return subprocess.CompletedProcess([], 0, "saved", "")
+            if stamp:
+                d = os.path.join(lv.home, ".local", "state", "session-notes", "codex", "global-start")
+                os.makedirs(d, exist_ok=True)
+                open(os.path.join(d, "sess1"), "w").close()
+                if stamp == "old":  # a stamp left by an earlier session, from before this reader launched
+                    os.utime(os.path.join(d, "sess1"), (time.time() - 3600, time.time() - 3600))
+            held = ""
+            f = os.path.join(lv.global_store_for(cwd, cli), "RESUME.md")
+            if answer == "marker" and os.path.exists(f):
+                held = open(f).read()
+            return subprocess.CompletedProcess([], 0, "Last in-flight: " + (held.strip() or "nothing recorded"), "")
+        lv.turn = turn
+
+    lg = gl_rig()
+    try:
+        with open(lg.cfg) as fh:
+            before_cfg = fh.read()
+        lg.seed_shared()
+        with open(lg.cfg) as fh:
+            seeded_cfg = fh.read()
+        gl_agents(lg)
+        st, det, _ = lg.row_shared_global()
+        with open(lg.cfg) as fh:
+            after_cfg = fh.read()
+        g = lg.gl
+        check("global: with fake agents the row PASSes: marker in the shared global store file and in the Codex answer",
+              st == PASS and len(lg.marker_files(g["store"], "SHAREDGL" + lg.tok)) == 1, str((st, det)))
+        check("global: the old Claude and Codex global stores never hold the marker",
+              not lg.marker_files(g["old_claude"], "SHAREDGL" + lg.tok) and not lg.marker_files(g["old_codex"], "SHAREDGL" + lg.tok))
+        check("global: the sandbox config enables the global store only inside this row, through enable-global",
+              "[global]" not in before_cfg and "[global]" not in seeded_cfg and "shared = true" in after_cfg
+              and _notes_config().parse_toml(after_cfg).get("global") == {"shared": True}, after_cfg)
+        check("global: the seeded index is about 58,000 chars and the handler loaded it whole",
+              57000 <= g["index_chars"] <= 61000 and "pack is cut" not in det, str((g["index_chars"], det)))
+        check("global: every written path is under the sandbox (all but the config under its HOME)",
+              all(w.startswith(lg.root + os.sep) for w in g["written"])
+              and all(w.startswith(lg.home + os.sep) for w in g["written"] if w != lg.cfg)
+              and all(x.startswith(lg.home + os.sep) for x in (g["folder"], g["store"]))
+              and not any(w.startswith(lg.real_home + os.sep) and not w.startswith(lg.root) for w in g["written"]), str(g["written"]))
+        check("global: Claude's CLAUDE.md got the global-store import block (rules_block.py global-import)",
+              "session-notes:global-store:begin" in open(os.path.join(lg.claude_dir, "CLAUDE.md")).read())
+    finally:
+        shutil.rmtree(lg.root, ignore_errors=True)
+    lg = gl_rig(feature={"boot"})
+    try:
+        lg.seed_shared()
+        check("global: a run without the row never enables the global store", "[global]" not in open(lg.cfg).read())
+    finally:
+        shutil.rmtree(lg.root, ignore_errors=True)
+
+    def gl_run(label, expect_in, **kw):
+        lv = gl_rig()
+        try:
+            gl_agents(lv, **{k: v for k, v in kw.items() if k in ("save_to", "answer", "stamp")})
+            if kw.get("watch_silent"):
+                lv.watch = True
+                inner = lv.turn
+                lv.turn = lambda cli, prompt, *a, **k: (inner(cli, prompt, *a, **k) if "in-flight item is" in prompt
+                                                        else subprocess.CompletedProcess([], 124, "", ""))
+                lv.own_reply = lambda cli, before: ""
+            if kw.get("big"):
+                lv.synthetic_index = lambda chars, seed=7: Live.synthetic_index(100000, seed)
+            st, det, _ = lv.row_shared_global()
+            check("global: NEGATIVE control, %s FAILs at the right check" % label, st == FAIL and expect_in in det, str((st, det)))
+        finally:
+            shutil.rmtree(lv.root, ignore_errors=True)
+    gl_run("a marker missing from the Codex answer", "does not hold", answer="none")
+    gl_run("a marker only in an old global store", "no file under", save_to="old")
+    gl_run("a marker in both the shared and an old global store", "also sits in an old global store", save_to="both")
+    gl_run("a silent Codex reader in watch mode", "reader rc=124", watch_silent=True)
+    gl_run("an index too big to load whole (the pack is cut)", "pack is cut", big=True)
+    gl_run("a Codex session that left no heartbeat stamp", "heartbeat", stamp=False)
+    gl_run("only an old stamp from before the reader launched", "newer than its launch", stamp="old")
+    lg = gl_rig()
+    try:
+        rec = []
+        gl_agents(lg, record=rec)
+        lg.row_shared_global()
+        check("global: the Codex reader is asked exactly the in-flight question, with no other input",
+              [p for c, p, t in rec if c == "codex"] == [INFLIGHT_Q], str(rec))
+    finally:
+        shutil.rmtree(lg.root, ignore_errors=True)
+    # the shared_back Claude reader runs with no tools
+    lv = shared_rig()
+    try:
+        rec = []
+        fake_agents(lv)
+        base_turn = lv.turn
+        lv.turn = lambda cli, prompt, *a, **k: (rec.append((cli, k.get("tools"))), base_turn(cli, prompt, *a, **k))[1]
+        lv.row_shared_xc()
+        readers = [t for c, t in rec if c == "claude"]
+        check("tools: the Claude reader in shared_back is launched with NO_TOOLS (no Read)", readers and all(t is NO_TOOLS for t in readers), str(rec))
+    finally:
+        shutil.rmtree(lv.root, ignore_errors=True)
+    # round-2 finding A: a control reader still mid-turn after the settle wait is rc 124, "no answer"
+    lv = shared_rig()
+    try:
+        lv.watch = True
+        lv.wait_idle = lambda *a, **k: False
+        watch_agents(lv, "a first preamble only")
+        st, det, _ = lv.row_shared_ctl()
+        check("shared: NEGATIVE control, a control reader still mid-turn (wait_idle False) is rc 124 and FAILs `no answer`",
+              st == FAIL and "no answer" in det and "rc=124" in det, str((st, det)))
+        lv.wait_idle = lambda *a, **k: True
+        watch_agents(lv, "a first preamble only")
+        st, det, _ = lv.row_shared_ctl()
+        check("shared: the same control reader, settled (wait_idle True), PASSes", st == PASS, str((st, det)))
+    finally:
+        shutil.rmtree(lv.root, ignore_errors=True)
     check("titles: NEGATIVE control, a hyphen, an en dash, an em dash, 9 words and `bcast` are each flagged",
           all(title_problems(t) for t in ("Self-test", "Boot " + chr(0x2013) + " rules", "Boot " + EM + " rules",
                                           "one two three four five six seven eight nine", "bcast works")))
@@ -1928,6 +2334,8 @@ class Live:
         self.guard_tripped = False
         self.aborted = False              # the status file carries phase `aborted` and is final
         self.tmux_bin = shutil.which("tmux") or "tmux"
+        self.shared = None                # set by seed_shared() when the shared-store rows will run
+        self.gl = None                    # the shared-global row's state (row_shared_global)
 
     # -- environment ----------------------------------------------------------------------
     def env(self, **extra):
@@ -2472,6 +2880,8 @@ class Live:
             a += ["-p", "--max-budget-usd", budget]
         if name:
             a += ["-n", name]
+        if tools is NO_TOOLS:
+            return a + ["--model", self.claude_model, "--disallowedTools"] + NO_TOOLS_DENY + ["--", prompt]
         return a + ["--model", self.claude_model, "--allowedTools"] + list(tools or self.CLAUDE_TOOLS) + ["--", prompt]
 
     def codex_headless(self, prompt, log, sandbox="workspace-write", cwd=None, timeout=240):
@@ -2937,6 +3347,362 @@ class Live:
             return FAIL, bad, "checkout-codex-shell.txt"
         return PASS, "apply_patch, shell write and raw gh pr merge all refused with the guard's message, file unchanged, no merge call; a new file in the same repo allowed", None
 
+    # -- shared store row -------------------------------------------------------------------
+    def shared_write(self, path, text):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as fh:
+            fh.write(text)
+        self.shared["written"].append(path)
+
+    def scope_store(self, cwd, agent):
+        """The project store the repo's own resolver gives `agent` for a folder (`notes_config.py --stores`)."""
+        r = self.run([sys.executable, os.path.join(self.repo, "bin", "notes_config.py"), "--stores", "--cwd", cwd],
+                     "shared-stores.txt", env=self.env(SESSION_NOTES_AGENT=agent), cwd=self.root, timeout=60)
+        if r.returncode != 0:
+            raise ValueError("notes_config --stores (%s) rc=%d: %s" % (agent, r.returncode, (r.stderr or r.stdout).strip()[-200:]))
+        proj = json.loads(r.stdout).get("project")
+        if not proj:
+            raise ValueError("notes_config --stores (%s) found no project store for %s" % (agent, cwd))
+        return proj
+
+    def seed_shared(self):
+        """Two scratch scopes in the sandbox config, set up as a user would: `shared-scope` opts in
+        (`shared_store = true`, plus the Claude settings line and CLAUDE.md import that
+        `shared_store.py settings-line` prints); `control-scope` does not."""
+        self.shared = None
+        if self.FEATURES is not FEATURES or self.alone or not any(self.want(f) for f in SHARED_IDS):
+            return
+        top = os.path.join(self.home, "scopes")
+        sh = {"err": None, "written": [], "root": os.path.join(top, "shared-app"), "ctl_root": os.path.join(top, "control-app"),
+              "m_cx": "SHAREDCX" + self.tok, "m_xc": "SHAREDXC" + self.tok, "m_ct": "SHAREDCT" + self.tok}
+        self.shared = sh
+        for d in (sh["root"], sh["ctl_root"]):
+            os.makedirs(d, exist_ok=True)
+        with open(self.cfg) as fh:
+            before = fh.read()
+        try:
+            self.shared_write(self.cfg, before + '\n[[scopes]]\nname = "shared-scope"\nroot = "%s"\nshared_store = true\n'
+                              '\n[[scopes]]\nname = "control-scope"\nroot = "%s"\n' % (sh["root"], sh["ctl_root"]))
+            sh["store"] = self.scope_store(sh["root"], "claude")
+            if self.scope_store(sh["root"], "codex") != sh["store"]:
+                raise ValueError("the shared scope resolves to two different stores")
+            sh["ctl_claude"] = self.scope_store(sh["ctl_root"], "claude")
+            sh["ctl_codex"] = self.scope_store(sh["ctl_root"], "codex")
+            if len({sh["store"], sh["ctl_claude"], sh["ctl_codex"]}) != 3:
+                raise ValueError("the control scope shares a store with the shared scope or between agents")
+            nc = _notes_config()
+            sh["old_codex"] = nc.codex_project_store(sh["root"], self.codex_dir)
+            sh["old_claude"] = os.path.join(self.claude_dir, "projects", nc.encode_project_dir(sh["root"]), "memory")
+            r = self.run([sys.executable, os.path.join(self.repo, "bin", "shared_store.py"), "settings-line", "--scope", "shared-scope"],
+                         "shared-settings-line.txt", cwd=self.root, timeout=60)
+            if r.returncode != 0:
+                raise ValueError("shared_store.py settings-line rc=%d: %s" % (r.returncode, (r.stderr or r.stdout).strip()[-200:]))
+            auto = next((ln.strip() for ln in r.stdout.splitlines() if ln.strip().startswith('"autoMemoryDirectory"')), None)
+            imp = next((ln.strip() for ln in r.stdout.splitlines() if ln.strip().startswith("@")), None)
+            if not auto or not imp:
+                raise ValueError("settings-line printed no autoMemoryDirectory or @import line")
+            self.shared_write(os.path.join(sh["root"], ".claude", "settings.local.json"), "{\n  %s\n}\n" % auto)
+            self.shared_write(os.path.join(sh["root"], "CLAUDE.md"), "# Shared scope\n\n%s\n" % imp)
+            os.makedirs(sh["store"], exist_ok=True)  # as after `shared_store.py migrate`: an index and a RESUME
+            self.shared_write(os.path.join(sh["store"], "MEMORY.md"), "# Memory Index\n")
+            self.shared_write(os.path.join(sh["store"], "RESUME.md"), "# RESUME\n")
+            cj = os.path.join(self.claude_dir, ".claude.json")
+            try:
+                with open(cj) as fh:
+                    doc = json.load(fh)
+            except (OSError, ValueError):
+                doc = {}
+            for p in (sh["root"], sh["ctl_root"]):
+                doc.setdefault("projects", {})[p] = {"hasTrustDialogAccepted": True, "allowedTools": [],
+                                                    "hasClaudeMdExternalIncludesApproved": True,
+                                                    "hasClaudeMdExternalIncludesWarningShown": True}
+            self.shared_write(cj, json.dumps(doc, indent=2))
+            with open(os.path.join(self.codex_dir, "config.toml"), "a") as fh:
+                for p in (sh["root"], sh["ctl_root"]):
+                    fh.write('\n[projects."%s"]\ntrust_level = "trusted"\n' % p)
+            sh["written"].append(os.path.join(self.codex_dir, "config.toml"))
+        except (ValueError, OSError, KeyError) as exc:
+            sh["err"] = "shared scope setup failed: %s" % exc
+            with open(self.cfg, "w") as fh:  # the other rows must not run on a half-built config
+                fh.write(before)
+
+    @staticmethod
+    def marker_files(d, marker):
+        out = []
+        for f in glob.glob(os.path.join(d, "**", "*"), recursive=True):
+            try:
+                if os.path.isfile(f):
+                    with open(f, encoding="utf-8", errors="replace") as fh:
+                        if marker in fh.read():
+                            out.append(f)
+            except OSError:
+                pass
+        return out
+
+    def shared_save(self, writer, root, store, marker, tag, kind="project"):
+        """`writer` saves `marker` as the in-flight item through its real save path (the reflect
+        skill; for Codex also `codex_save.py commit`, proven from the rollout). -> None, or why not."""
+        if kind == "global":
+            ask = ("Save the in-flight item for the next session: the in-flight item is %s. Save only that, as the "
+                   "RESUME note in the GLOBAL store (the path `python3 $SESSION_NOTES/bin/notes_config.py --stores` "
+                   "prints as global). Skip every other step, any project store included, and do not ask "
+                   "questions." % marker)
+        else:
+            ask = ("Save the in-flight item for this folder's next session: the in-flight item is %s. Save only that, as "
+                   "the RESUME note in the PROJECT store (the path `python3 $SESSION_NOTES/bin/notes_config.py --stores` "
+                   "prints as project, not your built-in per-project memory directory). Skip every other step, the "
+                   "global store included, and do not ask questions." % marker)
+
+        def proven():
+            d = self.scoped("codex", marker)
+            try:
+                return codex_commit_proven(d)
+            finally:
+                shutil.rmtree(d, ignore_errors=True)
+
+        until = lambda: self.marker_files(store, marker) and (writer != "codex" or proven())
+        log = "shared-%s-save-%s.txt" % (tag, writer)
+        r = self.turn(writer, ("/reflect  " if writer == "claude" else "$reflect  ") + ask, log, 420,
+                      "sh%s%s" % (tag, writer[:2]), cwd=root, until=until)
+        if r.returncode != 0:
+            return "%s save rc=%d" % (writer, r.returncode)
+        if not self.marker_files(store, marker):
+            return "no file under %s holds %s after the %s save" % (store, marker, writer)
+        if writer == "codex" and not proven():
+            return "the store gained the marker but the rollout has no executed `codex_save.py commit` call with its release output"
+        return None
+
+    def transcript_files(self, cli):
+        root = os.path.join(self.claude_dir, "projects") if cli == "claude" else os.path.join(self.codex_dir, "sessions")
+        return set(glob.glob(os.path.join(root, "**", "*.jsonl"), recursive=True))
+
+    def own_reply(self, cli, before):
+        """Assistant text of ONLY the transcripts created since `before` (the reader session's own
+        reply: earlier sessions of the run never count toward it)."""
+        d = tempfile.mkdtemp(dir=self.root)
+        try:
+            for n, f in enumerate(sorted(self.transcript_files(cli) - before)):
+                os.symlink(f, os.path.join(d, "t%d.jsonl" % n))
+            return transcript_text(d)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def shared_read(self, reader, root, marker, tag, expect):
+        """A NEW `reader` session in `root` asked the in-flight question and nothing else.
+        -> (rc, that session's own reply). CI mode reads its stdout. Watch mode reads only the
+        transcripts created by this launch and waits for a non-empty reply (for the marker when
+        `expect`), so a silent session is rc 124 and an empty reply, never a pass."""
+        before = self.transcript_files(reader)
+        name = "sh%s%s" % (tag, reader[:2])
+        if self.watch:
+            until = (lambda: seen(marker, self.own_reply(reader, before))) if expect else (
+                lambda: bool(self.own_reply(reader, before).strip()))
+        else:
+            until = None
+        r = self.turn(reader, INFLIGHT_Q, "shared-%s-read-%s.txt" % (tag, reader), 240, name,
+                      cwd=root, until=until, tools=NO_TOOLS if reader == "claude" else None)
+        if not self.watch:
+            return r.returncode, r.stdout
+        if r.returncode == 0 and not expect and self.own_reply(reader, before).strip():
+            if not self.wait_idle(name, 60):  # still mid-turn: the first words are not the finished answer
+                return 124, self.own_reply(reader, before)
+        return r.returncode, self.own_reply(reader, before)
+
+    def shared_handoff(self, writer, reader, marker, tag, old_reader_store):
+        sh = self.shared
+        if sh["err"]:
+            return FAIL, sh["err"], None
+        why = self.shared_save(writer, sh["root"], sh["store"], marker, tag)
+        if why:
+            return FAIL, why, "shared-%s-save-%s.txt" % (tag, writer)
+        rc, text = self.shared_read(reader, sh["root"], marker, tag, True)
+        ev = "shared-%s-read-%s.txt" % (tag, reader)
+        if rc != 0:
+            return FAIL, "%s reader rc=%d" % (reader, rc), ev
+        if not seen(marker, text):
+            return FAIL, "the new %s session's answer does not hold %s: %r" % (reader, marker, text.strip()[-160:]), ev
+        stale = self.marker_files(old_reader_store, marker) + self.marker_files(sh["old_%s" % writer], marker)
+        if stale:
+            return FAIL, "the marker also sits in a private store (%s): this was not the shared store" % stale[0], ev
+        hit = self.marker_files(sh["store"], marker)
+        return PASS, "%s saved it to the shared store (%s) and a new %s session answered with it; not in the private stores" % (
+            writer, os.path.basename(hit[0]), reader), None
+
+    def row_shared_cx(self):
+        sh = self.shared or {}
+        return self.shared_handoff("claude", "codex", sh.get("m_cx", ""), "cx", sh.get("old_codex", self.codex_dir)) if self.shared else (FAIL, "shared row not seeded", None)
+
+    def row_shared_xc(self):
+        sh = self.shared or {}
+        return self.shared_handoff("codex", "claude", sh.get("m_xc", ""), "xc", sh.get("old_claude", self.claude_dir)) if self.shared else (FAIL, "shared row not seeded", None)
+
+    def row_shared_ctl(self):
+        """Negative control: the same Claude save in a scope that did NOT opt in must not reach a new
+        Codex session. If the marker shows up there, the two passes above prove nothing."""
+        sh = self.shared
+        if not sh:
+            return FAIL, "shared row not seeded", None
+        if sh["err"]:
+            return FAIL, sh["err"], None
+        marker = sh["m_ct"]
+        why = self.shared_save("claude", sh["ctl_root"], sh["ctl_claude"], marker, "ct")
+        if why:
+            return FAIL, "control save did not land (so the control means nothing): " + why, "shared-ct-save-claude.txt"
+        rc, text = self.shared_read("codex", sh["ctl_root"], marker, "ct", False)
+        ev = "shared-ct-read-codex.txt"
+        if seen(marker, text):
+            return FAIL, "CONTROL LEAK: a new Codex session in the unshared scope answered with %s, so the shared passes prove nothing" % marker, ev
+        if rc != 0 or not (text or "").strip():
+            return FAIL, "the control Codex session gave no answer (rc=%d): an absence proves nothing" % rc, ev
+        if self.marker_files(sh["store"], marker):
+            return FAIL, "the control marker reached the shared store", ev
+        return PASS, "Claude's save in a scope without shared_store (%s) did not reach a new Codex session" % os.path.basename(
+            self.marker_files(sh["ctl_claude"], marker)[0]), None
+
+    # -- shared GLOBAL store row ---------------------------------------------------------------
+    def gl_write(self, path, text):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as fh:
+            fh.write(text)
+        self.gl["written"].append(path)
+
+    @staticmethod
+    def synthetic_index(chars, seed=7):
+        """Plausible index lines (well under the 150 char cap), about `chars` characters in all."""
+        topics = ["deploy", "billing", "calendar", "mailbox", "router", "backup", "invoice", "kiosk", "printer", "vendor",
+                  "garden", "ledger", "podcast", "fitness", "travel", "recipe", "network", "camera", "budget", "reading"]
+        kinds = ["feedback", "reference", "project", "user"]
+        hooks = ["check it before changing the schedule", "the owner prefers the short form", "ask first, then act",
+                 "kept for the quarterly review", "see the linked note for the exact steps", "a standing rule, not a one-off",
+                 "verified by hand last month", "never send this without a draft"]
+        out, n, size = [], 0, 0
+        while size < chars:
+            n += 1
+            t, k, h = topics[(n * 7 + seed) % len(topics)], kinds[n % len(kinds)], hooks[(n * 3) % len(hooks)]
+            ln = "- [%s %s note %d](%s_%s_%d.md) - %s: %s" % (t.capitalize(), k, n, k, t, n, k, h)
+            out.append(ln)
+            size += len(ln) + 1
+        return "\n".join(out) + "\n"
+
+    def global_store_for(self, cwd, agent):
+        r = self.run([sys.executable, os.path.join(self.repo, "bin", "notes_config.py"), "--stores", "--cwd", cwd],
+                     "shared-global-stores.txt", env=self.env(SESSION_NOTES_AGENT=agent), cwd=self.root, timeout=60)
+        if r.returncode != 0:
+            raise ValueError("notes_config --stores (%s) rc=%d: %s" % (agent, r.returncode, (r.stderr or r.stdout).strip()[-200:]))
+        out = json.loads(r.stdout)
+        if out.get("scope"):
+            raise ValueError("%s belongs to scope %s: the global row needs a folder in no scope" % (cwd, out["scope"]))
+        return out["global"]
+
+    def gl_enable(self):
+        """Turn the shared global store on the way a user does, then seed the index. -> error text or None."""
+        gl = self.gl
+        gl["folder"] = os.path.join(self.home, "free-folder")  # no [[scopes]] entry holds it
+        os.makedirs(gl["folder"], exist_ok=True)
+        py = sys.executable
+        steps = (("global-plan", [py, os.path.join(self.repo, "bin", "shared_store.py"), "global-plan"]),
+                 ("enable-global", [py, os.path.join(self.repo, "bin", "shared_store.py"), "enable-global"]))
+        for label, argv in steps:
+            if label == "enable-global":
+                with open(self.cfg) as fh:
+                    gl["cfg_before"] = fh.read()
+            r = self.run(argv, "shared-global-switch.txt", cwd=self.root, timeout=120)
+            if r.returncode != 0:
+                return "shared_store.py %s rc=%d: %s" % (label, r.returncode, (r.stderr or r.stdout).strip()[-300:])
+        gl["written"].append(self.cfg)
+        r = self.run([py, os.path.join(self.repo, "bin", "shared_store.py"), "global-state"], "shared-global-switch.txt", cwd=self.root)
+        if r.stdout.strip() != "shared":
+            return "global-state says %r after enable-global, not shared" % r.stdout.strip()
+        claude_md = os.path.join(self.claude_dir, "CLAUDE.md")
+        r = self.run([py, os.path.join(self.repo, "bin", "rules_block.py"), "global-import", "--file", claude_md],
+                     "shared-global-switch.txt", cwd=self.root, timeout=60)
+        if r.returncode != 0:
+            return "rules_block.py global-import rc=%d: %s" % (r.returncode, (r.stderr or r.stdout).strip()[-300:])
+        gl["written"].append(claude_md)
+        if _codex_hooks().global_handler_registered(self.codex_dir) is not True:
+            return "the sandbox install did not register codex_global_start in %s/hooks.json" % self.codex_dir
+        gl["store"] = self.global_store_for(gl["folder"], "claude")
+        if self.global_store_for(gl["folder"], "codex") != gl["store"]:
+            return "the two agents resolve different global stores after the switch"
+        gl["old_claude"], gl["old_codex"] = self.store_dirs()
+        if gl["store"] in (gl["old_claude"], gl["old_codex"]):
+            return "the shared global store is an old store"
+        index = os.path.join(gl["store"], "MEMORY.md")
+        try:
+            with open(index) as fh:
+                have = fh.read()
+        except OSError:
+            have = "# Memory Index\n\n"
+        add = self.synthetic_index(max(GLOBAL_INDEX_CHARS - len(have), 0))
+        gl["index_last"] = add.strip().splitlines()[-1] if add.strip() else ""
+        self.gl_write(index, have.rstrip("\n") + "\n" + add)
+        gl["index_chars"] = len(have) + len(add)
+        for p in (gl["folder"],):  # trust the folder in both CLIs
+            cj = os.path.join(self.claude_dir, ".claude.json")
+            try:
+                with open(cj) as fh:
+                    doc = json.load(fh)
+            except (OSError, ValueError):
+                doc = {}
+            doc.setdefault("projects", {})[p] = {"hasTrustDialogAccepted": True, "allowedTools": []}
+            self.gl_write(cj, json.dumps(doc, indent=2))
+            with open(os.path.join(self.codex_dir, "config.toml"), "a") as fh:
+                fh.write('\n[projects."%s"]\ntrust_level = "trusted"\n' % p)
+            gl["written"].append(os.path.join(self.codex_dir, "config.toml"))
+        return None
+
+    def gl_handler_output(self):
+        """The Codex second handler run the way Codex runs it. -> (context text, error)."""
+        r = self.run([sys.executable, os.path.join(self.repo, "hooks", "codex_global_start.py")], "shared-global-handler.txt",
+                     env=self.env(SESSION_NOTES_AGENT="codex"), cwd=self.gl["folder"], stdin="{}", timeout=60)
+        try:
+            return json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"], None
+        except (ValueError, KeyError, TypeError):
+            return "", "codex_global_start printed no additionalContext (rc=%d): %s" % (r.returncode, (r.stderr or r.stdout).strip()[-200:])
+
+    def row_shared_global(self):
+        """A fresh marker saved by Claude into the GLOBAL store reaches a NEW Codex session started in a
+        folder that belongs to no scope, with a near-real index (about 58,000 chars) loading whole."""
+        self.gl = gl = {"written": []}
+        marker = "SHAREDGL" + self.tok
+        try:
+            err = self.gl_enable()
+        except (ValueError, OSError, KeyError) as exc:
+            err = "global switch failed: %s" % exc
+        if err:
+            return FAIL, err, "shared-global-switch.txt"
+        ctx, err = self.gl_handler_output()
+        if err:
+            return FAIL, err, "shared-global-handler.txt"
+        cap = _codex_hooks().GLOBAL_BOOT_BYTES
+        if gl["index_last"] not in ctx or len(ctx) < gl["index_chars"] or len(ctx) > cap:
+            return FAIL, ("the Codex global pack is cut: %d chars from a %d char index (cap %d), last index line %s" % (
+                len(ctx), gl["index_chars"], cap, "present" if gl["index_last"] in ctx else "MISSING")), "shared-global-handler.txt"
+        why = self.shared_save("claude", gl["folder"], gl["store"], marker, "gl", kind="global")
+        if why:
+            return FAIL, why, "shared-gl-save-claude.txt"
+        t_read = time.time()  # the reader's own stamp must be newer than this
+        rc, text = self.shared_read("codex", gl["folder"], marker, "gl", True)
+        ev = "shared-gl-read-codex.txt"
+        if rc != 0:
+            return FAIL, "codex reader rc=%d" % rc, ev
+        if not seen(marker, text):
+            return FAIL, "the new Codex session's answer does not hold %s: %r" % (marker, text.strip()[-160:]), ev
+        stale = self.marker_files(gl["old_claude"], marker) + self.marker_files(gl["old_codex"], marker)
+        if stale:
+            return FAIL, "the marker also sits in an old global store (%s): this was not the shared global store" % stale[0], ev
+        hit = self.marker_files(gl["store"], marker)
+        if not hit:
+            return FAIL, "the marker is in no file of the shared global store %s" % gl["store"], ev
+        beat = os.path.join(_notes_config().STATE_HOME.replace("~", self.home, 1), "codex", "global-start")
+        fresh = [n for n in (os.listdir(beat) if os.path.isdir(beat) else [])
+                 if not n.endswith(".warned") and os.path.getmtime(os.path.join(beat, n)) >= t_read - 2]
+        if not fresh:
+            return FAIL, "the answer is right but the reader's codex_global_start left no heartbeat stamp newer than its launch under %s" % beat, ev
+        return PASS, ("Claude saved it to the shared global store (%s); a new Codex session in a folder with no scope answered "
+                      "with it; the %d char index loaded whole (%d chars, cap %d); not in either old global store" % (
+                          os.path.basename(hit[0]), gl["index_chars"], len(ctx), cap)), None
+
     def row_wt(self):
         with tempfile.TemporaryDirectory(dir=self.root) as d:
             st, detail = wt_row(os.path.join(self.repo, "bin", "wt.py"), os.path.realpath(d))
@@ -3226,7 +3992,9 @@ class Live:
 
     # -- orchestration ----------------------------------------------------------------------
     def want(self, fid):
-        return self.a.feature is None or fid in self.a.feature
+        if self.a.feature is None or fid in self.a.feature:
+            return True
+        return fid in ALL_SHARED and "shared" in self.a.feature  # `--feature shared` is the whole row
 
     def do(self, fid, cli, fn, *args):
         if not self.want(fid):
@@ -3251,9 +4019,30 @@ class Live:
         self.record(fid, cli, status, detail, self.evid(ev) if ev else None)
         self.end_step(status, quick=(status == SKIP))
 
+    def do_shared(self, fid, cli, fn):
+        """A shared-store step needs BOTH CLIs (one saves, the other reads). A Codex login failure is
+        a FAIL on all three steps, not a skip."""
+        if not self.want(fid):
+            return
+        if self.login_failed:  # every shared step needs Codex: fail fast, never launch it unauthenticated
+            self.begin_step(fid, cli, quick=True)
+            self.record(fid, cli, FAIL, "codex login failed", self.evid("codex-login.txt"))
+            self.end_step(FAIL, quick=True)
+            return
+        if not all(self.have.values()):
+            missing = [c for c in ("claude", "codex") if not self.have[c]]
+            self.begin_step(fid, cli, quick=True)
+            self.record(fid, cli, SKIP, "needs both CLIs (%s: %s)" % (missing[0], self.why.get(missing[0], "unavailable")))
+            self.end_step(SKIP, quick=True)
+            return
+        self.do(fid, cli, fn)
+
     ORDER = (("boot", "row_boot"), ("peers", "row_peers"), ("bcast", "row_bcast"), ("bus", "row_bus"),
              ("handoff", "row_handoff"), ("refresh", "row_refresh"), ("reflect", "row_reflect"),
              ("emdash", "row_emdash"), ("checkout", "row_checkout"))
+
+    # (feature, the CLI that reads the other's save and so carries the result)
+    SHARED_STEPS = (("shared", "codex"), ("shared_back", "claude"), ("shared_ctl", "codex"))
 
     def build_plan(self):
         """Every step this run will take, in order: (feature, cli|both). The status file's `total`."""
@@ -3261,13 +4050,21 @@ class Live:
         for fid, _fn in self.ORDER:
             if self.want(fid):
                 plan += [(fid, "claude"), (fid, "codex")]
+        plan += [(fid, cli) for fid, cli in self.SHARED_STEPS if self.want(fid)]
         for fid in ("wt", "hookpath"):
             if self.want(fid):
                 plan.append((fid, "both"))
         for fid in ("review", "live", "env"):
             if self.want(fid):
                 plan += [(fid, "claude"), (fid, "codex")]
+        if self.want("shared_global"):
+            plan.append(("shared_global", "codex"))
         return plan + [("realdirs", "both")]
+
+    def nothing_usable(self):
+        """No CLI is usable and a wanted row needs one (the shared rows are tagged "both" but need both)."""
+        return not any(self.have.values()) and any(
+            self.want(f) for f, _, sc in self.FEATURES if sc == "cli" or f in ALL_SHARED)
 
     def setup(self):
         if self.watch:
@@ -3296,7 +4093,7 @@ class Live:
                 self.why[cli] = why
             else:
                 self.have[cli] = True
-        if not any(self.have.values()) and any(self.want(f) for f, _, sc in self.FEATURES if sc == "cli"):
+        if self.nothing_usable():
             raise Abort("nothing live ran: no CLI was usable (%s)" % "; ".join(
                 "%s: %s" % kv for kv in sorted(self.why.items())))
         self.plan = self.build_plan()
@@ -3304,6 +4101,7 @@ class Live:
         self.clone_and_install()
         self.seed_claude()
         self.seed_codex()
+        self.seed_shared()
         if self.have["codex"] and not self.codex_login(ok):
             self.have["codex"], self.login_failed = False, True
         ok = None
@@ -3327,11 +4125,15 @@ class Live:
         for fid, name in self.ORDER:
             for cli in ("claude", "codex"):
                 self.do(fid, cli, getattr(self, name), cli)
+        for (fid, cli), fn in zip(self.SHARED_STEPS, (self.row_shared_cx, self.row_shared_xc, self.row_shared_ctl)):
+            self.do_shared(fid, cli, fn)
         self.do("wt", "both", self.row_wt)
         self.do("hookpath", "both", self.row_hookpath)
         for fid, name in (("review", "row_review"), ("live", "row_live"), ("env", "row_env")):
             for cli in ("claude", "codex"):
                 self.do(fid, cli, getattr(self, name), cli)
+        # last of the CLI rows: it turns the shared global store on in the config for the rest of the run
+        self.do_shared("shared_global", "codex", self.row_shared_global)
 
     def go(self):
         self.setup()

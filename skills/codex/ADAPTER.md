@@ -23,6 +23,12 @@ anything under `~/.claude` (or the configured `paths.claude_home`), even to comp
 keeps the two agents' memories separate on purpose. The helpers refuse a Codex path under
 the Claude home; do not work around that.
 
+One exception holds no Claude path: a SHARED store. When `notes_config.py --stores` prints a
+store under the shared stores root (`~/.local/share/session-notes/stores/...`), both agents read
+and write that one folder on purpose. That is the case for the global store when the config has
+`[global] shared = true`, in EVERY folder, and for a scope with `shared_store = true`. Use the
+printed path; every reflect there takes the store's `.reflect.lock`.
+
 ## Writing memory
 
 Only the reflect procedure writes the store. When the user says "remember this" outside
@@ -34,7 +40,10 @@ no `reflect_lock.py acquire`/`release` of your own. The split is what keeps the 
 asking for approval on every write.
 
 1. **Stage** each change (runs inside the sandbox; it only writes `/tmp`):
-   - a memory file: `SESSION_NOTES_AGENT=codex python3 $SESSION_NOTES/bin/codex_save.py stage --store global --file NAME.md` with the whole file on stdin (`<<'EOF'`)
+   - a memory file: first `SESSION_NOTES_AGENT=codex python3 $SESSION_NOTES/bin/codex_save.py hash --store global --file NAME.md`
+     when you READ it (it prints a hash, or `absent` if the file does not exist yet), then
+     `SESSION_NOTES_AGENT=codex python3 $SESSION_NOTES/bin/codex_save.py stage --store global --file NAME.md --base <that hash or absent>`
+     with the whole file on stdin (`<<'EOF'`). Stage refuses a `--file` without `--base`.
      The frontmatter has this exact form; `type:` goes under `metadata:`, never at the top level (stage refuses that):
      ```
      ---
@@ -53,8 +62,17 @@ asking for approval on every write.
    `cd`, no env prefix, no `&&`), so the saved approval rule matches:
    `python3 $SESSION_NOTES/bin/codex_save.py commit`
    It waits for the reflect lock if another session holds it, applies the queue in order, and
-   releases the lock. A line starting `SKIPPED` means RESUME changed since you read it: re-read,
-   merge, stage again, commit again.
+   releases the lock. A line starting `SKIPPED` or `FAILED` means that change was NOT applied (a
+   memory file or RESUME changed since you read it, or a write failed). Commit then stops: that change
+   and everything staged after it are kept, not deleted, in a `held-*` folder whose paths it prints,
+   and it exits nonzero. Recover: re-read the file as it is now, merge your change into it, re-hash,
+   then restage EVERY kept change in the order the commit listed them: files and RESUME with the new
+   `--base`, index lines as they were (the `line` field of the kept JSON, with `--pin` if `pin` is
+   true; held index items have no `content`). Restaging only the failed file would leave a note with
+   no index line. Then commit again. A later commit never applies held changes by itself.
+   Staging the same `--file` (or the same store's `--resume`) again before you commit replaces the queued
+   copy in place (same position, so its index line still follows it): to revise a note or RESUME you
+   have not committed yet, restage it with the same `--base` and commit once. After a commit you must re-hash first.
 
 ## Reporting a refresh
 
