@@ -39,7 +39,8 @@
 #   sh install.sh --bin-dir ~/.local/bin
 #   sh install.sh --all --bin-dir ~/.local/bin
 #   sh install.sh --yes              answer yes to every question except the global-store
-#                                    switch: --yes never enables it, it prints the enable command
+#                                    switch: --yes never turns it on (it prints the enable command);
+#                                    it only finishes a copy you already turned on
 #   sh install.sh --dry-run          show what would happen
 #   sh install.sh --git-hooks <repo>  install the session-notes pre-commit into a git repo
 #                                    (chains any hook already there; see docs/tools.md, wt)
