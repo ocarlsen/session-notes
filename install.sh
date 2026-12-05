@@ -38,8 +38,8 @@
 #   sh install.sh                    ask about the links, then about the two edits
 #   sh install.sh --bin-dir ~/.local/bin
 #   sh install.sh --all --bin-dir ~/.local/bin
-#   sh install.sh --yes              answer yes to every question, including the global-store
-#                                    switch of an existing setup (it copies, keeps the old stores)
+#   sh install.sh --yes              answer yes to every question except the global-store
+#                                    switch: --yes never enables it, it prints the enable command
 #   sh install.sh --dry-run          show what would happen
 #   sh install.sh --git-hooks <repo>  install the session-notes pre-commit into a git repo
 #                                    (chains any hook already there; see docs/tools.md, wt)
