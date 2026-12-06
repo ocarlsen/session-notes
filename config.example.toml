@@ -12,8 +12,9 @@
 # scope's `store` are ignored, and a path under claude_home is refused.
 kind = "claude"
 codex_home = "~/.codex"
-# Most characters the Codex SessionStart hook injects (index + RESUME files).
-codex_boot_bytes = 12000
+# Most characters the Codex SessionStart hook injects (index + RESUME files). The
+# additionalContextLimit that install.sh --codex registers is derived from it.
+codex_boot_bytes = 24000
 
 [paths]
 # Claude Code's own directory (transcripts live under projects/).

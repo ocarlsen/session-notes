@@ -60,14 +60,30 @@ import subprocess
 import sys
 import tempfile
 
+BIN = os.path.dirname(os.path.realpath(__file__))
+if BIN not in sys.path:
+    sys.path.insert(0, BIN)
+import notes_config  # noqa: E402
+
 # The Codex SessionStart handler for the shared GLOBAL store (hooks/codex_global_start.py) asks
 # Codex for this many tokens of additionalContext, so the full index and the global RESUME load
-# with no spill. The hook caps its own output at GLOBAL_BOOT_BYTES (tokens x 3, the ratio the
-# project handler's 4000 tokens / 12000 chars already uses). One home for the number: the
-# registration below, the hook and boot_budget.py all read it here.
+# with no spill. The hook caps its own output at GLOBAL_BOOT_BYTES (tokens x BYTES_PER_TOKEN).
+# One home for the number: the registration below, the hook and boot_budget.py all read it here.
 GLOBAL_CONTEXT_TOKENS = 30000
 BYTES_PER_TOKEN = 3
 GLOBAL_BOOT_BYTES = GLOBAL_CONTEXT_TOKENS * BYTES_PER_TOKEN
+
+
+def context_tokens(boot_bytes):
+    """The additionalContextLimit (tokens) for a handler whose output is capped at `boot_bytes`
+    characters: ceil(chars / BYTES_PER_TOKEN)."""
+    return -(-int(boot_bytes) // BYTES_PER_TOKEN)
+
+
+def configured_boot_bytes():
+    """agent.codex_boot_bytes from the config (raises notes_config.ConfigError when it is bad;
+    the default lives only in notes_config.DEFAULTS)."""
+    return notes_config.load()["agent"]["codex_boot_bytes"]
 
 OWNED = ("codex_session_start.py", "codex_global_start.py", "launch_warning.py", "time_sense.py", "session_bus_hook.py",
          "session_pane_registry.py", "em_dash_guard.py", "checkout_guard.py", "merge_consent.py")
@@ -100,6 +116,34 @@ def global_handler_registered(codex_home):
     return False
 
 
+def _is_hook(cmd, name):
+    """True when an owned command runs hook `name` (launcher form, or the old `.../hooks/<name>.py`)."""
+    toks = _split(cmd)[1:]
+    lh = _launcher_hook(toks)
+    if lh:
+        return lh[1] == name
+    return any(os.path.basename(t) == name + ".py" for t in toks)
+
+
+def project_handler_limit(codex_home):
+    """The additionalContextLimit (tokens) registered in <codex_home>/hooks.json for OUR project
+    SessionStart handler (`hook codex_session_start`, identified by owned()), or None when
+    hooks.json is missing, unreadable, malformed, or has no such entry with a positive integer
+    limit. Never raises."""
+    try:
+        with open(os.path.join(codex_home, "hooks.json"), encoding="utf-8") as fh:
+            data = json.load(fh)
+        for g in (data.get("hooks") or {}).get("SessionStart") or []:
+            for h in g.get("hooks") or []:
+                if owned(h) and _is_hook(h["command"], "codex_session_start"):
+                    lim = h.get("additionalContextLimit")
+                    if isinstance(lim, int) and not isinstance(lim, bool) and lim > 0:
+                        return lim
+    except Exception:  # noqa: BLE001 - a bad or absent hooks.json means "unknown", never a crash
+        return None
+    return None
+
+
 def global_handler_advice(codex_home):
     """One line on the second handler's state for a SHARED global store, or "" when it is fine
     (or no Codex is installed). The one text the plan, enable-global and boot_budget all print."""
@@ -121,17 +165,21 @@ def _cmd(launcher, name):
     return "%s %s hook %s" % (PREFIX, shlex.quote(launcher), name[:-3] if name.endswith(".py") else name)
 
 
-def desired(launcher):
-    """{event: [group, ...]} this repo registers."""
+def desired(launcher, boot_bytes=None):
+    """{event: [group, ...]} this repo registers. The project SessionStart handler's
+    additionalContextLimit is derived from `boot_bytes` (default: the configured
+    agent.codex_boot_bytes)."""
+    if boot_bytes is None:
+        boot_bytes = configured_boot_bytes()
     def h(name, **extra):
         return dict({"type": "command", "command": _cmd(launcher, name)}, **extra)
     return {
         "SessionStart": [
             {"matcher": "startup|resume|compact",
              "hooks": [h("codex_session_start.py", statusMessage="Loading session notes",
-                         timeout=10, additionalContextLimit=4000)]},
+                         timeout=10, additionalContextLimit=context_tokens(boot_bytes))]},
             # the shared GLOBAL store, a second handler with its own explicit limit (silent while
-            # [global] shared is off, so hooks.json does not depend on the config)
+            # [global] shared is off; its limit is a constant, not derived from the config)
             {"matcher": "startup|resume|compact",
              "hooks": [h("codex_global_start.py", statusMessage="Loading global memory", timeout=10,
                          additionalContextLimit=GLOBAL_CONTEXT_TOKENS)]},
@@ -306,12 +354,12 @@ def validate(existing):
                     raise ValueError("a handler under hooks.%s is not an object" % event)
 
 
-def merge(existing, launcher):
+def merge(existing, launcher, boot_bytes=None):
     """The hooks.json dict after a refresh. `existing` is not modified."""
     validate(existing)
     out = json.loads(json.dumps(existing))
     hooks = out.setdefault("hooks", {})
-    want = desired(launcher)
+    want = desired(launcher, boot_bytes)
     for event in list(hooks):
         groups = hooks[event]
         slot = None
@@ -394,7 +442,7 @@ def render(data):
     return json.dumps(data, indent=2) + "\n"
 
 
-def refresh(path, launcher, dry_run=False):
+def refresh(path, launcher, dry_run=False, boot_bytes=None):
     """Merge into `path`. Returns (changed, diff_text). Writes unless dry_run, keeping a
     .bak-session-notes copy of an existing file. A symlink is written through (its target
     is replaced) and the file keeps its mode."""
@@ -407,7 +455,7 @@ def refresh(path, launcher, dry_run=False):
             existing = json.loads(text)
             if not isinstance(existing, dict):
                 raise ValueError("top level is not an object")
-    new = render(merge(existing, launcher))
+    new = render(merge(existing, launcher, boot_bytes))
     if text.strip() and json.loads(new) == existing:
         return False, ""
     diff = "".join(difflib.unified_diff(text.splitlines(True), new.splitlines(True),
@@ -509,7 +557,11 @@ def main(argv=None):
     p.add_argument("--repo", required=True)
     a = ap.parse_args(argv)
     if a.cmd == "show":
-        sys.stdout.write(render({"hooks": desired(os.path.abspath(a.launcher or default_launcher()))}))
+        try:
+            sys.stdout.write(render({"hooks": desired(os.path.abspath(a.launcher or default_launcher()))}))
+        except notes_config.ConfigError as e:
+            print("codex_hooks: the session-notes config is not usable (%s)" % e, file=sys.stderr)
+            return 1
         return 0
     repo = os.path.abspath(a.repo)
     problem = worktree_problem(repo)
@@ -534,6 +586,10 @@ def main(argv=None):
     launcher = os.path.abspath(a.launcher or default_launcher())
     try:
         changed, diff = refresh(a.file, launcher, dry_run=a.dry_run)
+    except notes_config.ConfigError as e:
+        print("codex_hooks: the session-notes config is not usable (%s); %s left untouched" % (e, a.file),
+              file=sys.stderr)
+        return 1
     except (ValueError, json.JSONDecodeError) as e:
         print("codex_hooks: %s is not usable (%s); left untouched" % (a.file, e), file=sys.stderr)
         return 1
@@ -558,6 +614,10 @@ def selftest():
         if not cond:
             fails.append(name)
 
+    # Nothing below may read the caller's own config: every default-derived value is the default.
+    _empty_cfg = os.path.join(tempfile.mkdtemp(prefix="codex-hooks-selftest-"), "config.toml")
+    open(_empty_cfg, "w").close()
+    os.environ["SESSION_NOTES_CONFIG"] = _empty_cfg
     launcher = "/opt/bin/session-notes"
     pre = PREFIX + " "
     oldpre = pre + "python3 "
@@ -603,7 +663,33 @@ def selftest():
             "hooks": [{"type": "command",
                        "command": "SESSION_NOTES_AGENT=codex /opt/bin/session-notes hook codex_session_start",
                        "statusMessage": "Loading session notes", "timeout": 10,
-                       "additionalContextLimit": 4000}]})
+                       "additionalContextLimit": context_tokens(
+                           notes_config.DEFAULTS["agent"]["codex_boot_bytes"])}]})
+        # the project handler's limit is derived from codex_boot_bytes (one source: notes_config)
+        def proj_limit(data):
+            return next(x["additionalContextLimit"] for g in data["hooks"]["SessionStart"]
+                        for x in g["hooks"] if x["command"].endswith("hook codex_session_start"))
+        default_bytes = notes_config.DEFAULTS["agent"]["codex_boot_bytes"]
+        check("derived: the fresh limit is ceil(default codex_boot_bytes / 3) tokens",
+              proj_limit(d) == context_tokens(default_bytes) == -(-default_bytes // BYTES_PER_TOKEN))
+        check("derived: a non-default codex_boot_bytes gives a matching limit",
+              context_tokens(30000) == 10000 and context_tokens(30001) == 10001
+              and proj_limit({"hooks": desired(launcher, 9000)}) == 3000
+              and proj_limit({"hooks": desired(launcher, 9001)}) == 3001)
+        # a stale limit on OUR entry is updated; a foreign entry (even one with a limit) is not
+        stale_foreign = {"type": "command", "command": "/usr/local/bin/other-start", "additionalContextLimit": 4000}
+        stale = json.loads(json.dumps(d))
+        for g in stale["hooks"]["SessionStart"]:
+            for x in g["hooks"]:
+                if x["command"].endswith("hook codex_session_start"):
+                    x["additionalContextLimit"] = 4000
+        stale["hooks"]["SessionStart"].append({"hooks": [stale_foreign]})
+        merged = merge(stale, launcher)
+        check("stale: our old 4000 limit is updated on re-merge, the foreign entry untouched",
+              proj_limit(merged) == context_tokens(default_bytes)
+              and stale_foreign in [x for g in merged["hooks"]["SessionStart"] for x in g["hooks"]])
+        check("stale: merge with an explicit boot_bytes follows it",
+              proj_limit(merge(stale, launcher, 6000)) == 2000)
         check("fresh: prompt hooks", [c.rsplit(" ", 1)[1] for c in cmds(d, "UserPromptSubmit")]
               == ["time_sense", "session_bus_hook", "merge_consent"])
         check("fresh: stop hooks", [c.rsplit(" ", 1)[1] for c in cmds(d, "Stop")]
@@ -1046,6 +1132,7 @@ def selftest():
         os.makedirs(os.path.join(irepo, "bin"))
         shutil.copy(os.path.join(repo_root, "install.sh"), irepo)
         shutil.copy(os.path.join(repo_root, "bin", "codex_hooks.py"), os.path.join(irepo, "bin"))
+        shutil.copy(os.path.join(repo_root, "bin", "notes_config.py"), os.path.join(irepo, "bin"))
         git(irepo, "init", "-q", "-b", "main")
         git(irepo, "add", "-A")
         git(irepo, "commit", "-q", "-m", "init")
@@ -1124,6 +1211,37 @@ def selftest():
         check("unmerge: a launcher that is gone cannot prove the entry is ours", removed3 == [] and len(left3) == 1)
         check("unmerge: a hooks object that holds only our entries is dropped",
               "hooks" not in unmerge(merge({}, la), repo_a)[0])
+        # project_handler_limit: reads OUR entry only, never raises
+        ch = os.path.join(tmp, "limit-home")
+        os.makedirs(ch)
+        hj = os.path.join(ch, "hooks.json")
+        check("limit: no hooks.json is None", project_handler_limit(ch) is None)
+        with open(hj, "w") as fh:
+            fh.write(render({"hooks": desired(launcher, 12000)}))
+        check("limit: our entry's registered limit is read", project_handler_limit(ch) == 4000)
+        with open(hj, "w") as fh:
+            fh.write(render({"hooks": {"SessionStart": [{"hooks": [
+                {"type": "command", "command": "/usr/bin/other codex_session_start", "additionalContextLimit": 7}]}]}}))
+        check("limit: a foreign handler is not ours (None)", project_handler_limit(ch) is None)
+        for junk in ("not json", "[]", '{"hooks": 3}', '{"hooks": {"SessionStart": [3]}}'):
+            with open(hj, "w") as fh:
+                fh.write(junk)
+            check("limit: unreadable hooks.json %r is None, no crash" % junk, project_handler_limit(ch) is None)
+        # F3: a bad config is reported as a config error, and `show` does not traceback
+        badcfg = os.path.join(tmp, "bad.toml")
+        with open(badcfg, "w") as fh:
+            fh.write("[agent]\ncodex_boot_bytes = 0\n")
+        benv = dict(clean_env, SESSION_NOTES_CONFIG=badcfg)
+        r = sh([sys.executable, os.path.abspath(__file__), "show", "--launcher", launcher], env=benv)
+        check("show with a bad config: one config error line, no traceback, rc 1",
+              r.returncode == 1 and "Traceback" not in r.stderr and "config is not usable" in r.stderr
+              and "codex_boot_bytes" in r.stderr)
+        mrepo = os.path.join(tmp, "mrepo")
+        os.makedirs(mrepo)
+        r = sh([sys.executable, os.path.abspath(__file__), "merge", "--repo", mrepo, "--file",
+                os.path.join(tmp, "bad-hooks.json"), "--launcher", launcher], env=benv)
+        check("merge with a bad config: names the config, not hooks.json",
+              r.returncode == 1 and "config is not usable" in r.stderr and "hooks.json is not usable" not in r.stderr)
     print("%d failed" % len(fails) if fails else "all ok")
     return 1 if fails else 0
 

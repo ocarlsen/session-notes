@@ -368,13 +368,20 @@ entries of your environment file added at the end of its `## Environment Profile
   `additionalContext` on `startup`, `resume` and `compact`. Codex spills hook
   output over the handler's `additionalContextLimit` to a file and shows only a
   preview. To keep that from happening silently, the hook caps itself at
-  `agent.codex_boot_bytes` (12,000 characters). A MEMORY.md that does not fit is
+  `agent.codex_boot_bytes` (24,000 characters by default). A MEMORY.md that does not fit is
   replaced by a line naming its path; a RESUME.md that does not fit is cut to
   fit instead, oldest entries first (headings stay, one `(N older lines not
   shown; read <path>)` marker), and files packed after it keep the room they
   would have had. Only a RESUME with nothing of its body left falls back to
-  the naming line. The install sets the limit to 4,000
-  tokens. After the memory files it adds the live-context block (`bin/live.py`, what
+  the naming line. The install registers a limit derived from that cap
+  (tokens = ceil(characters / 3), so 8,000 tokens at the default); change
+  `codex_boot_bytes` and re-run `install.sh --codex` to update it. The default rose
+  from 12,000 to 24,000: an install made earlier still registers 4,000 tokens, so until
+  you re-run `install.sh --codex` the hook caps itself at the smaller of the configured
+  cap and the registered limit times 3 (read from `<codex_home>/hooks.json`; the
+  configured cap when that file or our entry is unreadable), and
+  `boot_budget.py --agent codex check` (and the nightly check) prints one `CODEX HOOKS`
+  line saying so. After the memory files it adds the live-context block (`bin/live.py`, what
   other sessions just did) from whatever is left of that cap. With an empty store
   and no live entries the hook prints nothing. The live file sits outside both agent homes
   (`~/.local/state/session-notes/live/` by default), so Codex never reads or writes `~/.claude`.
@@ -461,8 +468,8 @@ frontmatter, and on an `--index-line` marks the hook `[harness]`.
   Not modelled: Codex loads no project docs for an untrusted project, and the chain
   follows git for the project root, not `project_root_markers`.
   The SessionStart figure is characters (bytes are printed beside it); Codex's own spill
-  limit for hook output is in tokens, so a raised `codex_boot_bytes` can pass here and
-  still spill.
+  limit for hook output is in tokens, so a `codex_boot_bytes` raised after the last
+  `install.sh --codex` can pass here and still spill until the install is re-run.
 - `nightly_check.py` runs the canary and `boot_budget.py check` once per installed agent,
   each against its own stores. On macOS,
   `launch_agents.py install nightly-check` runs it every night.

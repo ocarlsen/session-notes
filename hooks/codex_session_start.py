@@ -17,23 +17,26 @@ what is left of the budget after those files. The stores come from
 notes_config.stores_for(cwd) in codex mode: a configured scope that holds cwd, else the cwd's git root. Nothing under ~/.claude is ever read; the live
 file sits outside both agent homes (see bin/live.py).
 
-Budget. Codex spills hook output over ~2,500 tokens (configurable per handler with
-additionalContextLimit) to a temp file and shows the model only a head-and-tail
+Budget. Codex spills hook output over its additionalContextLimit (configurable per handler) to a temp file and shows the model only a head-and-tail
 preview. A silent spill would hide the middle of the index, so the hook caps itself at
 agent.codex_boot_bytes: a file that does not fit is replaced by one line naming its
 path and size, telling the model to read it. A RESUME.md is the exception: it is cut to fit,
 oldest units (topmost; headings and comments stay) first, with a "(N older lines not shown;
 read <path>)" marker, and only dropped when no unit of its body would survive. A RESUME that
 uses >= RESUME_WARN_FRACTION of its room is flagged warn=True in plan_context's entries.
-install.sh sets additionalContextLimit
-above that cap.
+install.sh registers an
+additionalContextLimit derived from that cap (tokens = ceil(chars / 3),
+codex_hooks.context_tokens), so a changed codex_boot_bytes needs a re-run of
+`install.sh --codex` to update the registered limit. Until then the hook caps itself at
+min(codex_boot_bytes, registered limit x 3), read from <codex_home>/hooks.json (the
+configured cap when that file or our entry is unreadable), so it never outruns Codex's limit.
 
 Silent when there is nothing to load (the start-empty case), and never fails the
 session: any error exits 0 with no output and leaves a trace in <state_dir>/errors/.
 
 Install: `install.sh --codex` registers it in hooks.json through the launcher it writes,
 as `SESSION_NOTES_AGENT=codex <launcher> hook codex_session_start` (SessionStart, matcher
-startup|resume|compact, additionalContextLimit 4000).
+startup|resume|compact, additionalContextLimit derived from agent.codex_boot_bytes).
 """
 import json
 import os
@@ -52,6 +55,9 @@ import live  # noqa: E402
 
 HEADER = ("session-notes memory for this Codex session (loaded at session start, from "
           "the Codex store; it does not update mid-session: run $refresh to re-read it).")
+
+STALE_LIMIT_LINE = ("Note: Codex's registered limit for this hook (%d tokens) is below "
+                    "agent.codex_boot_bytes, so memory is cut short; run `install.sh --codex` to update it.")
 
 # A RESUME block that uses at least this share of the room the pack leaves it is "near the cliff":
 # plan_context marks it warn=True and every tool (boot_budget, resume_guard) reads that mark.
@@ -165,6 +171,17 @@ def plan_context(cwd, cfg=None):
     cfg = cfg or notes_config.load()
     stores = notes_config.stores_for(cwd, cfg)
     cap = cfg["agent"]["codex_boot_bytes"]
+    stale = None  # the registered limit, when it is below what the configured cap needs
+    # Never send more than the limit Codex has registered for this handler: an install made
+    # before the default rose still registers the old, smaller limit, and Codex would spill the
+    # rest silently. Unknown (no hooks.json, no entry) means the configured cap.
+    import codex_hooks
+    home = cfg["agent"].get("codex_home")
+    reg = codex_hooks.project_handler_limit(home) if home else None
+    if reg is not None:
+        if reg < codex_hooks.context_tokens(cap):
+            stale = reg
+        cap = min(cap, reg * codex_hooks.BYTES_PER_TOKEN)
     files = []  # (label, path, text, problem) for every store file that exists and is not blank
     for label, store in (("global", stores["global"]), ("project", stores["project"])):
         if not store:
@@ -181,6 +198,8 @@ def plan_context(cwd, cfg=None):
     entries = []
     if packable:
         parts.append(HEADER)
+        if stale is not None:  # counted in `used` below, so it sits inside the capped pack
+            parts.append(STALE_LIMIT_LINE % stale)
         if stores["project"]:
             parts.append("Project store: %s (root %s)" % (stores["project"], stores["root"]))
     used = sum(len(p) + 2 for p in parts)
@@ -702,6 +721,74 @@ def selftest():
               and got[999][3] is True)
         check("RESUME_WARN_FRACTION is 0.9 and resume_near_cliff reads it",
               RESUME_WARN_FRACTION == 0.9 and resume_near_cliff(90, 100) and not resume_near_cliff(89, 100))
+    # The default cap: a project RESUME at its own 12,000-char budget loads whole beside typical
+    # global and project MEMORY files and a global RESUME (the pack is no longer what binds).
+    with tempfile.TemporaryDirectory() as d:
+        d = os.path.realpath(d)
+        cf = os.path.join(d, "c.toml")
+        with open(cf, "w") as fh:
+            fh.write('[paths]\nclaude_home = "%s/claude"\nstate_dir = "%s/state"\n'
+                     '[live]\npath = "%s/live/l.md"\n[agent]\ncodex_home = "%s/codex"\n' % (d, d, d, d))
+        dc = notes_config.load(cf)
+        drepo = os.path.join(d, "repo")
+        os.makedirs(drepo)
+        subprocess.run(["git", "init", "-q", drepo], check=True)
+        gg = dc["paths"]["global_store"]
+        gp = notes_config.codex_project_store(drepo, dc["agent"]["codex_home"])
+        assert os.path.realpath(gg).startswith(d) and os.path.realpath(gp).startswith(d)
+        os.makedirs(gg)
+        os.makedirs(gp)
+        resume_budget = dc["budgets"]["resume_bytes"]
+        for store, name, size in ((gg, "MEMORY.md", 6000), (gg, "RESUME.md", 2500),
+                                  (gp, "MEMORY.md", 1500), (gp, "RESUME.md", resume_budget - 100)):
+            with open(os.path.join(store, name), "w") as fh:
+                fh.write(("- %s line\n" % name) * (size // (len(name) + 8)))
+        _t, dents = plan_context(drepo, dc)
+        pres = [e for e in dents if e["path"] == os.path.join(gp, "RESUME.md")][0]
+        check("default cap: a project RESUME near its 12,000 budget loads whole beside typical MEMORY files",
+              dc["agent"]["codex_boot_bytes"] >= 2 * resume_budget and pres["status"] == "loaded"
+              and all(e["status"] == "loaded" for e in dents if e["path"].startswith((gg, gp))))
+    # An install made before the default rose still registers a smaller additionalContextLimit
+    # (4000 tokens = 12000 chars): the hook must not outrun it, whatever the configured cap is.
+    with tempfile.TemporaryDirectory() as d:
+        d = os.path.realpath(d)
+        cf = os.path.join(d, "c.toml")
+        with open(cf, "w") as fh:
+            fh.write('[paths]\nclaude_home = "%s/claude"\nstate_dir = "%s/state"\n'
+                     '[live]\npath = "%s/live/l.md"\n[agent]\ncodex_home = "%s/codex"\n'
+                     'codex_boot_bytes = 24000\n[budgets]\nresume_bytes = 30000\n' % (d, d, d, d))
+        rc = notes_config.load(cf)
+        rrepo = os.path.join(d, "repo")
+        os.makedirs(rrepo)
+        subprocess.run(["git", "init", "-q", rrepo], check=True)
+        rp = notes_config.codex_project_store(rrepo, rc["agent"]["codex_home"])
+        assert os.path.realpath(rp).startswith(d)
+        os.makedirs(rp)
+        with open(os.path.join(rp, "MEMORY.md"), "w") as fh:
+            fh.write("# Index\n" + "- [a](a.md) - a thing\n" * 20)
+        with open(os.path.join(rp, "RESUME.md"), "w") as fh:
+            fh.write("- resume entry line\n" * 900)  # ~18,000 chars: fits 24,000, not 12,000
+        import codex_hooks
+        hj = os.path.join(rc["agent"]["codex_home"], "hooks.json")
+        os.makedirs(os.path.dirname(hj), exist_ok=True)
+        t_none = plan_context(rrepo, rc)[0]
+        check("no hooks.json: the configured 24,000 cap applies", len(t_none) > 12000)
+        with open(hj, "w") as fh:
+            fh.write(codex_hooks.render({"hooks": codex_hooks.desired("/x/session-notes", 12000)}))
+        t_old = plan_context(rrepo, rc)[0]
+        check("registered 4000 tokens: the hook output stays within 12,000 chars", len(t_old) <= 12000)
+        check("registered 4000 tokens: one stale-limit line naming install.sh --codex, inside the pack",
+              t_old.count("install.sh --codex") == 1 and "registered limit" in t_old and "(4000 tokens)" in t_old)
+        check("no stale line without a registration, or with a matching one", "install.sh --codex" not in t_none)
+        with open(hj, "w") as fh:
+            fh.write(codex_hooks.render({"hooks": codex_hooks.desired("/x/session-notes", 24000)}))
+        t_new = plan_context(rrepo, rc)[0]
+        check("registered 8000 tokens: the full 24,000 cap applies, no stale line",
+              len(t_new) > 12000 and "install.sh --codex" not in t_new)
+        with open(hj, "w") as fh:
+            fh.write("{ not json")
+        check("unreadable hooks.json: falls back to the configured cap, no crash",
+              len(plan_context(rrepo, rc)[0]) > 12000)
     # Two stores (issue #124 review): a truncated global RESUME must not starve the project files
     with tempfile.TemporaryDirectory() as d:
         d = os.path.realpath(d)

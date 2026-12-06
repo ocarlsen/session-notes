@@ -536,7 +536,11 @@ def selftest():
         d = os.path.realpath(d)
         cfgf = os.path.join(d, "c.toml")
         with open(cfgf, "w") as fh:
-            fh.write('[paths]\nclaude_home = "%s/claude"\n[agent]\ncodex_home = "%s/codex"\n' % (d, d))
+            # resume_bytes is raised past the default Codex boot cap so a RESUME can sit under the
+            # budget and still be too big for the SessionStart pack, whatever that default is
+            fh.write('[paths]\nclaude_home = "%s/claude"\n[agent]\ncodex_home = "%s/codex"\n'
+                     '[budgets]\nresume_bytes = %d\n'
+                     % (d, d, 2 * notes_config.DEFAULTS["agent"]["codex_boot_bytes"]))
         os.environ["SESSION_NOTES_CONFIG"] = cfgf
         os.environ["CODEX_THREAD_ID"] = "thr-test"
         queue_root = lambda: os.path.join(d, "queue")  # noqa: E731
@@ -596,10 +600,11 @@ def selftest():
             check("stale resume skipped, not clobbered", rc == 1 and "SKIPPED" in out
                   and "sibling wrote this" in open(os.path.join(p, "RESUME.md")).read())
 
-            # The Codex boot cap: under resume_bytes (12000) but too big for the SessionStart pack.
+            # The Codex boot cap: under resume_bytes (set above to twice the default cap) but too big for the SessionStart pack.
             rc, base, _ = run(["hash", "--store", "project"])
             rc, _, err = run(["stage", "--store", "project", "--resume", "--base", base.strip()],
-                             "".join("- line %04d\n" % i for i in range(999)))  # 11,988 chars: under 12000, path-independent
+                             "".join("- line %04d\n" % i for i in range(
+                                 notes_config.DEFAULTS["agent"]["codex_boot_bytes"] // 12 + 50)))  # 12 chars a line: just over the cap, under resume_bytes
             check("a RESUME under the budget that Codex's boot pack would drop is refused at stage",
                   rc == 2 and "would not load in Codex" in err and "codex_boot_bytes" in err, (rc, err))
 
@@ -608,7 +613,7 @@ def selftest():
             def lines(n):
                 return "".join("- line %04d\n" % i for i in range(n))
             fit = None
-            for n in range(998, 500, -1):
+            for n in range(notes_config.DEFAULTS["agent"]["codex_boot_bytes"] // 12 + 50, 500, -1):
                 rc, base, _ = run(["hash", "--store", "project"])
                 rc, _, err = run(["stage", "--store", "project", "--resume", "--base", base.strip()], lines(n))
                 if rc == 0:

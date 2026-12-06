@@ -256,8 +256,9 @@ def test_codex_handlers(tmp):
     flat = [h for g in d for h in g["hooks"]]
     proj = next(h for h in flat if h["command"].endswith("hook codex_session_start"))
     glob = next(h for h in flat if h["command"].endswith("hook codex_global_start"))
-    check("hooks.json: the project handler keeps additionalContextLimit 4000",
-          proj["additionalContextLimit"] == 4000 and proj["timeout"] == 10)
+    check("hooks.json: the project handler's additionalContextLimit follows codex_boot_bytes",
+          proj["additionalContextLimit"] == codex_hooks.context_tokens(
+              cfg["agent"]["codex_boot_bytes"]) and proj["timeout"] == 10)
     check("hooks.json: the global handler is a SECOND handler with additionalContextLimit 30000",
           glob["additionalContextLimit"] == 30000 and glob is not proj)
     check("hooks.json: launch_warning is registered on SessionStart",
