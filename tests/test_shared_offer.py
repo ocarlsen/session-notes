@@ -307,7 +307,39 @@ def test_offer_dropped_store_key(tmp):
     both = dropped_box("drop-both", with_default=True)
     check("recorded store AND default Claude store with content, `store` dropped: silent (both agents)",
           all(silent(both, a) for a in AGENTS))
-    check("everything written sits under the sandbox", all(x.under(tg.snap(x.home).keys()) for x in (one, both)))
+    # two custom stores recorded for one root (store moved once), then `store` dropped: silent, never
+    # a command pre-filled with either of them
+    two = dropped_box("drop-two")
+    second = os.path.join(tmp, "drop-two-second")
+    w(os.path.join(second, "RESUME.md"), "# RESUME\n\n- the second custom line\n")
+    w(two.cfg, open(two.cfg).read() + 'store = "%s"\n' % second)
+    hook(two, "claude")   # records the second custom store too
+    w(two.cfg, open(two.cfg).read().replace('store = "%s"\n' % second, ""))
+    led = open(os.path.join(two.home, ".local", "state", "session-notes", "shared", "custom-stores.json")).read()
+    check("control: both custom stores are in the ledger and `store` is gone",
+          two.custom in led and second in led and "store =" not in open(two.cfg).read(), led)
+    check("two recorded stores with content, `store` dropped: silent (both agents)",
+          all(silent(two, a) for a in AGENTS))
+    check("everything written sits under the sandbox", all(x.under(tg.snap(x.home).keys()) for x in (one, both, two)))
+
+
+def test_offer_ledger_corrupt(tmp):
+    """An unreadable ledger on a scope with no migration record: one line naming the ledger, never silence."""
+    b = scope_box(tmp, "corrupt")
+    ledger = os.path.join(b.home, ".local", "state", "session-notes", "shared", "custom-stores.json")
+    check("control: the scope is offered before the ledger is corrupted", all(shown(b, a) for a in AGENTS))
+    w(ledger, "{not json")
+    check("fixture: the corrupt ledger sits under the sandbox", b.under([ledger]))
+    for agent in AGENTS:
+        rc, ctx, msg, out, err = hook(b, agent)
+        check("%s: corrupt ledger, no migration record: a line naming the ledger, no offer command" % agent,
+              rc == 0 and err == "" and ledger in ctx and "unreadable" in ctx and "Fix or delete" in ctx
+              and " plan --scope " not in ctx and MARK not in ctx, (out, err))
+        check("%s: the ledger line shows to the user too" % agent,
+              agent == "codex" or ledger in msg, msg)
+    check("declining silences the ledger line too",
+          b.run(SS, "decline", "--scope", "pilot", agent="claude", cwd=b.home)[0] == 0
+          and all(silent(b, a) for a in AGENTS))
 
 
 def test_offer_ledger_warn_quiet(tmp):
@@ -393,7 +425,7 @@ def main():
     try:
         for fn in (test_offer_shown, test_offer_empty_stores, test_offer_silent_cases, test_offer_decline,
                    test_offer_pack_fit, test_offer_command_works, test_offer_custom_store,
-                   test_offer_dropped_store_key, test_offer_ledger_warn_quiet, test_offer_single_agent, test_offer_with_warning, test_offer_config):
+                   test_offer_dropped_store_key, test_offer_ledger_corrupt, test_offer_ledger_warn_quiet, test_offer_single_agent, test_offer_with_warning, test_offer_config):
             fn(tmp)
     finally:
         if real_home is not None:
