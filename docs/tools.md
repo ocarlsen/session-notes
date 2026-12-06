@@ -995,13 +995,13 @@ selftest keys (never your own login). It needs both CLIs; `--scenario` requires 
    makes one fix commit and Codex reviews once more; the APPROVE must name the new head, and a second CHANGES
    fails the scene.
 6. Everyone hears about it: the merge writes a live-context line; Codex's `$refresh` shows it.
-7. Separate memories: `/reflect` and `$reflect` each write their own store; `bin/nightly_check.py` reports both clean.
+7. One memory, both agents: in a scratch scope that opted into the shared store, Claude saves an in-flight item and a new Codex session answers "where were we" with it; then Codex saves one and a new Claude session answers with it. Each passes only when the marker sits in the shared store and in neither agent's private store and the reader's own reply quotes it. `bin/nightly_check.py` then reports both agents clean.
 8. The whole story, replayed: the bus log as a timeline.
 9. One command per agent takes it all back: both sessions end and their processes must exit, the memory stores and the state home
    are hashed, then a visible pane runs `sh install.sh --uninstall --all --yes --bin-dir <sandbox bin>` and
    `sh install.sh --uninstall --codex --yes --bin-dir <sandbox bin>` (one per agent, in the installs' order; the
    shared links and jobs go with the second). The scene passes only when both exit codes are 0, every link the installs made is gone, no hook entry of the checkout is left in `hooks.json`, the launcher
-   and the marked blocks and `@import` lines are gone, both memory stores and the state home hash byte for byte as
+   and the marked blocks and `@import` lines are gone, the memory stores (scene 7's shared store included) and the state home hash byte for byte as
    before, and the stubbed `launchctl` was called only with `bootout`. Then the normal teardown (`--keep` keeps the sandbox).
 
 The consent hook (the Claude `settings.json` and the Codex `hooks.json` entries) and `wt` keep their grants and
