@@ -815,7 +815,7 @@ does, one per run: `--codex` is Codex only, anything else is Claude. Run it once
 installed. Two things serve both agents: the LaunchAgents and the command links in `--bin-dir`. A run
 for one agent leaves them, with a `left:` line saying why, while the other agent is still installed for
 this checkout, and the last run removes them. Pass the same `--bin-dir` you gave the install, or the
-command links are not looked at. `--dry-run` prints a `would remove:` line per item and writes nothing; a
+command links are not looked at. `--dry-run` prints a `would remove:` line per item (and a `would remove with the ... uninstall (the last run):` line per shared item it would leave) and writes nothing; a
 real run asks once (`Remove N items? [y/N]`, skipped by `--yes`), prints a `removed:` line per item, then
 a summary. A step that fails prints an `error:` line naming the item, the rest still run, and the exit
 code is nonzero.
@@ -951,7 +951,7 @@ selftest keys (never your own login). It needs both CLIs; `--scenario` requires 
 
 0. Install once, both agents: the window opens first, then a visible pane runs what a new user types, in the
    sandbox: `sh install.sh --all --yes --bin-dir <sandbox bin>`, `sh install.sh --codex --yes`, and
-   `python3 bin/environment_render.py apply --yes` (the dance writes a synthetic `environment.md` first). The
+   `python3 bin/environment_render.py apply --yes` (the dance copies a synthetic `environment.md` in after the two installs, just before the render). The
    output also lands in the same `install-claude.txt`, `install-codex.txt` and `env-apply.txt` logs as the suite's
    off-screen install, and each command's own exit code decides: a failure fails the scene and stops the run.
    Only after it passes are the stores seeded and Codex logged in (the suite still installs, seeds and logs in
@@ -972,7 +972,7 @@ selftest keys (never your own login). It needs both CLIs; `--scenario` requires 
 6. Everyone hears about it: the merge writes a live-context line; Codex's `$refresh` shows it.
 7. Separate memories: `/reflect` and `$reflect` each write their own store; `bin/nightly_check.py` reports both clean.
 8. The whole story, replayed: the bus log as a timeline.
-9. One command takes it all back: both sessions end and their processes must exit, the memory stores and the state home
+9. One command per agent takes it all back: both sessions end and their processes must exit, the memory stores and the state home
    are hashed, then a visible pane runs `sh install.sh --uninstall --all --yes --bin-dir <sandbox bin>` and
    `sh install.sh --uninstall --codex --yes --bin-dir <sandbox bin>` (one per agent, in the installs' order; the
    shared links and jobs go with the second). The scene passes only when both exit codes are 0, every link the installs made is gone, no hook entry of the checkout is left in `hooks.json`, the launcher
