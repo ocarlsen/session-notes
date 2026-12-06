@@ -233,7 +233,26 @@ def test_offer_custom_store(tmp):
     ctx = hook(empty, "claude")[1]
     check("an empty custom store gets the empty variant that says to drop `store`",
           "nothing to copy" in ctx and "drop its `store` key" in ctx and " plan " not in ctx, ctx)
-    check("everything written sits under the sandbox", all(x.under(tg.snap(x.home).keys()) for x in (b, snug, roomy, empty)))
+    # D1: a custom folder never created, Codex has memory: the offer prints and its command exits 0
+    gone = custom_box("cust-gone", None)
+    w(os.path.join(gone.pold_codex, "RESUME.md"), "# RESUME\n\n- codex line\n")
+    ctx = hook(gone, "claude")[1]
+    cmd = ctx.split("Preview: ", 1)[1].split(". Not now: ", 1)[0] if "Preview: " in ctx else ""
+    p = subprocess.run(["sh", "-c", cmd], env=dict(gone.env, TMPDIR=tmp), capture_output=True, text=True, cwd=gone.home)
+    check("a missing custom folder with Codex memory: offer shown, command exits 0",
+          MARK in ctx and cmd and p.returncode == 0, (ctx, p.returncode, p.stdout, p.stderr))
+    # D2: empty custom folder while the default Claude store has content: silent, never "empty"
+    d2 = custom_box("cust-d2", None)
+    os.makedirs(d2.custom)
+    w(os.path.join(d2.pold_claude, "RESUME.md"), "# RESUME\n\n- default claude line\n")
+    check("empty custom store plus a default Claude store with content: silent (both agents)",
+          all(silent(d2, a) for a in AGENTS))
+    # both custom and default hold content: silent
+    d3 = custom_box("cust-d3", "# RESUME\n\n- custom line\n")
+    w(os.path.join(d3.pold_claude, "RESUME.md"), "# RESUME\n\n- default claude line\n")
+    check("custom and default Claude stores both with content: silent (both agents)",
+          all(silent(d3, a) for a in AGENTS))
+    check("everything written sits under the sandbox", all(x.under(tg.snap(x.home).keys()) for x in (b, snug, roomy, empty, gone, d2, d3)))
 
 
 def test_offer_single_agent(tmp):

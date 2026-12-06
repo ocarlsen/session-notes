@@ -1104,7 +1104,7 @@ def migrate_command(name, cfg=None, scope=None, include_existing=False, over=Non
         found = _old_store_findings(cfg, scope)
         one = found["recorded"][0] if len(found["recorded"]) == 1 and not found["default_claude"] else None
         for a, st in legacy_stores(cfg, scope, over).items():
-            if over and over.get(a):
+            if over and over.get(a) and os.path.isdir(over[a]):
                 cmd += ' --%s-store "%s"' % (a, _dq(over[a]))
             elif a == "claude" and found["recorded"]:   # several: a template the user fills in
                 cmd += ' --claude-store "%s"' % (_dq(one) if one else FILL_IN_FOLDER)
@@ -1485,6 +1485,8 @@ def offer_line(cfg, cwd):
             return None
         custom = scope.get("custom_claude_store") or ""
         over = {"claude": custom} if custom else None
+        if custom and has_memory_files(scope, legacy_stores(cfg, scope)["claude"]):
+            return None     # two old Claude stores: the plan would refuse, and "empty" would be false
         if not _fits_codex_pack(cfg, scope, over):
             return None
         me = shlex.quote(os.path.realpath(__file__))
