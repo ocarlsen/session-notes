@@ -1316,20 +1316,26 @@ def offline_checks(check):
 
         def consent_lines(kind):
             return [x for x in hook_registration.check_kind(kind, sb_cfg) if "merge_consent" in x]
+        def other_lines(kind):
+            return [x for x in hook_registration.check_kind(kind, sb_cfg) if "merge_consent" not in x]
         patched = {k: patch_consent_hook(os.path.join(d, f), "/sb/consent_hook.py")
                    for k, d, f in (("claude", sb_claude, "settings.json"), ("codex", sb_codex, "hooks.json"))}
         check("dance: negative control, nothing acked yet, the swapped consent hook is flagged for both agents",
               patched == {"claude": 1, "codex": 1} and consent_lines("claude") and consent_lines("codex")
               and not os.path.exists(hook_registration.ack_path(sb_cfg)), str(consent_lines("claude")))
+        others_before = {k: other_lines(k) for k in ("claude", "codex")}
         ack_consent_hook(sb_cfg, tmp, "claude")
         ack_consent_hook(sb_cfg, tmp, "codex")
+        check("dance: the ack touches only the consent finding, every other finding is identical before and after",
+              {k: other_lines(k) for k in ("claude", "codex")} == others_before, str(others_before))
         check("dance: acking the patched consent hook silences its finding for both agents",
               not consent_lines("claude") and not consent_lines("codex"), str(consent_lines("claude") + consent_lines("codex")))
+        elsewhere = os.path.join(tmp, "elsewhere")
         try:
-            ack_consent_hook({"paths": {"shared_state_dir": "/nonexistent-outside-sandbox"}}, tmp, "claude")
+            ack_consent_hook({"paths": {"shared_state_dir": elsewhere}}, os.path.join(tmp, "sb"), "claude")
             outside = False
         except sl.Abort:
-            outside = not os.path.exists("/nonexistent-outside-sandbox")
+            outside = not os.path.exists(elsewhere)
         check("dance: an ack path outside the sandbox is refused and nothing is written", outside)
         # the real hook through the launcher: a typed `merge #7` lands in the sandbox grants file
         env = sl.git_env(os.path.join(tmp, "home"))

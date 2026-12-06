@@ -497,12 +497,12 @@ def _budget_warn(scope, outputs, cfg=None):
 FILL_IN_FOLDER = "<the one folder you merged into>"   # template the user fills in (several old stores)
 
 
-def recorded_conflict(cfg, scope, over, include_existing=False):
+def recorded_conflict(cfg, scope, over, include_existing=False, quiet=False):
     """None, or why `migrate` must refuse: any old Claude store with content would be left behind
     (an unconsumed recorded custom folder, or the default Claude store, other than the one
     migrated: the --claude-store passed, else the default store), or the ledger cannot be read
     while the scope has no migration record (fail closed; a migration record wins over a corrupt
-    ledger, with a warning). Global: never."""
+    ledger, with a warning on stderr unless `quiet`: the SessionStart offer passes quiet). Global: never."""
     if scope.get("is_global"):
         return None
     found = _old_store_findings(cfg, scope)
@@ -510,8 +510,9 @@ def recorded_conflict(cfg, scope, over, include_existing=False):
         if _read_migration_manifest(scope["store"]) is None:
             return ("the custom-store ledger %s is unreadable (%s), so a recorded custom `store` cannot be ruled "
                     "out. Fix or delete that file, then retry." % (ledger_path(cfg), found["ledger_error"]))
-        print("WARN the custom-store ledger %s is unreadable (%s); this scope is already migrated, so it is "
-              "ignored. Fix or delete that file." % (ledger_path(cfg), found["ledger_error"]), file=sys.stderr)
+        if not quiet:
+            print("WARN the custom-store ledger %s is unreadable (%s); this scope is already migrated, so it is "
+                  "ignored. Fix or delete that file." % (ledger_path(cfg), found["ledger_error"]), file=sys.stderr)
     passed = (over or {}).get("claude")
     passed = os.path.expanduser(passed) if passed else None
     default = legacy_stores(cfg, scope)["claude"]
@@ -1098,7 +1099,8 @@ def migrate_command(name, cfg=None, scope=None, include_existing=False, over=Non
     printed: an agent that never had a store folder gets `--<agent>-store "$(mktemp -d)"` (migrate
     wants an empty folder named for it), and a shared store that already has files gets
     `--include-existing`. `over` ({agent: folder}) names an old store the config still points at (a scope
-    that has not yet dropped its custom `store` key): it is pre-filled as `--<agent>-store "<folder>"`."""
+    that has not yet dropped its custom `store` key): it is pre-filled as `--<agent>-store "<folder>"`
+    only when that folder exists; a missing one gets "$(mktemp -d)" like an agent with no store."""
     cmd = "python3 %s migrate --scope %s" % (shlex.quote(os.path.realpath(__file__)), shlex.quote(name))
     if cfg is not None and scope is not None and not scope.get("is_global"):
         found = _old_store_findings(cfg, scope)
@@ -1485,7 +1487,13 @@ def offer_line(cfg, cwd):
             return None
         custom = scope.get("custom_claude_store") or ""
         over = {"claude": custom} if custom else None
-        if custom and recorded_conflict(cfg, scope, over):
+        if not custom:
+            # `store` was dropped: exactly one recorded custom store and no default Claude content is
+            # still ONE old store, and the plan command pre-fills it
+            found = _old_store_findings(cfg, scope)
+            if len(found["recorded"]) == 1 and not found["default_claude"]:
+                over = {"claude": found["recorded"][0]}
+        if recorded_conflict(cfg, scope, over, quiet=True):
             return None     # another old Claude store has content: the plan would refuse, and "empty" would be false
         if not _fits_codex_pack(cfg, scope, over):
             return None
