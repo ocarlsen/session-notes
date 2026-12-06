@@ -813,8 +813,8 @@ def codex_input_box_empty(raw_lines):
     """The LAST line starting with Codex's › chevron is its input box. A positive
     signature, so an unrecognized screen fails closed: after the chevron there must
     be visible text and all of it dim (the "Ask Codex to do anything" placeholder),
-    and the row below must be blank (a draft whose first line is empty shows a bare
-    › with the text on the next row). Typed text is not dim; an approval menu's last
+    and the row below must be blank or the box's closing rule of ─ (0.174) (a draft
+    whose first line is empty shows a bare › with the text on the next row). Typed text is not dim; an approval menu's last
     › row is "› 1. Yes, proceed", not dim. No › line at all -> False."""
     lines = list(raw_lines or [])
     for i in range(len(lines) - 1, -1, -1):
@@ -826,7 +826,10 @@ def codex_input_box_empty(raw_lines):
         rest = [d for c, d in chars[lead + 1:] if c not in (" ", "\xa0")]
         below = ("".join(c for c, _ in _styled_chars(lines[i + 1]))
                  if i + 1 < len(lines) else "")
-        return bool(rest) and all(rest) and not below.replace("\xa0", " ").strip()
+        below = below.replace("\xa0", " ").strip()
+        # Codex 0.174 closes the input box with a horizontal rule right under the
+        # placeholder row; 0.170-0.173 left a blank row there. Either closes the box.
+        return bool(rest) and all(rest) and (not below or set(below) <= {"─"})
     return False
 
 
@@ -1463,6 +1466,20 @@ def selftest():
           "codex: bare › with no placeholder refused (positive signature only)")
     chk(not codex_input_box_empty([cx_empty, "  draft continues", footer]),
           "codex: placeholder row with text right below refused")
+    # Codex 0.174 idle screen as captured with `capture-pane -e` on a real pane: a rule above and below the box
+    cx_rule = "\x1b[38;2;128;128;128m" + "─" * 60 + "\x1b[39m"
+    cx_foot174 = "\x1b[39m  \x1b[38;2;15;129;163mGPT-6.2-Astra low\x1b[39m · \x1b[38;2;12;127;12m~/x\x1b[39m"
+    cx_hint174 = "\x1b[39m  \x1b[1m←\x1b[0m for agents · \x1b[1m?\x1b[0m for shortcuts"
+    chk(codex_input_box_empty([cx_history, "", cx_rule, cx_empty, cx_rule, cx_foot174, cx_hint174]),
+          "codex 0.174: placeholder with the closing rule below = empty box")
+    chk(ready_for_input({"harness": "codex"}, [cx_rule, cx_empty, cx_rule, cx_foot174, cx_hint174]),
+          "codex 0.174: idle screen is ready")
+    chk(not codex_input_box_empty([cx_rule, cx_typed, cx_rule, cx_foot174, cx_hint174]),
+          "codex 0.174: typed text above the rule refused")
+    chk(not codex_input_box_empty([cx_rule, "\x1b[1m›\x1b[0m ", cx_rule, cx_foot174]),
+          "codex 0.174: bare › above a rule refused")
+    chk(not codex_input_box_empty([cx_empty, "─ not a rule ─ draft", footer]),
+          "codex: a text row that merely contains ─ is not a closing rule")
     chk(codex_busy(["• Booting MCP server (2s • Esc to interrupt)", cx_empty]),
           "codex: capitalised Esc / other status rows count as busy")
     chk(codex_busy(["• Compacting (12s)", cx_empty]), "codex: any '• ... (Ns' status row = busy")

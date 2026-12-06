@@ -3055,6 +3055,13 @@ class Live:
             self.wait_idle(n)
         r = self.run([sys.executable, os.path.join(self.repo, "bin", "bcast.py"), "--to", "%s,%s" % (a, b), line],
                      "bcast-%s.txt" % cli, timeout=60)
+        if "skip" in (r.stdout + r.stderr).lower() or "no target" in (r.stdout + r.stderr).lower() or r.returncode != 0:
+            # bcast refused a pane: log what each target showed (plain, and with escapes as bcast's
+            # ready() sees it) so the next failure says which screen element it read as not ready
+            for n in (a, b):
+                raw = self.tmux("capture-pane", "-p", "-e", "-t", "=%s:" % n)
+                self.log("bcast-%s.txt" % cli, "pane %s screen after the skip:\n%s\npane %s raw (-e), last rows:\n%s\n" % (
+                    n, self.screen(n, 30), n, "\n".join(repr(l) for l in raw.stdout.splitlines()[-12:] if l.strip())))
         # Proof is arrival: the attributed line shows up as a submitted user message in each pane's
         # own transcript. A model may rightly decline to act on a broadcast, so obedience is not the test.
         if not self.wait_for(lambda: self.count_arrivals(cli, tok) >= 2, 120):
@@ -3933,15 +3940,8 @@ class Live:
         self.launch_eph(name, argv)
         self.focus("codex", name)
         self.wait_idle(name, 120)
-        self.send(name, "/status")
         want = self.CODEX_STATUS
-        scr = ""
-        end = time.time() + 40
-        while time.time() < end:
-            scr = self.screen(name, 60)
-            if all(w in scr for w in want):
-                break
-            self.nap(2)
+        scr = self.codex_status_screen(name, want)
         self.log("env-codex.txt", "screen after /status:\n%s\n" % scr)
         missing = [w for w in want if w not in scr]
         if missing:
@@ -3951,15 +3951,37 @@ class Live:
         ctl = self.pane_pair("codex")[0]
         if ctl in self.panes:
             self.wait_idle(ctl, 60)
-            self.send(ctl, "/status")
-            self.nap(6)
-            cscr = self.screen(ctl, 60)
+            cscr = self.codex_status_screen(ctl, ("Permissions",), settle=6)
             self.log("env-codex.txt", "control pane %s after /status:\n%s\n" % (ctl, cscr))
             if "Permissions" in cscr and want[-1] in cscr:
                 return FAIL, "negative control: a pane started with -a/-s flags also shows %r, so /status does not tell the rendered config apart" % want[-1], "env-codex.txt"
         return PASS, "Codex /status shows %s (the rendered config); a flag-started pane does not" % " and ".join(repr(w) for w in want), None
 
     CODEX_STATUS = ("Workspace", "Approve for me")
+
+    def codex_status_screen(self, name, want, timeout=40, settle=0):
+        """Type /status into a Codex pane and return the screen showing every `want` string (or the last
+        screen seen). Codex 0.173 printed the configuration on one screen. Codex 0.174 opens a tabbed
+        screen ("Overview   Configuration   Session", footer "←/→ tabs") whose first tab holds only the
+        model and limits; Permissions sits on the Configuration tab, one Right arrow away. So whenever
+        the tab footer is up and the wanted strings are not, press Right and look again (the tabs wrap,
+        so a bounded number of presses covers all three)."""
+        self.send(name, "/status")
+        if settle:
+            self.nap(settle)
+        scr, presses = "", 0
+        end = time.time() + timeout
+        while time.time() < end:
+            scr = self.screen(name, 60)
+            if all(w in scr for w in want):
+                break
+            if "←/→ tabs" in scr and presses < 3:
+                presses += 1
+                self.tmux("send-keys", "-t", "=%s:" % name, "Right")
+            self.nap(2)
+        if "←/→ tabs" in scr:
+            self.tmux("send-keys", "-t", "=%s:" % name, "Escape")  # close the tabbed screen
+        return scr
 
     def row_hookpath(self):
         sj = None
