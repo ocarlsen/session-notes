@@ -449,6 +449,16 @@ home, and outside the state dir, which holds no memory.
   frontmatter; absent means it applies to every agent. The index line shows it as `[codex]` in
   front of the hook. Every agent sees every file (Claude's native load cannot filter): the label
   tells a reader to skip what does not apply. `codex_save.py stage --harness codex` writes both.
+- **Session-start offer.** A session started in a configured scope that does not use the shared
+  store gets ONE line offering it (`shared_store.offer_line`, printed by `hooks/launch_warning.py`
+  for both agents). Silent unless all hold: the scope is not `shared_store = true`, not isolated
+  (`live` is `shared`), does not set `shared_store_offer = false`, and has not been declined
+  (`shared_store.py decline --scope NAME`; `undecline` brings the offer back; the decline lives in
+  `<shared state dir>/shared-store-declines.json`, never in a memory store, and an unreadable file
+  reads as declined). The offer also needs the merged store to fit Codex's boot pack: it dry-runs
+  `build` and `codex_session_start.plan_context` in a temp dir and stays silent if a file would be
+  dropped or cut, or the build reports a problem. A scope with no memory in either store still
+  gets the offer. Any error is silent.
 - **Migration.** `shared_store.py plan --scope NAME` is a dry run. `migrate` (opted-in scopes
   only) merges both stores into the shared one: index and RESUME files by line (Claude's text
   kept, Codex lines it lacks appended), other files by name; a name present in both with

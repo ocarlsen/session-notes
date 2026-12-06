@@ -530,7 +530,7 @@ def _resolve(cfg, base=None, env=None):
         if not isinstance(s, dict) or not s.get("name") or not s.get("root"):
             raise ConfigError("scopes[%d] needs a name and a root" % i)
         unknown = set(s) - {"name", "root", "store", "manifest", "worktree_root", "live", "live_file",
-                              "shared_store"}
+                              "shared_store", "shared_store_offer"}
         if unknown:
             raise ConfigError("scopes[%d]: unknown key(s) %s" % (i, sorted(unknown)))
         root = _abs(s["root"], base)
@@ -538,6 +538,10 @@ def _resolve(cfg, base=None, env=None):
         if type(shared) is not bool:
             raise ConfigError("scopes[%d] (%s): shared_store must be true or false, got %r"
                               % (i, s["name"], shared))
+        offer = s.get("shared_store_offer", True)
+        if type(offer) is not bool:
+            raise ConfigError("scopes[%d] (%s): shared_store_offer must be true or false, got %r"
+                              % (i, s["name"], offer))
         if shared and s.get("store"):
             raise ConfigError("scopes[%d] (%s): shared_store = true and store = %r are exclusive:"
                               " the shared store IS the scope's store" % (i, s["name"], s["store"]))
@@ -575,6 +579,7 @@ def _resolve(cfg, base=None, env=None):
                               % (i, s["name"], live))
         # A relative manifest is relative to the scope ROOT, which both agents share.
         scopes.append({"name": s["name"], "root": root, "shared_store": shared,
+                       "shared_store_offer": offer,
                        "worktree_root": _abs(wtr, root) if wtr.strip() else "",
                        "store": _abs(store, base),
                        "live": live,

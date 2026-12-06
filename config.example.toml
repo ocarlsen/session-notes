@@ -209,6 +209,10 @@ max_chars = 240
 # # `live` and with `store`. Claude reads it through autoMemoryDirectory in the scope's
 # # .claude/settings.local.json: `bin/shared_store.py settings-line --scope NAME` prints the line.
 # shared_store = false
+# # Optional, default true: a scope that does not use the shared store gets ONE line at session start
+# # offering it (when the merged store would fit Codex's boot pack). false = never offer for this scope.
+# # `shared_store.py decline --scope NAME` silences it too (kept in the state dir, undone by `undecline`).
+# shared_store_offer = true
 # # Required with live = "own", refused otherwise. Relative to root. A `<file>.lock` sits beside
 # # it, so inside a repo gitignore both, or put the file outside the tree.
 # live_file = ""
