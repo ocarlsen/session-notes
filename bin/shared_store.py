@@ -1485,8 +1485,8 @@ def offer_line(cfg, cwd):
             return None
         custom = scope.get("custom_claude_store") or ""
         over = {"claude": custom} if custom else None
-        if custom and has_memory_files(scope, legacy_stores(cfg, scope)["claude"]):
-            return None     # two old Claude stores: the plan would refuse, and "empty" would be false
+        if custom and recorded_conflict(cfg, scope, over):
+            return None     # another old Claude store has content: the plan would refuse, and "empty" would be false
         if not _fits_codex_pack(cfg, scope, over):
             return None
         me = shlex.quote(os.path.realpath(__file__))
