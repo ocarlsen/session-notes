@@ -364,6 +364,65 @@ def n7_catch_all():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def follow_up_nits():
+    """Unit checks on the pieces the scenarios do not reach: a user comment inside an appended table, a rule
+    glued onto a user line, an empty result, and the dry-run listing of shared items."""
+    import uninstall
+    tmp = os.path.realpath(tempfile.mkdtemp(prefix="sn-uninstall-nits-"))
+    saved = {k: os.environ.get(k) for k in ("HOME", "SESSION_NOTES_CONFIG")}
+    try:
+        home = os.path.join(tmp, "home")
+        codex = os.path.join(home, ".codex")
+        os.makedirs(os.path.join(codex, "rules"))
+        os.environ["HOME"] = home
+        os.environ["SESSION_NOTES_CONFIG"] = os.path.join(tmp, "c.toml")
+        open(os.environ["SESSION_NOTES_CONFIG"], "w").close()
+        if not under(home, tmp):
+            raise SystemExit("sandbox home escaped")
+        # N3: a comment of the user's inside the shell table stays, with a left: line
+        text = ('[shell_environment_policy]\n# mine: keep\nset = { SESSION_NOTES = "%s", SESSION_NOTES_AGENT = "codex" }\n'
+                '\n[mcp_servers.x]\ncommand = "y"\n' % ROOT)
+        lefts = []
+        new, what = uninstall.strip_config(text, ROOT, codex, lambda w, why, how=None: lefts.append(w))
+        check("N3: a user comment inside an appended table survives and is named",
+              "# mine: keep" in new and "SESSION_NOTES" not in new and "[mcp_servers.x]" in new
+              and any("# mine: keep" in w for w in lefts), new + str(lefts))
+        # N2: a rule glued onto a user line is left with a left: line
+        rp = os.path.join(codex, "rules", "default.rules")
+        rule = 'prefix_rule(pattern=["python3", "%s/bin/codex_save.py", "commit"], decision="allow")' % ROOT
+        with open(rp, "w") as fh:
+            fh.write('prefix_rule(pattern=["ls"], decision="allow")' + rule + "\n")
+        plan = uninstall.Plan()
+        uninstall.plan_codex(plan, ROOT, codex)
+        check("N2: a glued allow rule is left with a left: line", any(n.startswith("left:") and "glued" in n for n in plan.notes)
+              and not [d for d, _f in plan.items if "default.rules" in d], str(plan.notes))
+        # N6: a file that ends up empty is named
+        with open(rp, "w") as fh:
+            fh.write(rule + "\n")
+        plan = uninstall.Plan()
+        uninstall.plan_codex(plan, ROOT, codex)
+        check("N6: a file left empty by the uninstall gets a note", any("will be empty" in n and "default.rules" in n for n in plan.notes),
+              str(plan.notes))
+        # N4: a dry run for one agent lists what the last run will remove
+        plan = uninstall.Plan()
+        plan.blocked = "Codex"
+        plan.deferred.append("command link ~/bin/wt")
+        import io
+        import contextlib
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            uninstall.print_deferred(plan)
+        check("N4: print_deferred names the item and the agent whose uninstall removes it",
+              "would remove with the Codex uninstall (the last run): command link ~/bin/wt" in buf.getvalue(), buf.getvalue())
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     # forcing functions: uninstall.py's lists are install.sh's lists
     import uninstall
@@ -378,6 +437,7 @@ def main():
           capture_output=True, text=True, timeout=30).stdout)
 
     n7_catch_all()
+    follow_up_nits()
     for label, kw in (("clean", {}), ("user edits", {"edit_user_lines": True})):
         res, cap = scenario(label, **kw)
         for name, ok in res.items():
