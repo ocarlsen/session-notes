@@ -327,6 +327,13 @@ def _merge_lines(name, c_text, x_text, relabel):
     return "\n".join(out)
 
 
+def missing_store_problem(agent, store):
+    """The build() problem for an old store folder that does not exist (one place for the text, so
+    the session-start offer can recognise it by value, not by wording)."""
+    return ("%s store %s does not exist (point --%s-store at the real folder, or at an "
+            "empty one if that agent never had a store)" % (agent, store, agent))
+
+
 def build(cfg, scope, labels=None, over=None):
     """(outputs {name: text}, report lines, problems [str]). Pure: reads the two legacy stores,
     writes nothing. A source that does not exist, or a merge of zero files, is a problem."""
@@ -339,8 +346,7 @@ def build(cfg, scope, labels=None, over=None):
         if os.path.islink(stores[a]) and scope.get("is_global"):
             problems.append("%s store %s is a symlink (refused; the switch copies a real folder)" % (a, stores[a]))
         if not os.path.isdir(stores[a]) and not scope.get("is_global"):
-            problems.append("%s store %s does not exist (point --%s-store at the real folder, or at an "
-                            "empty one if that agent never had a store)" % (a, stores[a], a))
+            problems.append(missing_store_problem(a, stores[a]))
         head.append("source %s: %s (%d files)" % (a, stores[a], len(files[a])))
     if not any(has_memory_files(scope, stores[a]) for a in HARNESSES) and not scope.get("is_global"):
         problems.append("both stores hold 0 files: nothing to migrate (wrong path? see --claude-store)")
@@ -880,6 +886,11 @@ def _global_copy_state(cfg, scope, over):
     return "unmigrated"
 
 
+def single_agent(cfg):
+    """True when only one agent's home exists: there is nothing to share between agents yet."""
+    return not (os.path.isdir(cfg["paths"]["claude_home"]) and os.path.isdir(cfg["agent"]["codex_home"]))
+
+
 def global_state(cfg, over=None):
     """shared | verified-legacy | unmigrated | single-agent | new | upgrade.
     shared = [global] shared is on and the old stores were copied or have nothing to copy.
@@ -892,7 +903,7 @@ def global_state(cfg, over=None):
     p = cfg["paths"]
     if cfg["global"]["shared"]:
         return _global_copy_state(cfg, global_scope(cfg), over)
-    if not (os.path.isdir(p["claude_home"]) and os.path.isdir(cfg["agent"]["codex_home"])):
+    if single_agent(cfg):
         return "single-agent"
     for store in (p["claude_global_store"], p["codex_global_store"]):
         if os.path.isdir(store) and any(not n.startswith(".") for n in os.listdir(store)):
@@ -1082,17 +1093,20 @@ def cmd_fold_late(args):
         return 1 if pending or errors else 0
 
 
-def migrate_command(name, cfg=None, scope=None, include_existing=False):
+def migrate_command(name, cfg=None, scope=None, include_existing=False, over=None):
     """The exact command that migrates scope `name` ("global" for the global store), pasteable as
     printed: an agent that never had a store folder gets `--<agent>-store "$(mktemp -d)"` (migrate
     wants an empty folder named for it), and a shared store that already has files gets
-    `--include-existing`."""
+    `--include-existing`. `over` ({agent: folder}) names an old store the config still points at (a scope
+    that has not yet dropped its custom `store` key): it is pre-filled as `--<agent>-store "<folder>"`."""
     cmd = "python3 %s migrate --scope %s" % (shlex.quote(os.path.realpath(__file__)), shlex.quote(name))
     if cfg is not None and scope is not None and not scope.get("is_global"):
         found = _old_store_findings(cfg, scope)
         one = found["recorded"][0] if len(found["recorded"]) == 1 and not found["default_claude"] else None
-        for a, st in legacy_stores(cfg, scope).items():
-            if a == "claude" and found["recorded"]:   # several: a template the user fills in
+        for a, st in legacy_stores(cfg, scope, over).items():
+            if over and over.get(a):
+                cmd += ' --%s-store "%s"' % (a, _dq(over[a]))
+            elif a == "claude" and found["recorded"]:   # several: a template the user fills in
                 cmd += ' --claude-store "%s"' % (_dq(one) if one else FILL_IN_FOLDER)
             elif not os.path.isdir(st):
                 cmd += ' --%s-store "$(mktemp -d)"' % a
@@ -1408,15 +1422,16 @@ def cmd_decline(args, undo):
     return 0
 
 
-def _fits_codex_pack(cfg, scope):
+def _fits_codex_pack(cfg, scope, over=None):
     """True when the scope's merged store, as it would be after `migrate`, loads into Codex's boot
     pack without a dropped or truncated file. Writes only a temp dir (removed here)."""
-    stores = legacy_stores(cfg, scope)
+    stores = legacy_stores(cfg, scope, over)
     if not any(has_memory_files(scope, stores[a]) for a in HARNESSES):
         return True     # nothing to merge: the pack only gains an empty store
-    outputs, _report, problems = build(cfg, scope)
+    outputs, _report, problems = build(cfg, scope, over=over)
     # an agent that never ran here has no store folder: that is an empty side, not a refusal
-    problems = [p for p in problems if " does not exist (" not in p]
+    gone = [missing_store_problem(a, stores[a]) for a in HARNESSES if not os.path.isdir(stores[a])]
+    problems = [p for p in problems if p not in gone]
     if problems:
         return False
     here = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -1440,6 +1455,9 @@ def _fits_codex_pack(cfg, scope):
         mine = next((s for s in trial["scopes"] if s["name"] == scope["name"]), None)
         if mine is None:
             return False
+        # NOTE: the real shared store path differs from this temp path in length, and plan_context
+        # prints the store path into its headers, so a store within a few dozen characters of the cap
+        # can be judged either way
         mine["shared_store"], mine["store"] = True, tmp
         _text, entries = css.plan_context(scope["root"], trial)
         real = os.path.realpath(tmp)
@@ -1451,32 +1469,40 @@ def _fits_codex_pack(cfg, scope):
 
 def offer_line(cfg, cwd):
     """The ONE line offering the shared store to a session started in `cwd`, else None. THE
-    eligibility rule: cwd is in a configured scope that does not use the shared store, is not
-    isolated, has not set shared_store_offer = false, was not declined, and its merged store would
-    load whole into Codex's boot pack. Never raises: any error means no offer."""
+    eligibility rule: both agents are installed (not single_agent), cwd is in a configured scope that
+    does not use the shared store, is not isolated, has not set shared_store_offer = false, was not
+    declined, and its merged store would load whole into Codex's boot pack. A scope with a custom
+    Claude `store` is judged on that store, and the plan command pre-fills it.
+    Never raises: any error means no offer."""
     try:
+        if single_agent(cfg):
+            return None
         name = notes_config.stores_for(cwd, cfg).get("scope")
         scope = next((s for s in cfg["scopes"] if s["name"] == name), None) if name else None
         if not scope or scope.get("shared_store") or scope.get("live") != "shared":
             return None
         if scope.get("shared_store_offer") is False or is_declined(cfg, scope):
             return None
-        if not _fits_codex_pack(cfg, scope):
+        custom = scope.get("custom_claude_store") or ""
+        over = {"claude": custom} if custom else None
+        if not _fits_codex_pack(cfg, scope, over):
             return None
         me = shlex.quote(os.path.realpath(__file__))
         n = shlex.quote(scope["name"])
         decline = "Not now: python3 %s decline --scope %s." % (me, n)
-        stores = legacy_stores(cfg, scope)
+        drop = " (opting in means dropping its `store` key; the plan command already names the old store)" if custom else ""
+        stores = legacy_stores(cfg, scope, over)
         if not any(has_memory_files(scope, stores[a]) for a in HARNESSES):
             return ("This scope (%s) keeps separate Claude and Codex memory; both stores are empty, so there is "
                     "nothing to copy. To share one store from the start, set `shared_store = true` in the scope's "
-                    "[[scopes]] entry, then run: python3 %s settings-line --scope %s. %s"
-                    % (scope["name"], me, n, decline))
+                    "[[scopes]] entry%s, then run: python3 %s settings-line --scope %s. %s"
+                    % (scope["name"], " and drop its `store` key" if custom else "", me, n, decline))
         # the same pasteable builder the unmigrated refusal uses (it adds --<agent>-store "$(mktemp -d)"
-        # for an agent that never had a store folder); plan takes those flags too
-        plan = migrate_command(scope["name"], cfg, scope).replace(" migrate --scope ", " plan --scope ", 1)
+        # for an agent that never had a store folder, and --claude-store "<custom>" for a custom store);
+        # plan takes those flags too
+        plan = migrate_command(scope["name"], cfg, scope, over=over).replace(" migrate --scope ", " plan --scope ", 1)
         return ("This scope (%s) keeps separate Claude and Codex memory; one shared store would fit the "
-                "Codex pack. Preview: %s. %s" % (scope["name"], plan, decline))
+                "Codex pack%s. Preview: %s. %s" % (scope["name"], drop, plan, decline))
     except Exception:
         return None
 

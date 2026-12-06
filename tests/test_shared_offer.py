@@ -23,10 +23,10 @@ MARK = "keeps separate Claude and Codex memory"
 AGENTS = ("claude", "codex")
 
 
-def scope_box(tmp, name, scope_extra="", cfg_extra="", seed=True, scope="pilot"):
+def scope_box(tmp, name, scope_extra="", cfg_extra="", seed=True, scope="pilot", claude=True, codex=True):
     """A Box with one scope (not opted in unless scope_extra says so); old stores seeded unless told."""
     import notes_config
-    b = Box(tmp, name)
+    b = Box(tmp, name, claude=claude, codex=codex)
     project = os.path.join(b.home, scope)
     os.makedirs(project)
     w(b.cfg, '%s[[scopes]]\nname = "%s"\nroot = "%s"\n%s' % (cfg_extra, scope, project, scope_extra))
@@ -204,6 +204,67 @@ def test_offer_command_works(tmp):
     check("everything written sits under the sandbox", all(x.under(tg.snap(x.home).keys()) for x in (half, other, both, empty)))
 
 
+def test_offer_custom_store(tmp):
+    def custom_box(name, resume, extra=""):
+        cust = os.path.join(tmp, name + "-custom")
+        b = scope_box(tmp, name, scope_extra='store = "%s"\n' % cust, cfg_extra=extra, seed=False)
+        b.custom = cust
+        if resume is not None:
+            w(os.path.join(cust, "RESUME.md"), resume)
+        return b
+
+    b = custom_box("cust", "# RESUME\n\n- the custom store line\n")
+    for agent in AGENTS:
+        ctx = hook(b, agent)[1]
+        cmd = ctx.split("Preview: ", 1)[1].split(". Not now: ", 1)[0] if "Preview: " in ctx else ""
+        check("%s: a custom-store scope is NOT told its stores are empty" % agent, MARK in ctx and "empty" not in ctx, ctx)
+        check("%s: the offered plan command pre-fills --claude-store with the custom folder" % agent,
+              ' plan --scope pilot' in cmd and '--claude-store "%s"' % b.custom in cmd and "dropping" in ctx, ctx)
+        p = subprocess.run(["sh", "-c", cmd], env=dict(b.env, TMPDIR=tmp), capture_output=True, text=True, cwd=b.home)
+        check("%s: running the offered custom-store command exits 0 and reads the custom store" % agent,
+              p.returncode == 0 and "source claude: %s (1 files)" % b.custom in p.stdout, (cmd, p.stdout, p.stderr))
+    big = "# RESUME\n\n" + "".join("- a long in-flight line number %03d %s\n" % (i, "x" * 80) for i in range(60))
+    snug = custom_box("cust-fit", big, extra="[agent]\ncodex_boot_bytes = 700\n")
+    check("silent when the CUSTOM store's RESUME would be cut by a small Codex pack (both agents)",
+          all(silent(snug, a) for a in AGENTS))
+    roomy = custom_box("cust-roomy", big)
+    check("control: the same custom store under the default pack is offered", all(shown(roomy, a) for a in AGENTS))
+    empty = custom_box("cust-empty", None)
+    ctx = hook(empty, "claude")[1]
+    check("an empty custom store gets the empty variant that says to drop `store`",
+          "nothing to copy" in ctx and "drop its `store` key" in ctx and " plan " not in ctx, ctx)
+    check("everything written sits under the sandbox", all(x.under(tg.snap(x.home).keys()) for x in (b, snug, roomy, empty)))
+
+
+def test_offer_single_agent(tmp):
+    only_claude = scope_box(tmp, "sa-claude", codex=False, seed=False)  # seeding would create ~/.codex
+    w(os.path.join(only_claude.pold_claude, "RESUME.md"), "# RESUME\n\n- claude line\n")
+    only_codex = scope_box(tmp, "sa-codex", claude=False, seed=False)
+    w(os.path.join(only_codex.pold_codex, "RESUME.md"), "# RESUME\n\n- codex line\n")
+    empty = scope_box(tmp, "sa-empty", seed=False, codex=False)
+    for label, b in (("a Claude-only machine", only_claude), ("a Codex-only machine", only_codex),
+                     ("a Claude-only machine, empty stores", empty)):
+        check("silent on %s, both agents' hooks" % label, all(silent(b, a) for a in AGENTS))
+    rc, out, err = only_claude.run(SS, "global-state")
+    check("fixture: the same box is `single-agent` for global-state (one shared check)", out.strip() == "single-agent", out + err)
+    ok = scope_box(tmp, "sa-both")
+    check("control: with both homes the offer shows", all(shown(ok, a) for a in AGENTS))
+    check("everything written sits under the sandbox", all(x.under(tg.snap(x.home).keys()) for x in (only_claude, only_codex, empty, ok)))
+
+
+def test_offer_with_warning(tmp):
+    b = scope_box(tmp, "nested")
+    nested = os.path.join(b.project, "checkout")
+    os.makedirs(os.path.join(nested, "sub"))
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "init", "-q", nested], check=True)
+    for agent in AGENTS:
+        rc, ctx, msg, out, err = hook(b, agent, os.path.join(nested, "sub"))
+        lines = ctx.split("\n")
+        check("%s: a nested checkout under an eligible scope prints the warning and the offer, two lines" % agent,
+              rc == 0 and len(lines) == 2 and "may not load here" in lines[0] and MARK in lines[1], (out, err))
+    check("everything written sits under the sandbox", b.under(tg.snap(b.home).keys()))
+
+
 def test_offer_config(tmp):
     import notes_config
     for label, val in (("a string", '"no"'), ("an int", "0"), ("a list", "[]")):
@@ -231,7 +292,8 @@ def main():
     real_home = os.environ.get("HOME")
     try:
         for fn in (test_offer_shown, test_offer_empty_stores, test_offer_silent_cases, test_offer_decline,
-                   test_offer_pack_fit, test_offer_command_works, test_offer_config):
+                   test_offer_pack_fit, test_offer_command_works, test_offer_custom_store,
+                   test_offer_single_agent, test_offer_with_warning, test_offer_config):
             fn(tmp)
     finally:
         if real_home is not None:

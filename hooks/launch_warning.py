@@ -4,11 +4,11 @@
 Launching inside a git checkout (or worktree) nested under a configured scope root is not
 supported: Codex stops reading AGENTS.md at the git root, and Claude's autoMemoryDirectory only
 applies at the scope root, so shared memory and scope notes may not load. This hook prints ONE
-line then (notes_config.launch_warning has the rule and the text) and nothing otherwise: silent
+warning line then (notes_config.launch_warning has the rule and the text) and nothing otherwise: silent
 at the scope root, outside every scope, and when the scope root is its own git root.
 
 It also prints the shared-store offer (shared_store.offer_line: one line, for a scope that does
-not use the shared store and meets its other conditions) for both agents, after the warning.
+not use the shared store and meets its other conditions) for both agents, after the warning (so a nested checkout under an eligible scope prints two lines).
 
 Claude gets it as systemMessage (shown to the user) plus additionalContext (seen by the model);
 Codex as additionalContext. Never fails a session: any error exits 0 with no output.

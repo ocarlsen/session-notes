@@ -34,8 +34,7 @@ def custom_box(tmp, name, scope="pilot", seed=True):
     b.scope = scope
     b.custom = os.path.join(b.home, "elsewhere", scope + "-memory")
     b.ledger = os.path.join(b.home, LEDGER)
-    # the shared-store offer is off here: tests/test_shared_offer.py covers it
-    b.cfg_old = '[[scopes]]\nname = "%s"\nroot = "%s"\nstore = "%s"\nshared_store_offer = false\n' % (scope, b.project, b.custom)
+    b.cfg_old = '[[scopes]]\nname = "%s"\nroot = "%s"\nstore = "%s"\n' % (scope, b.project, b.custom)
     b.cfg_new = '[[scopes]]\nname = "%s"\nroot = "%s"\nshared_store = true\n' % (scope, b.project)
     import notes_config
     slug = notes_config.encode_project_dir(b.project)
@@ -71,8 +70,12 @@ def switch(b):
 def test_record_refuse_migrate(tmp):
     b = custom_box(tmp, "flow")
     rc, out, err = session(b)
-    check("a session on a custom-store scope is silent and records the folder",
-          rc == 0 and not out.strip() and os.path.isfile(b.ledger), (rc, out, err))
+    hook_out = json.loads(out) if out.strip() else {}
+    ctx = hook_out.get("hookSpecificOutput", {}).get("additionalContext", "")
+    check("a session on a custom-store scope prints only the offer and records the folder",
+          rc == 0 and ctx.count("\n") == 0 and hook_out.get("systemMessage") == ctx
+          and ctx.startswith("This scope (pilot) keeps separate") and '--claude-store "%s"' % b.custom in ctx
+          and "is not migrated yet" not in out and os.path.isfile(b.ledger), (rc, out, err))
     entry = ledger(b)[os.path.realpath(b.project)][0]
     check("the ledger entry has path, first_seen, last_seen, consumed=false",
           entry["path"] == b.custom and entry.get("first_seen") and entry.get("last_seen") and entry["consumed"] is False,
