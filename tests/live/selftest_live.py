@@ -698,7 +698,8 @@ def tmux_socket_dir(environ=None):
 
 
 def _stale_note(link):
-    """Say what an existing `sn-watch` link is: a dangling link, a socket nothing answers on, or live."""
+    """Say what an existing `sn-watch` is: a dangling link, a link to a socket nothing answers on (a killed
+    run's, its sandbox kept), or a live server. A dead socket that is not a link never gets here: it is cleared."""
     try:
         if os.path.islink(link) and not os.path.exists(link):
             return " (a dangling link left by a killed run: remove it with rm)"
@@ -708,6 +709,8 @@ def _stale_note(link):
             try:
                 c.connect(link)
                 return " (a tmux server answers on it: another `tmux -L sn-watch` is running)"
+            except ConnectionRefusedError:
+                return " (a link to a socket nothing answers on, left by a killed run: remove it with rm if it is not yours)"
             except OSError:
                 return ""
             finally:
@@ -1863,6 +1866,23 @@ def selftest():
         check("socket: a dangling link still refuses (it may be another run's, before its server is up)",
               refused and os.path.islink(os.path.join(sd, SOCKET_LABEL)))
         os.remove(os.path.join(sd, SOCKET_LABEL))
+        # a killed run's link whose sandbox socket file is still there with no server: refused (it is a
+        # link), kept, and the refusal says how to clear it
+        gone_srv = os.path.join(d, "sandbox-sock")
+        dead = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        dead.bind(gone_srv)
+        dead.close()
+        os.symlink(gone_srv, os.path.join(sd, SOCKET_LABEL))
+        try:
+            link_selftest_socket(sd, "/x/t")
+            why = ""
+        except Abort as exc:
+            why = str(exc)
+        check("socket: a link to a dead socket refuses, stays, and the message says to remove it with rm",
+              "nothing answers on, left by a killed run: remove it with rm" in why
+              and os.path.islink(os.path.join(sd, SOCKET_LABEL)) and os.path.exists(gone_srv), why)
+        os.remove(os.path.join(sd, SOCKET_LABEL))
+        os.remove(gone_srv)
         with open(os.path.join(sd, SOCKET_LABEL), "w") as fh:
             fh.write("a regular file")
 

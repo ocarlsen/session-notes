@@ -936,8 +936,8 @@ Attach from another terminal with
 
 (a symlink named `sn-watch` in your default tmux socket directory, `$TMUX_TMPDIR` or `/tmp`
 followed by `tmux-<uid>/`, points at the sandbox socket; a sandbox `attach` alias lands on the
-`watch` window. A dead `sn-watch` socket there, which an attach made before the run was up leaves behind
-(nothing answers on it), is removed with a note. Anything else named `sn-watch` makes the run refuse to start.
+`watch` window. An attach made before the run is up can leave a dead `sn-watch` socket there, one that
+nothing answers on; the run removes it, with a note. Anything else named `sn-watch` makes the run refuse to start.
 The run removes its link in the same teardown as everything else, on every exit path). Needs a terminal of at least 180x50.
 
 Steps that run as headless one-shots in CI mode (boot, reflect, em dash, checkout) run as
