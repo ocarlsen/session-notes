@@ -1492,7 +1492,7 @@ def offer_line(cfg, cwd):
         found = _old_store_findings(cfg, scope)
         if found["ledger_error"] and _read_migration_manifest(scope["store"]) is None:
             # the plan would refuse on the ledger, so say so here rather than go silent
-            return ("This scope (%s) could share one Claude and Codex store, but the custom-store ledger %s is "
+            return ("This scope (%s) does not use the shared store, and the custom-store ledger %s is "
                     "unreadable (%s), so an old custom `store` cannot be ruled out. Fix or delete that file (it "
                     "only remembers which custom `store` paths a scope used). %s"
                     % (scope["name"], ledger_path(cfg), found["ledger_error"], decline))
