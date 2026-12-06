@@ -46,8 +46,10 @@ visible pane is scanned at each step for the real home path, the username, the h
 strings and (with --leak-terms FILE) each term in that file; a hit blanks the panes and aborts.
 """
 import argparse
+import contextlib
 import glob
 import hashlib
+import io
 import json
 import os
 import re
@@ -696,7 +698,8 @@ def tmux_socket_dir(environ=None):
 
 
 def _stale_note(link):
-    """Say what an existing `sn-watch` link is: a dangling link, a socket nothing answers on, or live."""
+    """Say what an existing `sn-watch` is: a dangling link, a link to a socket nothing answers on (a killed
+    run's, its sandbox kept), or a live server. A dead socket that is not a link never gets here: it is cleared."""
     try:
         if os.path.islink(link) and not os.path.exists(link):
             return " (a dangling link left by a killed run: remove it with rm)"
@@ -707,7 +710,7 @@ def _stale_note(link):
                 c.connect(link)
                 return " (a tmux server answers on it: another `tmux -L sn-watch` is running)"
             except ConnectionRefusedError:
-                return " (a stale socket, nothing answers on it: remove it with rm if it is not yours)"
+                return " (a link to a socket nothing answers on, left by a killed run: remove it with rm if it is not yours)"
             except OSError:
                 return ""
             finally:
@@ -717,12 +720,56 @@ def _stale_note(link):
     return ""
 
 
-def link_selftest_socket(sock_dir, target):
-    """Make `tmux -L sn-watch` reach the sandbox server: symlink <sock_dir>/sn-watch -> target.
-    Refuses (Abort) when anything named sn-watch is already there. -> True when sock_dir was created."""
-    link = os.path.join(sock_dir, SOCKET_LABEL)
+def _dead_socket(link):
+    """True only for a real socket file (not a link) that refuses every connection: what a failed
+    `tmux -L sn-watch attach` leaves behind with no server. A live server, a link, or anything else is False.
+    A live server with a full accept queue also refuses, so it must refuse three times, 0.3 s apart."""
+    try:
+        if os.path.islink(link) or not stat.S_ISSOCK(os.lstat(link).st_mode):
+            return False
+    except OSError:
+        return False
+    for attempt in range(3):
+        if attempt:
+            time.sleep(0.3)
+        c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        c.settimeout(1)
+        try:
+            c.connect(link)
+            return False
+        except ConnectionRefusedError:
+            pass
+        except OSError:
+            return False
+        finally:
+            c.close()
+    return True
+
+
+def clear_dead_socket(link):
+    """Remove `link` when it is a dead socket (_dead_socket), with a note on stderr. -> True if removed.
+    A tmux server started in the ~0.6 s between the probe and the remove would lose its socket: that
+    needs a `tmux -L sn-watch` started by hand while a run starts, so it is accepted, not guarded."""
+    if not _dead_socket(link):
+        return False
+    os.remove(link)
+    print("removed a stale %s socket (nothing answered on it)" % link, file=sys.stderr)
+    return True
+
+
+def refuse_existing_socket(link):
+    """Abort when anything named sn-watch is still there (after clear_dead_socket)."""
     if os.path.lexists(link):
         raise Abort("%s already exists%s; refusing to start a second watch run on top of it" % (link, _stale_note(link)))
+
+
+def link_selftest_socket(sock_dir, target):
+    """Make `tmux -L sn-watch` reach the sandbox server: symlink <sock_dir>/sn-watch -> target.
+    A dead socket there (nothing answers on it) is removed first, with a note on stderr. Anything
+    else named sn-watch refuses (Abort). -> True when sock_dir was created."""
+    link = os.path.join(sock_dir, SOCKET_LABEL)
+    clear_dead_socket(link)
+    refuse_existing_socket(link)
     created = False
     if not os.path.isdir(sock_dir):
         os.makedirs(sock_dir, mode=0o700)
@@ -1778,6 +1825,66 @@ def selftest():
         except Abort:
             refused = True
         check("socket: a regular file named sn-watch also refuses", refused)
+        os.remove(os.path.join(sd, SOCKET_LABEL))
+        # #211: a socket file nothing answers on (a failed early attach) is removed and the run starts
+        dead = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        dead.bind(os.path.join(sd, SOCKET_LABEL))
+        dead.close()
+        check("socket: fixture, a bound-then-closed socket refuses connections",
+              _dead_socket(os.path.join(sd, SOCKET_LABEL)))
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err):
+                link_selftest_socket(sd, "/x/t")
+            started = True
+        except Abort:
+            started = False
+        check("socket: a dead socket is removed and the link made, with a note",
+              started and os.readlink(os.path.join(sd, SOCKET_LABEL)) == "/x/t" and "removed a stale" in err.getvalue(),
+              err.getvalue())
+        os.remove(os.path.join(sd, SOCKET_LABEL))
+        live_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        live_srv.bind(os.path.join(sd, SOCKET_LABEL))
+        live_srv.listen(16)  # room for every probe connection, as a running tmux server accepts them
+        try:
+            try:
+                link_selftest_socket(sd, "/x/t")
+                refused = False
+            except Abort as exc:
+                refused = "a tmux server answers on it" in str(exc)
+            check("socket: NEGATIVE control, a socket something answers on still refuses (and stays)",
+                  refused and stat.S_ISSOCK(os.lstat(os.path.join(sd, SOCKET_LABEL)).st_mode))
+        finally:
+            live_srv.close()
+            os.remove(os.path.join(sd, SOCKET_LABEL))
+        os.symlink(os.path.join(d, "gone"), os.path.join(sd, SOCKET_LABEL))
+        try:
+            link_selftest_socket(sd, "/x/t")
+            refused = False
+        except Abort:
+            refused = True
+        check("socket: a dangling link still refuses (it may be another run's, before its server is up)",
+              refused and os.path.islink(os.path.join(sd, SOCKET_LABEL)))
+        os.remove(os.path.join(sd, SOCKET_LABEL))
+        # a killed run's link whose sandbox socket file is still there with no server: refused (it is a
+        # link), kept, and the refusal says how to clear it
+        gone_srv = os.path.join(d, "sandbox-sock")
+        dead = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        dead.bind(gone_srv)
+        dead.close()
+        os.symlink(gone_srv, os.path.join(sd, SOCKET_LABEL))
+        try:
+            link_selftest_socket(sd, "/x/t")
+            why = ""
+        except Abort as exc:
+            why = str(exc)
+        check("socket: a link to a dead socket refuses, stays, and the message says to remove it with rm",
+              "nothing answers on, left by a killed run: remove it with rm" in why
+              and os.path.islink(os.path.join(sd, SOCKET_LABEL)) and os.path.exists(gone_srv), why)
+        os.remove(os.path.join(sd, SOCKET_LABEL))
+        os.remove(gone_srv)
+        with open(os.path.join(sd, SOCKET_LABEL), "w") as fh:
+            fh.write("a regular file")
 
         def watch_ns(**kw):
             base = dict(only=None, feature=None, keep=False, selftest=False, watch=True, pace=0.0, step=False,
@@ -1814,6 +1921,32 @@ def selftest():
                 refused = "already exists" in str(exc)
             check("socket: go() refuses before any setup when `sn-watch` exists", refused and live.before is None)
         finally:
+            shutil.rmtree(live.root, ignore_errors=True)
+        # #211 through the real call path: go() with a dead socket clears it and goes on, leaving no link behind
+        os.remove(os.path.join(sd, SOCKET_LABEL))
+        dead = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        dead.bind(os.path.join(sd, SOCKET_LABEL))
+        dead.close()
+        live = Live(watch_ns())
+        real_snapshot = globals()["snapshot"]
+
+        def past_precheck(_home):  # the first costly step after the pre-check: stop the run here
+            raise Abort("past the socket pre-check")
+        globals()["snapshot"] = past_precheck
+        try:
+            live.sock_dir = sd
+            err = io.StringIO()
+            try:
+                with contextlib.redirect_stderr(err):
+                    live.go()
+                why = ""
+            except Abort as exc:
+                why = str(exc)
+            check("socket: go() with a dead socket removes it and goes on past the pre-check, leaving nothing named sn-watch",
+                  why == "past the socket pre-check" and "removed a stale" in err.getvalue()
+                  and not os.path.lexists(os.path.join(sd, SOCKET_LABEL)), why)
+        finally:
+            globals()["snapshot"] = real_snapshot
             shutil.rmtree(live.root, ignore_errors=True)
 
     aborted = [{"feature": "run", "title": RUN_TITLE, "cli": "both", "status": FAIL,
@@ -4235,10 +4368,10 @@ class Live:
             if gone:  # a class with nothing to look for would let that kind of leak onto a public frame
                 raise Abort("screen guard: nothing to scan for in class(es) %s (no passwd entry, hostname or "
                             "usable term found); refusing to start --watch" % ", ".join(gone))
-        if self.watch:  # refuse before any cost: a leftover `sn-watch` link means another run (or a killed one)
-            link = os.path.join(self.sock_dir, SOCKET_LABEL)
-            if os.path.lexists(link):
-                link_selftest_socket(self.sock_dir, "/nonexistent")  # raises the Abort naming the link
+        if self.watch:  # before any cost: clear a dead `sn-watch` socket, refuse anything else there
+            link = os.path.join(self.sock_dir, SOCKET_LABEL)  # (another run's link, or a killed one's)
+            clear_dead_socket(link)
+            refuse_existing_socket(link)
         self.before = snapshot(self.real_home)
         if self.alone:  # no Claude on this machine: its key is never fetched
             ck, ck_why = None, "--codex-alone"
