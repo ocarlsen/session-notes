@@ -708,8 +708,6 @@ def _stale_note(link):
             try:
                 c.connect(link)
                 return " (a tmux server answers on it: another `tmux -L sn-watch` is running)"
-            except ConnectionRefusedError:
-                return " (a stale socket, nothing answers on it: remove it with rm if it is not yours)"
             except OSError:
                 return ""
             finally:
@@ -745,16 +743,30 @@ def _dead_socket(link):
     return True
 
 
+def clear_dead_socket(link):
+    """Remove `link` when it is a dead socket (_dead_socket), with a note on stderr. -> True if removed.
+    A tmux server started in the ~0.6 s between the probe and the remove would lose its socket: that
+    needs a `tmux -L sn-watch` started by hand while a run starts, so it is accepted, not guarded."""
+    if not _dead_socket(link):
+        return False
+    os.remove(link)
+    print("removed a stale %s socket (nothing answered on it)" % link, file=sys.stderr)
+    return True
+
+
+def refuse_existing_socket(link):
+    """Abort when anything named sn-watch is still there (after clear_dead_socket)."""
+    if os.path.lexists(link):
+        raise Abort("%s already exists%s; refusing to start a second watch run on top of it" % (link, _stale_note(link)))
+
+
 def link_selftest_socket(sock_dir, target):
     """Make `tmux -L sn-watch` reach the sandbox server: symlink <sock_dir>/sn-watch -> target.
     A dead socket there (nothing answers on it) is removed first, with a note on stderr. Anything
     else named sn-watch refuses (Abort). -> True when sock_dir was created."""
     link = os.path.join(sock_dir, SOCKET_LABEL)
-    if _dead_socket(link):
-        os.remove(link)
-        print("removed a stale %s socket (nothing answered on it)" % link, file=sys.stderr)
-    if os.path.lexists(link):
-        raise Abort("%s already exists%s; refusing to start a second watch run on top of it" % (link, _stale_note(link)))
+    clear_dead_socket(link)
+    refuse_existing_socket(link)
     created = False
     if not os.path.isdir(sock_dir):
         os.makedirs(sock_dir, mode=0o700)
@@ -1889,6 +1901,32 @@ def selftest():
                 refused = "already exists" in str(exc)
             check("socket: go() refuses before any setup when `sn-watch` exists", refused and live.before is None)
         finally:
+            shutil.rmtree(live.root, ignore_errors=True)
+        # #211 through the real call path: go() with a dead socket clears it and goes on, leaving no link behind
+        os.remove(os.path.join(sd, SOCKET_LABEL))
+        dead = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        dead.bind(os.path.join(sd, SOCKET_LABEL))
+        dead.close()
+        live = Live(watch_ns())
+        real_snapshot = globals()["snapshot"]
+
+        def past_precheck(_home):  # the first costly step after the pre-check: stop the run here
+            raise Abort("past the socket pre-check")
+        globals()["snapshot"] = past_precheck
+        try:
+            live.sock_dir = sd
+            err = io.StringIO()
+            try:
+                with contextlib.redirect_stderr(err):
+                    live.go()
+                why = ""
+            except Abort as exc:
+                why = str(exc)
+            check("socket: go() with a dead socket removes it and goes on past the pre-check, leaving nothing named sn-watch",
+                  why == "past the socket pre-check" and "removed a stale" in err.getvalue()
+                  and not os.path.lexists(os.path.join(sd, SOCKET_LABEL)), why)
+        finally:
+            globals()["snapshot"] = real_snapshot
             shutil.rmtree(live.root, ignore_errors=True)
 
     aborted = [{"feature": "run", "title": RUN_TITLE, "cli": "both", "status": FAIL,
@@ -4310,10 +4348,10 @@ class Live:
             if gone:  # a class with nothing to look for would let that kind of leak onto a public frame
                 raise Abort("screen guard: nothing to scan for in class(es) %s (no passwd entry, hostname or "
                             "usable term found); refusing to start --watch" % ", ".join(gone))
-        if self.watch:  # refuse before any cost: a leftover `sn-watch` link means another run (or a killed one)
-            link = os.path.join(self.sock_dir, SOCKET_LABEL)
-            if os.path.lexists(link):
-                link_selftest_socket(self.sock_dir, "/nonexistent")  # raises the Abort naming the link
+        if self.watch:  # before any cost: clear a dead `sn-watch` socket, refuse anything else there
+            link = os.path.join(self.sock_dir, SOCKET_LABEL)  # (another run's link, or a killed one's)
+            clear_dead_socket(link)
+            refuse_existing_socket(link)
         self.before = snapshot(self.real_home)
         if self.alone:  # no Claude on this machine: its key is never fetched
             ck, ck_why = None, "--codex-alone"
