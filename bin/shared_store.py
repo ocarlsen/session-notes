@@ -1474,7 +1474,8 @@ def offer_line(cfg, cwd):
     eligibility rule: both agents are installed (not single_agent), cwd is in a configured scope that
     does not use the shared store, is not isolated, has not set shared_store_offer = false, was not
     declined, and its merged store would load whole into Codex's boot pack. A scope with a custom
-    Claude `store` is judged on that store, and the plan command pre-fills it.
+    Claude `store` is judged on that store, and the plan command pre-fills it. An unreadable
+    custom-store ledger (and no migration record) gets a line naming the ledger instead.
     Never raises: any error means no offer."""
     try:
         if single_agent(cfg):
@@ -1485,21 +1486,27 @@ def offer_line(cfg, cwd):
             return None
         if scope.get("shared_store_offer") is False or is_declined(cfg, scope):
             return None
+        me = shlex.quote(os.path.realpath(__file__))
+        n = shlex.quote(scope["name"])
+        decline = "Not now: python3 %s decline --scope %s." % (me, n)
+        found = _old_store_findings(cfg, scope)
+        if found["ledger_error"] and _read_migration_manifest(scope["store"]) is None:
+            # the plan would refuse on the ledger, so say so here rather than go silent
+            return ("This scope (%s) could share one Claude and Codex store, but the custom-store ledger %s is "
+                    "unreadable (%s), so an old custom `store` cannot be ruled out. Fix or delete that file (it "
+                    "only remembers which custom `store` paths a scope used). %s"
+                    % (scope["name"], ledger_path(cfg), found["ledger_error"], decline))
         custom = scope.get("custom_claude_store") or ""
         over = {"claude": custom} if custom else None
         if not custom:
             # `store` was dropped: exactly one recorded custom store and no default Claude content is
             # still ONE old store, and the plan command pre-fills it
-            found = _old_store_findings(cfg, scope)
             if len(found["recorded"]) == 1 and not found["default_claude"]:
                 over = {"claude": found["recorded"][0]}
         if recorded_conflict(cfg, scope, over, quiet=True):
             return None     # another old Claude store has content: the plan would refuse, and "empty" would be false
         if not _fits_codex_pack(cfg, scope, over):
             return None
-        me = shlex.quote(os.path.realpath(__file__))
-        n = shlex.quote(scope["name"])
-        decline = "Not now: python3 %s decline --scope %s." % (me, n)
         drop = " (opting in means dropping its `store` key; the plan command already names the old store)" if custom else ""
         stores = legacy_stores(cfg, scope, over)
         if not any(has_memory_files(scope, stores[a]) for a in HARNESSES):
