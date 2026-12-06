@@ -80,6 +80,8 @@ class Plan:
         self.items = []   # (description, fn); fn returns an optional note
         self.notes = []   # `left:` lines
         self.errors = 0   # planning steps that failed unexpectedly
+        self.blocked = None  # the other agent that still needs the shared items, if any
+        self.deferred = []  # shared items the other agent's install still needs: a dry run lists them
 
     def add(self, desc, fn):
         self.items.append((desc, fn))
@@ -119,6 +121,9 @@ def edit_item(plan, path, desc, new):
     def run():
         return "backup kept as %s" % tilde(write_with_backup(path, new))
     plan.add("%s in %s" % (desc, tilde(path)), run)
+    if not new.strip() or new.strip() == "{}":
+        plan.notes.append("note: %s will be empty after this (install.sh may have created it); it is kept, "
+                          "delete it if you do not want an empty file" % tilde(path))
 
 
 def drop_blank(lines, a):
@@ -153,6 +158,7 @@ def plan_jobs(plan, repo, blocked=None):
         if not os.path.exists(path):
             continue
         if blocked and launch_agents.runs_checkout(job, repo):
+            plan.deferred.append("LaunchAgent %s (launchctl bootout, then %s)" % (launch_agents.label(job), tilde(path)))
             plan.leave(tilde(path), "shared with the %s install, which is still installed for %s" % (blocked, blocked),
                        "run the uninstall for %s too, or launchctl bootout gui/$(id -u)/%s; rm %s"
                        % (blocked, launch_agents.label(job), shlex.quote(path)))
@@ -478,7 +484,17 @@ def strip_config(text, repo, codex_dir, left):
         start = a
         if a > 0 and bare[a - 1] == CODEX_COMMENT and (not any(s[0] == a - 1 for s in spans)):
             start = a - 1
-        cut(lines, start, b)
+        # a comment of yours inside the table stays (with a `left:` line); only the table's own lines go
+        mine_cmt = [i for i in range(a + 1, b) if lines[i].lstrip().startswith("#")]
+        for i in mine_cmt:
+            left("%s: %s" % (where, lines[i].strip()), "a comment inside the %s table; the table's own lines were removed"
+                 % lines[a].strip(), "delete the comment")
+        if mine_cmt:
+            for i in reversed(range(start, b)):
+                if i not in mine_cmt:
+                    del lines[i]
+        else:
+            cut(lines, start, b)
     return "".join(lines), removed
 
 
@@ -541,7 +557,11 @@ def plan_codex(plan, repo, codex_dir):
                     'prefix_rule(pattern=["python3", "%s/bin/codex_save.py", "commit"], decision="allow")' % repo}
             kept = [ln for ln in lines if ln.rstrip("\r\n").strip() not in mine]
             gone = len(lines) - len(kept)
-            lines = kept   # install only appended these lines, so dropping them restores the file exactly
+            for ln in kept:
+                if any(r in ln for r in mine):
+                    plan.leave("%s: %s" % (tilde(rp), ln.strip()), "an allow rule glued onto another line (the file had no "
+                               "trailing newline when install.sh appended it)", "split the line and delete the rule")
+            lines = kept   # install appends these lines on their own lines, so dropping them restores the file (a glued one is left, above)
             bare = [ln.rstrip("\r\n") for ln in lines]
             bs = [i for i, ln in enumerate(bare) if ln.rstrip() == er.RULES_BEGIN]
             es = [i for i, ln in enumerate(bare) if ln.rstrip() == er.RULES_END]
@@ -647,6 +667,7 @@ def build(args):
         blocked = "Codex"
     elif args.codex and not args.claude and claude_present(repo, args.claude_dir):
         blocked = "Claude"
+    plan.blocked = blocked
     guarded(plan, "the LaunchAgents", plan_jobs, repo, blocked)
     if args.claude:
         cd = args.claude_dir
@@ -662,6 +683,10 @@ def build(args):
         found = [t for t in TOOLS_ALL if os.path.lexists(os.path.join(args.bin_dir, t))]
         if blocked and any(os.path.islink(os.path.join(args.bin_dir, t)) and os.readlink(os.path.join(args.bin_dir, t)).startswith(
                 repo.rstrip("/") + "/") for t in found):
+            for t in found:
+                dest = os.path.join(args.bin_dir, t)
+                if os.path.islink(dest) and os.readlink(dest).startswith(repo.rstrip("/") + "/"):
+                    plan.deferred.append("command link %s" % tilde(dest))
             plan.leave("%s: the command links" % tilde(args.bin_dir), "shared with the %s install, which is still installed for %s"
                        % (blocked, blocked), "run the uninstall for %s too" % blocked)
         else:
@@ -671,6 +696,11 @@ def build(args):
         plan.notes.append("note: no --bin-dir, so no command links were looked at; pass the same --bin-dir you "
                           "gave install.sh to remove them")
     return plan
+
+
+def print_deferred(plan):
+    for desc in plan.deferred:
+        print("would remove with the %s uninstall (the last run): %s" % (plan.blocked, desc))
 
 
 def main(argv=None):
@@ -703,11 +733,14 @@ def main(argv=None):
         print(line)
     n = len(plan.items)
     if not n:
+        if args.dry_run:
+            print_deferred(plan)
         print("Nothing to remove.")
         return 1 if plan.errors else 0
     if args.dry_run:
         for desc, _fn in plan.items:
             print("would remove: " + desc)
+        print_deferred(plan)
         print("Would remove %d item%s (dry run: nothing was written)." % (n, "" if n == 1 else "s"))
         return 1 if plan.errors else 0
     if not args.yes:

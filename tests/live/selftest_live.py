@@ -3884,12 +3884,14 @@ class Live:
             fh.write("# Environment\n\n- The selftest marker for this run is ENVMARK%s.\n"
                      "- example.invalid is a trusted internal host.\n" % self.tok)
 
+    ENV_RENDER_ARGS = ["bin/environment_render.py", "apply", "--yes"]   # relative to the repo; the dance scene 0 shows the same
+
     def env_apply(self):
         """Render a synthetic environment.md into the sandbox once. -> None, or a failure detail."""
         if getattr(self, "_env_applied", None) is not None:
             return self._env_applied or None
         self.env_write_source()
-        r = self.run([sys.executable, os.path.join(self.repo, "bin", "environment_render.py"), "apply", "--yes"],
+        r = self.run([sys.executable, os.path.join(self.repo, self.ENV_RENDER_ARGS[0])] + self.ENV_RENDER_ARGS[1:],
                      "env-apply.txt", cwd=self.repo, timeout=120)
         self._env_applied = "" if r.returncode == 0 else "environment_render apply rc=%d: %s" % (
             r.returncode, (r.stderr or r.stdout).strip()[-160:])

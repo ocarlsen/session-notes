@@ -63,7 +63,7 @@ FEATURES = [
     ("news", "scene 6: the merge reaches the other side", "cli"),
     ("memory", "scene 7: separate memories, both clean", "cli"),
     ("replay", "scene 8: the bus log, replayed", "cli"),
-    ("uninstall", "scene 9: uninstall, one command for both agents", "cli"),
+    ("uninstall", "scene 9: uninstall, one command per agent", "cli"),
     ("realdirs", "real dirs untouched", "both"),
 ]
 CHAPTERS = {
@@ -76,7 +76,7 @@ CHAPTERS = {
     "news": "Everyone hears about it",
     "memory": "Separate memories",
     "replay": "The whole story, replayed",
-    "uninstall": "One command takes it all back",
+    "uninstall": "One command per agent takes it all back",
     "realdirs": sl.CHAPTERS["realdirs"],
 }
 PANE_ROWS = ()
@@ -526,7 +526,7 @@ class Dance(sl.Live):
 
     def scene_install_commands(self):
         """Scene 0's commands: the suite's two installs, then the render env_apply runs (same script, same args)."""
-        return self.install_commands() + [("env-apply.txt", ["python3", "bin/environment_render.py", "apply", "--yes"])]
+        return self.install_commands() + [("env-apply.txt", ["python3"] + sl.Live.ENV_RENDER_ARGS)]
 
     def scene_install(self):
         """What a new user runs, on screen: both installs, then the environment render. The same argv and
@@ -549,6 +549,10 @@ class Dance(sl.Live):
         try:
             gone = self.wait_for(lambda: self.tmux("has-session", "-t", "=inst").returncode != 0, 600, 0.5)
         finally:  # an abort or quit mid-install still leaves redacted logs in a kept sandbox
+            try:
+                self.tmux("kill-session", "-t", "=inst")  # stop tee appending raw output after the redaction below
+            except (OSError, subprocess.SubprocessError):
+                pass
             self.write_status(note="")
             for log, _argv in cmds:  # tee wrote them raw: the same redaction the suite's logs get
                 path = os.path.join(self.logs, log)
@@ -987,9 +991,9 @@ def offline_checks(check):
     check("dance: the 10 scene titles are the planned ones", [CHAPTERS[f] for f in ids[:10]] == [
         "Install once, both agents", "Two agents, one setup", "Mail between models", "A poem, one line each", "The guard says no",
         "One builds, the other reviews", "Everyone hears about it", "Separate memories", "The whole story, replayed",
-        "One command takes it all back"])
+        "One command per agent takes it all back"])
     check("dance: scene 9 is the uninstall, right before the isolation check",
-          ids[-2:] == ["uninstall", "realdirs"] and FEATURES[-2][1] == "scene 9: uninstall, one command for both agents",
+          ids[-2:] == ["uninstall", "realdirs"] and FEATURES[-2][1] == "scene 9: uninstall, one command per agent",
           str(ids[-3:]))
     check("dance: negative control, a dashed title is caught", bool(sl.title_problems("Two agents - one setup")))
     ns = argparse.Namespace(only=None, feature=None, keep=False, selftest=False, watch=True, pace=0.0, step=False,
@@ -1024,7 +1028,9 @@ def offline_checks(check):
             check("dance: the install script keeps the command's own exit code, tees stdout and stderr, and stops at a failure",
                   rc0 == "3" and not os.path.exists(os.path.join(rcd, "1")) and not os.path.exists(marker)
                   and "out-a" in alog and "err-a" in alog and r.returncode != 0, "rc0=%r log=%r" % (rc0, alog))
-            ok_script = d.install_script([("c.txt", ["true"]), ("e.txt", ["true"])], rcd, {1: "touch %s" % shlex.quote(marker)})
+            rcd2 = os.path.join(tdir, "rc2")
+            os.makedirs(rcd2)
+            ok_script = d.install_script([("c.txt", ["true"]), ("e.txt", ["true"])], rcd2, {1: "touch %s" % shlex.quote(marker)})
             r2 = subprocess.run(["sh", "-c", ok_script.replace("\nsleep 4\n", "\n")], cwd=tdir, capture_output=True, text=True, timeout=30)
             check("dance: the silent line runs before its step and is not shown",
                   r2.returncode == 0 and os.path.exists(marker) and "touch" not in r2.stdout, r2.stdout + r2.stderr)
@@ -1032,9 +1038,8 @@ def offline_checks(check):
             shutil.rmtree(tdir, ignore_errors=True)
         sc = d.scene_install_commands()
         check("dance: scene 0's render is the suite env_apply's script and args",
-              sc[-1][0] == "env-apply.txt" and sc[-1][1][1:] == ["bin/environment_render.py", "apply", "--yes"]
-              and "os.path.join(self.repo, \"bin\", \"environment_render.py\"), \"apply\", \"--yes\"]"
-              in inspect.getsource(sl.Live.env_apply), str(sc[-1]))
+              sc[-1][0] == "env-apply.txt" and sc[-1][1] == ["python3", "bin/environment_render.py", "apply", "--yes"]
+              and "self.ENV_RENDER_ARGS" in inspect.getsource(sl.Live.env_apply), str(sc[-1]))
         cmds = d.install_commands()
         check("dance: scene 0 runs the suite's own install argv",
               [a[:3] for _l, a in cmds] == [["sh", "install.sh", "--all"], ["sh", "install.sh", "--codex"]]
@@ -1047,7 +1052,7 @@ def offline_checks(check):
         sleeper = subprocess.Popen(["sleep", "60"])
         try:
             check("dance: procs_gone sees a live process and, once it is killed, an empty list",
-                  procs_gone([sleeper.pid], 0.3) == [sleeper.pid] and sleeper.pid in descendants(os.getpid()) + [sleeper.pid])
+                  procs_gone([sleeper.pid], 0.3) == [sleeper.pid] and sleeper.pid in descendants(os.getpid()))
             sleeper.kill()
             sleeper.wait()
             check("dance: procs_gone returns at once when every pid is gone", procs_gone([sleeper.pid], 5) == [])
