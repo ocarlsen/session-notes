@@ -458,7 +458,11 @@ home, and outside the state dir, which holds no memory.
   reads as declined). The offer also needs the merged store to fit Codex's boot pack: it dry-runs
   `build` and `codex_session_start.plan_context` in a temp dir and stays silent if a file would be
   dropped or cut, or the build reports a problem. A scope with no memory in either store still
-  gets the offer. Any error is silent.
+  gets the offer. One case prints a different line: when the custom-store ledger is unreadable and
+  the scope has no migration record, the line names the ledger and says to fix or delete it,
+  without the fit check. The ledger is one file for every scope, so every eligible scope shows
+  that line until the file is fixed (declining silences it one scope at a time). Any other error
+  is silent.
 - **Migration.** `shared_store.py plan --scope NAME` is a dry run. `migrate` (opted-in scopes
   only) merges both stores into the shared one: index and RESUME files by line (Claude's text
   kept, Codex lines it lacks appended), other files by name; a name present in both with
