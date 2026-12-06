@@ -233,7 +233,44 @@ def test_offer_custom_store(tmp):
     ctx = hook(empty, "claude")[1]
     check("an empty custom store gets the empty variant that says to drop `store`",
           "nothing to copy" in ctx and "drop its `store` key" in ctx and " plan " not in ctx, ctx)
-    check("everything written sits under the sandbox", all(x.under(tg.snap(x.home).keys()) for x in (b, snug, roomy, empty)))
+    # D1: a custom folder never created, Codex has memory: the offer prints and its command exits 0
+    gone = custom_box("cust-gone", None)
+    w(os.path.join(gone.pold_codex, "RESUME.md"), "# RESUME\n\n- codex line\n")
+    for agent in AGENTS:
+        ctx = hook(gone, agent)[1]
+        cmd = ctx.split("Preview: ", 1)[1].split(". Not now: ", 1)[0] if "Preview: " in ctx else ""
+        p = subprocess.run(["sh", "-c", cmd], env=dict(gone.env, TMPDIR=tmp), capture_output=True, text=True, cwd=gone.home)
+        check("%s: a missing custom folder with Codex memory: offer shown, command exits 0" % agent,
+              MARK in ctx and cmd and p.returncode == 0, (ctx, p.returncode, p.stdout, p.stderr))
+    # D2: empty custom folder while the default Claude store has content: silent, never "empty"
+    d2 = custom_box("cust-d2", None)
+    os.makedirs(d2.custom)
+    w(os.path.join(d2.pold_claude, "RESUME.md"), "# RESUME\n\n- default claude line\n")
+    check("empty custom store plus a default Claude store with content: silent (both agents)",
+          all(silent(d2, a) for a in AGENTS))
+    # both custom and default hold content: silent
+    d3 = custom_box("cust-d3", "# RESUME\n\n- custom line\n")
+    w(os.path.join(d3.pold_claude, "RESUME.md"), "# RESUME\n\n- default claude line\n")
+    check("custom and default Claude stores both with content: silent (both agents)",
+          all(silent(d3, a) for a in AGENTS))
+    # `store` names the default Claude folder itself: ONE old store, so the offer stays
+    same = custom_box("cust-same", None)
+    os.makedirs(same.pold_claude)
+    w(same.cfg, open(same.cfg).read().replace(same.custom, same.pold_claude))
+    same.custom = same.pold_claude
+    w(os.path.join(same.pold_claude, "RESUME.md"), "# RESUME\n\n- default claude line\n")
+    check("`store` set to the default Claude folder with content: offered (both agents)",
+          all(shown(same, a) for a in AGENTS))
+    # an earlier custom store the ledger recorded still has content, then `store` moves: silent
+    moved = custom_box("cust-moved", "# RESUME\n\n- first custom line\n")
+    check("control: the first custom store is offered", shown(moved, "claude"))
+    second = os.path.join(tmp, "cust-moved-second")
+    w(os.path.join(second, "RESUME.md"), "# RESUME\n\n- second custom line\n")
+    w(moved.cfg, open(moved.cfg).read().replace(moved.custom, second))
+    check("a recorded earlier custom store with content, then `store` moves: silent (both agents)",
+          all(silent(moved, a) for a in AGENTS))
+    check("everything written sits under the sandbox",
+          all(x.under(tg.snap(x.home).keys()) for x in (b, snug, roomy, empty, gone, d2, d3, same, moved)))
 
 
 def test_offer_single_agent(tmp):
