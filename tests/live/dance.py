@@ -31,6 +31,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__
 if os.path.join(REPO, "bin") not in sys.path:
     sys.path.append(os.path.join(REPO, "bin"))
 import notes_config  # noqa: E402  (the module the tools resolve their state paths with)
+import hook_registration  # noqa: E402  (the nightly hook check's own ack store and key)
 import rules_block  # noqa: E402  (renders {SESSION_BUS} in the snippets, as install does)
 
 
@@ -280,6 +281,21 @@ def patch_consent_hook(settings_path, launcher):
     return n[0]
 
 
+def ack_consent_hook(cfg, root, kind):
+    """The dance swaps the real consent hook for a sandbox wrapper on purpose, so the nightly hook check would
+    flag it as unregistered. Acknowledge exactly that one substitution for agent `kind`, through
+    hook_registration's own ack file in the SANDBOX's shared state dir (refused if it is outside `root`)."""
+    path = hook_registration.ack_path(cfg)
+    if not os.path.realpath(path).startswith(os.path.realpath(root) + os.sep):
+        raise sl.Abort("refusing to write a hook ack outside the sandbox: %s" % path)
+    acks, problem = hook_registration.load_acks(path)
+    if problem:
+        raise sl.Abort("cannot read the sandbox hook acks %s: %s" % (path, problem))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    acks.add(hook_registration._key(kind, "UserPromptSubmit", "merge_consent.py"))
+    hook_registration.save_acks(path, acks)
+
+
 def timeline_lines(msgs, width=86):
     """One line per bus message: time, route, text. Pure, so the replay is checkable offline."""
     out = []
@@ -459,8 +475,11 @@ class Dance(sl.Live):
         write_launcher(hook, HOOK_LAUNCH, hook=os.path.join(self.repo, "hooks", "merge_consent.py"), grants=self.grants)
         if not patch_consent_hook(os.path.join(self.claude_dir, "settings.json"), hook):
             raise sl.Abort("the sandbox Claude settings carry no merge_consent hook to point at the sandbox grants")
+        ack_cfg = {"paths": self.cfg_paths()}
+        ack_consent_hook(ack_cfg, self.root, "claude")
         if not patch_consent_hook(os.path.join(self.codex_dir, "hooks.json"), hook):
             raise sl.Abort("the sandbox Codex hooks.json carries no merge_consent hook to point at the sandbox grants")
+        ack_consent_hook(ack_cfg, self.root, "codex")
         wt = os.path.join(self.bin, "wt")
         if os.path.lexists(wt):
             os.remove(wt)
@@ -1281,6 +1300,37 @@ def offline_checks(check):
         with open(sp, "w") as fh:
             json.dump({"hooks": {}}, fh)
         check("dance: negative control, no consent hook patches nothing", patch_consent_hook(sp, "/sb/c.py") == 0)
+        # the nightly hook check stays quiet about the swapped consent hook, and only about it
+        sb_claude, sb_codex, sb_state = (os.path.join(tmp, d) for d in ("sbc", "sbx", "sbstate"))
+        os.makedirs(sb_claude)
+        os.makedirs(sb_codex)
+        sb_cfg = {"paths": {"claude_home": sb_claude, "shared_state_dir": sb_state}, "agent": {"codex_home": sb_codex}}
+        with open(os.path.join(sb_claude, "settings.json"), "w") as fh:
+            json.dump({"hooks": {"UserPromptSubmit": [{"hooks": [
+                {"type": "command", "command": "python3 /x/hooks/session_bus_hook.py"},
+                {"type": "command", "command": "python3 /x/hooks/merge_consent.py"}]}]}}, fh)
+        with open(os.path.join(sb_codex, "hooks.json"), "w") as fh:
+            json.dump({"hooks": {"UserPromptSubmit": [{"hooks": [
+                {"type": "command", "command": "SESSION_NOTES_AGENT=codex '/h/.local/bin/session-notes' hook time_sense"},
+                {"type": "command", "command": "SESSION_NOTES_AGENT=codex '/h/.local/bin/session-notes' hook merge_consent"}]}]}}, fh)
+
+        def consent_lines(kind):
+            return [x for x in hook_registration.check_kind(kind, sb_cfg) if "merge_consent" in x]
+        patched = {k: patch_consent_hook(os.path.join(d, f), "/sb/consent_hook.py")
+                   for k, d, f in (("claude", sb_claude, "settings.json"), ("codex", sb_codex, "hooks.json"))}
+        check("dance: negative control, nothing acked yet, the swapped consent hook is flagged for both agents",
+              patched == {"claude": 1, "codex": 1} and consent_lines("claude") and consent_lines("codex")
+              and not os.path.exists(hook_registration.ack_path(sb_cfg)), str(consent_lines("claude")))
+        ack_consent_hook(sb_cfg, tmp, "claude")
+        ack_consent_hook(sb_cfg, tmp, "codex")
+        check("dance: acking the patched consent hook silences its finding for both agents",
+              not consent_lines("claude") and not consent_lines("codex"), str(consent_lines("claude") + consent_lines("codex")))
+        try:
+            ack_consent_hook({"paths": {"shared_state_dir": "/nonexistent-outside-sandbox"}}, tmp, "claude")
+            outside = False
+        except sl.Abort:
+            outside = not os.path.exists("/nonexistent-outside-sandbox")
+        check("dance: an ack path outside the sandbox is refused and nothing is written", outside)
         # the real hook through the launcher: a typed `merge #7` lands in the sandbox grants file
         env = sl.git_env(os.path.join(tmp, "home"))
         os.makedirs(env["HOME"])
