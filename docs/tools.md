@@ -997,7 +997,7 @@ selftest keys (never your own login). It needs both CLIs; `--scenario` requires 
    are hashed, then a visible pane runs `sh install.sh --uninstall --all --yes --bin-dir <sandbox bin>` and
    `sh install.sh --uninstall --codex --yes --bin-dir <sandbox bin>` (one per agent, in the installs' order; the
    shared links and jobs go with the second). The scene passes only when both exit codes are 0, every link the installs made is gone, no hook entry of the checkout is left in `hooks.json`, the launcher
-   and the marked blocks and `@import` lines are gone, both memory stores and the state home hash byte for byte as
+   and the marked blocks and `@import` lines are gone, the memory stores (scene 7's shared store included) and the state home hash byte for byte as
    before, and the stubbed `launchctl` was called only with `bootout`. Then the normal teardown (`--keep` keeps the sandbox).
 
 The consent hook (the Claude `settings.json` and the Codex `hooks.json` entries) and `wt` keep their grants and

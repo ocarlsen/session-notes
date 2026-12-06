@@ -855,7 +855,8 @@ class Dance(sl.Live):
             if st != PASS:
                 return st, detail, ev
             if self.ephemeral:  # end this handoff's sessions (as the proof film's per-row step does): a live
-                self.kill_ephemeral()  # writer could still hold the store's reflect lock when the other agent commits
+                self.hold(sl.RESULT_HOLD)  # writer could still hold the store's reflect lock when the other agent
+                self.kill_ephemeral()      # commits; first hold, so the reader's answer stays on screen
         out = os.path.join(self.logs, "nightly.txt")
         self.show_command("claude", "nightly", "python3 %s > %s 2>&1; echo \"nightly_check exit code: $?\"" % (
             shlex.quote(os.path.join(self.repo, "bin", "nightly_check.py")), shlex.quote(out)))
@@ -892,7 +893,7 @@ class Dance(sl.Live):
     def uninstall_state(self):
         """What the uninstall is judged on, read from the sandbox: the links install made, the launcher,
         the hook entries that run this checkout, the marked blocks and @import lines, and one digest of
-        both memory stores and the state home (the user's data, never touched)."""
+        the memory stores (scene 7's shared store included) and the state home (the user's data, never touched)."""
         sys.path.insert(0, os.path.join(self.repo, "bin"))
         try:
             import codex_hooks
@@ -936,7 +937,7 @@ class Dance(sl.Live):
     def scene_uninstall(self):
         """What a user runs to take it all back, on screen: one uninstall per agent, as install ran one per agent. Then, in Python:
         every link install made is gone, so are the hook entries, the launcher and the marked blocks, and
-        both memory stores and the state home are byte for byte what they were just before."""
+        the memory stores (scene 7's shared store included) and the state home are byte for byte what they were just before."""
         for p in (self.repo, self.bin, self.home, self.claude_dir, self.codex_dir):
             if not os.path.realpath(p).startswith(self.root + os.sep):
                 raise sl.Abort("refusing to uninstall: %s is outside the sandbox" % p)
@@ -990,7 +991,8 @@ class Dance(sl.Live):
         if bad:
             return FAIL, "; ".join(bad), cmds[0][0]
         return PASS, ("one uninstall per agent removed %d links, the launcher, the hook entries and the marked blocks; "
-                      "both memory stores and the state home are byte for byte as before" % len(before["links"])), None
+                      "the memory stores (the shared one included) and the state home are byte for byte as before"
+                      % len(before["links"])), None
 
 
 # ---------------------------------------------------------------------------- offline checks
@@ -1123,6 +1125,17 @@ def offline_checks(check):
                   uninstall_problems(full, empty, ["bootout gui/501/x"]) == [] and empty["data"] == full["data"], str(empty))
             check("dance: NEGATIVE control, an install that made nothing is reported (the check cannot pass vacuously)",
                   any("nothing to take back" in b for b in uninstall_problems(empty, empty, [])))
+            probe = os.path.join(d.root, "shared-store-probe")  # scene 7's shared store sits outside both store_dirs
+            os.makedirs(probe)
+            with open(os.path.join(probe, "RESUME.md"), "w") as fh:
+                fh.write("# RESUME\n")
+            d.shared = {"store": probe}
+            before_edit = d.uninstall_state()["data"]
+            with open(os.path.join(probe, "RESUME.md"), "a") as fh:
+                fh.write("- changed\n")
+            check("dance: the uninstall digest covers scene 7's shared store (a change there is seen)",
+                  d.uninstall_state()["data"] != before_edit)
+            d.shared = None
             for what, mut in (("a link left", {"links": made[:1]}), ("the launcher left", {"launcher": True}),
                               ("a hook entry left", {"hooks": 2}), ("a marked block left", {"blocks": 1}),
                               ("a store changed", {"data": "x"})):
@@ -1479,8 +1492,9 @@ def memory_offline_checks(check, ns):
             return subprocess.CompletedProcess([], 0, "", "")
         m.turn = turn
         m.show_command = lambda *a, **k: None  # the nightly pane: the record below stands in for its output
-        m.kills = []
+        m.kills, m.holds = [], []
         m.kill_ephemeral = lambda: (m.kills.append(sorted(m.ephemeral)), setattr(m, "ephemeral", []))
+        m.hold = lambda base: m.holds.append((base, len(m.kills)))  # (hold, kills done before it): no real sleep
 
     def nightly_record(m, rc=0):
         path = m.state_paths()[1]
@@ -1518,6 +1532,8 @@ def memory_offline_checks(check, ns):
               and not m.marker_files(sh["old_codex"], sh["m_cx"]) and not m.marker_files(sh["old_claude"], sh["m_xc"]), str((st, det)))
         check("dance memory: the first handoff's sessions end before the second handoff starts (no live writer "
               "holding the store's lock)", m.kills[:1] == [["shcxcl"]], str(m.kills))
+        check("dance memory: each handoff holds the reader's answer on screen before its sessions end",
+              (sl.RESULT_HOLD, 0) in m.holds and (sl.RESULT_HOLD, 1) in m.holds, str(m.holds))
         nightly_record(m, rc=1)
         st, det, _ = m.scene_memory()
         check("dance memory: NEGATIVE control, a nightly_check that exits non-zero FAILs the scene",
@@ -1548,13 +1564,16 @@ def memory_offline_checks(check, ns):
               st == sl.FAIL and "also sits in a private store" in det, str((st, det)))
     finally:
         shutil.rmtree(m.root, ignore_errors=True)
-    m, other = Dance(ns), Dance(argparse_ns(ns, feature={"mail"}))
+    m = Dance(ns)
     try:
-        check("dance memory: with the memory scene not selected, no shared scope is seeded",
-              not other.shared_wanted() and m.shared_wanted())
+        other = Dance(argparse_ns(ns, feature={"mail"}))
+        try:
+            check("dance memory: with the memory scene not selected, no shared scope is seeded",
+                  not other.shared_wanted() and m.shared_wanted())
+        finally:
+            shutil.rmtree(other.root, ignore_errors=True)
     finally:
         shutil.rmtree(m.root, ignore_errors=True)
-        shutil.rmtree(other.root, ignore_errors=True)
 
 
 def argparse_ns(ns, **kw):
