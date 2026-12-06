@@ -47,15 +47,17 @@ import launch_agents  # noqa: E402
 import notes_config  # noqa: E402
 import rules_block  # noqa: E402
 import setup_claude  # noqa: E402
+import setup_claude  # noqa: E402
 import state_home  # noqa: E402
 
 # What install.sh links into --bin-dir (its TOOLS_ALL); tests/test_uninstall.py checks the two agree.
 TOOLS_ALL = ("handoff_session", "session_peers", "bcast", "wt", "session_bus", "bus_nudge", "reflect_lock",
              "append_memory_index", "memory_index_lint", "boot_budget", "memory_hygiene_canary",
              "nightly_check", "launch_agents", "notes_config")
-# The hook scripts install.sh registers in Claude's settings.json (plus `bin/live.py hook`).
-CLAUDE_HOOKS = ("session_pane_registry", "session_bus_hook", "merge_consent", "launch_warning", "time_sense",
-                "em_dash_guard", "checkout_guard", "resume_size_guard")
+# The hook scripts install.sh registers in Claude's settings.json (plus `bin/live.py hook`): derived from
+# setup_claude.CLAUDE_HOOKS, the one table install.sh builds its hooks block from.
+CLAUDE_HOOKS = tuple(sorted({os.path.basename(path)[:-3] for _e, _m, path, _o in setup_claude.CLAUDE_HOOKS
+                             if path.startswith("hooks/") and path.endswith(".py")}))
 CODEX_COMMENT = "# session-notes: the skills find the tools through these, and $reflect may write its state."
 DEFAULTS_COMMENT = "# session-notes defaults (change freely)"
 SHELL_TABLE = "[shell_environment_policy]"

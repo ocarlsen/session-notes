@@ -30,6 +30,59 @@ import tempfile
 
 BACKUP = ".bak-session-notes"
 
+# The Claude hooks install.sh registers: ONE table. install.sh builds HOOKS_JSON from it
+# (`hooks-json`) and nightly_check's hook_registration check reads it, so the two cannot drift.
+# (event, matcher or None, command tail under the checkout, optional). optional = install adds
+# it only with --all, so a missing one is never a finding.
+CLAUDE_HOOKS = (
+    ("SessionStart", None, "hooks/session_pane_registry.py", False),
+    ("SessionStart", None, "bin/live.py hook", False),
+    ("SessionStart", "startup|resume", "hooks/launch_warning.py", False),
+    ("UserPromptSubmit", None, "hooks/session_pane_registry.py", False),
+    ("UserPromptSubmit", None, "hooks/session_bus_hook.py", False),
+    ("UserPromptSubmit", None, "hooks/merge_consent.py", False),
+    ("UserPromptSubmit", None, "hooks/time_sense.py", True),
+    ("Stop", None, "hooks/session_pane_registry.py", False),
+    ("Stop", None, "hooks/session_bus_hook.py", False),
+    ("Notification", "idle_prompt", "hooks/session_pane_registry.py", False),
+    ("PreToolUse", "Edit|Write|MultiEdit|NotebookEdit|Bash", "hooks/checkout_guard.py", False),
+    ("PreToolUse", "Edit|Write|MultiEdit|Bash", "hooks/resume_size_guard.py", False),
+    ("PostToolUse", "Write|Edit", "hooks/em_dash_guard.py", True),
+)
+
+
+def script_basename(command):
+    """The script a hook command runs: the first word ending .py or .sh, as a basename."""
+    for w in str(command).split():
+        if w.endswith((".py", ".sh")):
+            return os.path.basename(w)
+    return None
+
+
+def expected_claude_hooks(optional=False):
+    """[(event, script basename)] every install registers (plus the --all-only ones when
+    optional). One entry per distinct pair."""
+    out = []
+    for event, _m, path, opt in CLAUDE_HOOKS:
+        pair = (event, script_basename(path))
+        if (optional or not opt) and pair not in out:
+            out.append(pair)
+    return out
+
+
+def hooks_json(shown, include_all=False):
+    """The HOOKS_JSON text install.sh passes on, in the layout it always had: one compact entry
+    per line under each event. `shown` is the checkout path as written into commands."""
+    events = {}
+    for event, matcher, path, opt in CLAUDE_HOOKS:
+        if opt and not include_all:
+            continue
+        hook = {"type": "command", "command": "python3 %s/%s" % (shown, path)}
+        entry = {"matcher": matcher, "hooks": [hook]} if matcher else {"hooks": [hook]}
+        events.setdefault(event, []).append("    " + json.dumps(entry))
+    return "{\n" + ",\n".join('  "%s": [\n%s\n  ]' % (e, ",\n".join(v))
+                              for e, v in events.items()) + "\n}"
+
 
 def tilde(path):
     home = os.path.expanduser("~")
@@ -391,11 +444,17 @@ def main(argv=None):
     h.add_argument("--json", required=True)
     h.add_argument("--env", action="append", metavar="KEY=VALUE")
     h.add_argument("--yes", action="store_true")
+    j = sub.add_parser("hooks-json", help="print the hooks block install.sh registers")
+    j.add_argument("--shown", required=True)
+    j.add_argument("--all", action="store_true")
     c = sub.add_parser("claude-md")
     c.add_argument("--file", required=True)
     c.add_argument("--snippet", required=True)
     c.add_argument("--yes", action="store_true")
     args = ap.parse_args(argv)
+    if args.cmd == "hooks-json":
+        print(hooks_json(args.shown, args.all))
+        return 0
     return cmd_hooks(args) if args.cmd == "hooks" else cmd_claude_md(args)
 
 

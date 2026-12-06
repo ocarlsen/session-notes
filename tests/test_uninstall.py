@@ -430,9 +430,14 @@ def main():
     base = re.search(r'^TOOLS="([^"]*)"', src, re.M).group(1)
     allt = re.search(r'^TOOLS_ALL="(.*?)"', src, re.M | re.S).group(1).replace("\\\n", " ").replace("$TOOLS", base)
     check("uninstall.TOOLS_ALL is install.sh's TOOLS_ALL", tuple(allt.split()) == uninstall.TOOLS_ALL, allt)
-    hooks = set(re.findall(r"hooks/([a-z_]+)\.py", src))
-    check("uninstall.CLAUDE_HOOKS is every hook script install.sh registers for Claude",
-          hooks == set(uninstall.CLAUDE_HOOKS), str(hooks ^ set(uninstall.CLAUDE_HOOKS)))
+    import setup_claude
+    check("uninstall.CLAUDE_HOOKS comes from setup_claude.CLAUDE_HOOKS (every hooks/ script in it)",
+          set(uninstall.CLAUDE_HOOKS) == {os.path.basename(p)[:-3] for _e, _m, p, _o in setup_claude.CLAUDE_HOOKS
+                                          if p.startswith("hooks/")} and len(uninstall.CLAUDE_HOOKS) >= 8,
+          str(uninstall.CLAUDE_HOOKS))
+    check("install.sh builds its hooks from the table: a `setup_claude.py hooks-json` call, no literal hook command",
+          "setup_claude.py\" hooks-json" in src and not re.search(r"hooks/[a-z_]+\.py", src),
+          str(re.findall(r"hooks/[a-z_]+\.py", src)))
     check("--help lists --uninstall", "--uninstall" in subprocess.run(["sh", os.path.join(ROOT, "install.sh"), "--help"],
           capture_output=True, text=True, timeout=30).stdout)
 
