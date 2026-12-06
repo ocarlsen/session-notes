@@ -3487,7 +3487,7 @@ class Live:
                 raise ValueError("settings-line printed no autoMemoryDirectory or @import line")
             self.shared_write(os.path.join(sh["root"], ".claude", "settings.local.json"), "{\n  %s\n}\n" % auto)
             self.shared_write(os.path.join(sh["root"], "CLAUDE.md"), "# Shared scope\n\n%s\n" % imp)
-            os.makedirs(sh["store"], exist_ok=True)  # as after `shared_store.py migrate`: an index and a RESUME
+            # as after `shared_store.py migrate`: an index and a RESUME (shared_write checks the sandbox, then makes the dir)
             self.shared_write(os.path.join(sh["store"], "MEMORY.md"), "# Memory Index\n")
             self.shared_write(os.path.join(sh["store"], "RESUME.md"), "# RESUME\n")
             cj = os.path.join(self.claude_dir, ".claude.json")

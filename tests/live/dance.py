@@ -402,16 +402,6 @@ class Dance(sl.Live):
             shutil.rmtree(d, ignore_errors=True)
         return False
 
-    @staticmethod
-    def store_has(store, tok):
-        for f in glob.glob(os.path.join(store, "**", "*"), recursive=True):
-            try:
-                if os.path.isfile(f) and tok in open(f, encoding="utf-8", errors="replace").read():
-                    return True
-            except OSError:
-                pass
-        return False
-
     def bus_find(self, frm, to, needle):
         for m in self.bus_msgs():
             if m.get("from") == frm and m.get("to") == to and needle in str(m.get("body", "")):
@@ -864,6 +854,8 @@ class Dance(sl.Live):
             st, detail, ev = row()
             if st != PASS:
                 return st, detail, ev
+            if self.ephemeral:  # end this handoff's sessions (as the proof film's per-row step does): a live
+                self.kill_ephemeral()  # writer could still hold the store's reflect lock when the other agent commits
         out = os.path.join(self.logs, "nightly.txt")
         self.show_command("claude", "nightly", "python3 %s > %s 2>&1; echo \"nightly_check exit code: $?\"" % (
             shlex.quote(os.path.join(self.repo, "bin", "nightly_check.py")), shlex.quote(out)))
@@ -929,6 +921,8 @@ class Dance(sl.Live):
             if path.endswith("CLAUDE.md"):  # an @import of this checkout's rules is install's, the store line is the user's
                 blocks += sum(1 for ln in text.splitlines() if ln.startswith("@") and self.repo in os.path.expanduser(ln[1:].strip()))
         data = [self.cfg_paths()["state_home"]] + list(self.store_dirs())
+        if self.shared and self.shared.get("store"):  # scene 7's shared store, outside both of those
+            data.append(self.shared["store"])
         return {"links": links, "launcher": os.path.lexists(launcher), "hooks": hooks, "blocks": blocks,
                 "data": tree_digest(data)}
 
@@ -1468,6 +1462,7 @@ def memory_offline_checks(check, ns):
                                              "arguments": json.dumps({"command": ["python3", "/r/bin/codex_save.py", "commit"]})}) + "\n")
                         fh.write(json.dumps({"type": "function_call_output", "call_id": "c1",
                                              "output": "codex_save: released the reflect lock"}) + "\n")
+                m.ephemeral.append(name)  # a real turn leaves its session up until the step ends
                 return subprocess.CompletedProcess([], 0, "saved", "")
             held = ""
             if not silent_reader:
@@ -1484,6 +1479,8 @@ def memory_offline_checks(check, ns):
             return subprocess.CompletedProcess([], 0, "", "")
         m.turn = turn
         m.show_command = lambda *a, **k: None  # the nightly pane: the record below stands in for its output
+        m.kills = []
+        m.kill_ephemeral = lambda: (m.kills.append(sorted(m.ephemeral)), setattr(m, "ephemeral", []))
 
     def nightly_record(m, rc=0):
         path = m.state_paths()[1]
@@ -1501,13 +1498,17 @@ def memory_offline_checks(check, ns):
               and Dance.seed_shared is sl.Live.seed_shared and Dance.row_shared_cx is sl.Live.row_shared_cx, str(sh))
         check("dance memory: every path written for the shared scope sits under the sandbox root",
               sh and all(os.path.realpath(w).startswith(m.root + os.sep) for w in sh["written"]), str(sh and sh["written"]))
+        outside = tempfile.mkdtemp()  # outside the sandbox root, and never the real home
         try:
-            m.shared_write(os.path.join(m.real_home, "sn-should-never-exist"), "x")
-            refused = False
-        except ValueError:
-            refused = True
-        check("dance memory: NEGATIVE control, a shared-scope write outside the sandbox is refused",
-              refused and not os.path.exists(os.path.join(m.real_home, "sn-should-never-exist")))
+            try:
+                m.shared_write(os.path.join(outside, "sn-should-never-exist"), "x")
+                refused = False
+            except ValueError:
+                refused = True
+            check("dance memory: NEGATIVE control, a shared-scope write outside the sandbox is refused",
+                  refused and not os.path.exists(os.path.join(outside, "sn-should-never-exist")))
+        finally:
+            shutil.rmtree(outside, ignore_errors=True)
         fake_agents(m)
         nightly_record(m)
         st, det, _ = m.scene_memory()
@@ -1515,6 +1516,8 @@ def memory_offline_checks(check, ns):
               st == sl.PASS and "one shared store" in det
               and len(m.marker_files(sh["store"], sh["m_cx"])) == 1 and len(m.marker_files(sh["store"], sh["m_xc"])) == 1
               and not m.marker_files(sh["old_codex"], sh["m_cx"]) and not m.marker_files(sh["old_claude"], sh["m_xc"]), str((st, det)))
+        check("dance memory: the first handoff's sessions end before the second handoff starts (no live writer "
+              "holding the store's lock)", m.kills[:1] == [["shcxcl"]], str(m.kills))
         nightly_record(m, rc=1)
         st, det, _ = m.scene_memory()
         check("dance memory: NEGATIVE control, a nightly_check that exits non-zero FAILs the scene",
@@ -1545,12 +1548,13 @@ def memory_offline_checks(check, ns):
               st == sl.FAIL and "also sits in a private store" in det, str((st, det)))
     finally:
         shutil.rmtree(m.root, ignore_errors=True)
-    m = Dance(ns)
+    m, other = Dance(ns), Dance(argparse_ns(ns, feature={"mail"}))
     try:
         check("dance memory: with the memory scene not selected, no shared scope is seeded",
-              not Dance(argparse_ns(ns, feature={"mail"})).shared_wanted() and m.shared_wanted())
+              not other.shared_wanted() and m.shared_wanted())
     finally:
         shutil.rmtree(m.root, ignore_errors=True)
+        shutil.rmtree(other.root, ignore_errors=True)
 
 
 def argparse_ns(ns, **kw):
