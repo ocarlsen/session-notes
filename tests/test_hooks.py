@@ -20,6 +20,8 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HOOKS = os.path.join(ROOT, "hooks")
 EM = chr(0x2014)
+sys.path.insert(0, os.path.join(ROOT, "bin"))
+import notes_config  # noqa: E402
 
 
 def run_hook(name, payload, home, extra_env=None):
@@ -153,7 +155,8 @@ def main():
                 ctx = ""
             check("codex_session_start %s: injects RESUME" % source, "synthetic resume line" in ctx,
                   r.stdout[:200])
-            check("codex_session_start %s: under the 12000-char cap" % source, len(ctx) <= 12000)
+            check("codex_session_start %s: under the default boot cap" % source,
+                  len(ctx) <= notes_config.DEFAULTS["agent"]["codex_boot_bytes"])
         r, el = run_hook("codex_session_start.py", "not json at all", home)
         well_formed("codex_session_start bad payload", r, el)
         check("codex_session_start: no writes under ~/.claude",

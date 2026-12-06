@@ -375,7 +375,13 @@ entries of your environment file added at the end of its `## Environment Profile
   would have had. Only a RESUME with nothing of its body left falls back to
   the naming line. The install registers a limit derived from that cap
   (tokens = ceil(characters / 3), so 8,000 tokens at the default); change
-  `codex_boot_bytes` and re-run `install.sh --codex` to update it. After the memory files it adds the live-context block (`bin/live.py`, what
+  `codex_boot_bytes` and re-run `install.sh --codex` to update it. The default rose
+  from 12,000 to 24,000: an install made earlier still registers 4,000 tokens, so until
+  you re-run `install.sh --codex` the hook caps itself at the smaller of the configured
+  cap and the registered limit times 3 (read from `<codex_home>/hooks.json`; the
+  configured cap when that file or our entry is unreadable), and
+  `boot_budget.py --agent codex check` (and the nightly check) prints one `CODEX HOOKS`
+  line saying so. After the memory files it adds the live-context block (`bin/live.py`, what
   other sessions just did) from whatever is left of that cap. With an empty store
   and no live entries the hook prints nothing. The live file sits outside both agent homes
   (`~/.local/state/session-notes/live/` by default), so Codex never reads or writes `~/.claude`.

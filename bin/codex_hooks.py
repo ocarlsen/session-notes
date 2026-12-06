@@ -116,6 +116,34 @@ def global_handler_registered(codex_home):
     return False
 
 
+def _is_hook(cmd, name):
+    """True when an owned command runs hook `name` (launcher form, or the old `.../hooks/<name>.py`)."""
+    toks = _split(cmd)[1:]
+    lh = _launcher_hook(toks)
+    if lh:
+        return lh[1] == name
+    return any(os.path.basename(t) == name + ".py" for t in toks)
+
+
+def project_handler_limit(codex_home):
+    """The additionalContextLimit (tokens) registered in <codex_home>/hooks.json for OUR project
+    SessionStart handler (`hook codex_session_start`, identified by owned()), or None when
+    hooks.json is missing, unreadable, malformed, or has no such entry with a positive integer
+    limit. Never raises."""
+    try:
+        with open(os.path.join(codex_home, "hooks.json"), encoding="utf-8") as fh:
+            data = json.load(fh)
+        for g in (data.get("hooks") or {}).get("SessionStart") or []:
+            for h in g.get("hooks") or []:
+                if owned(h) and _is_hook(h["command"], "codex_session_start"):
+                    lim = h.get("additionalContextLimit")
+                    if isinstance(lim, int) and not isinstance(lim, bool) and lim > 0:
+                        return lim
+    except Exception:  # noqa: BLE001 - a bad or absent hooks.json means "unknown", never a crash
+        return None
+    return None
+
+
 def global_handler_advice(codex_home):
     """One line on the second handler's state for a SHARED global store, or "" when it is fine
     (or no Codex is installed). The one text the plan, enable-global and boot_budget all print."""
@@ -151,7 +179,7 @@ def desired(launcher, boot_bytes=None):
              "hooks": [h("codex_session_start.py", statusMessage="Loading session notes",
                          timeout=10, additionalContextLimit=context_tokens(boot_bytes))]},
             # the shared GLOBAL store, a second handler with its own explicit limit (silent while
-            # [global] shared is off, so hooks.json does not depend on the config)
+            # [global] shared is off; its limit is a constant, not derived from the config)
             {"matcher": "startup|resume|compact",
              "hooks": [h("codex_global_start.py", statusMessage="Loading global memory", timeout=10,
                          additionalContextLimit=GLOBAL_CONTEXT_TOKENS)]},
@@ -529,7 +557,11 @@ def main(argv=None):
     p.add_argument("--repo", required=True)
     a = ap.parse_args(argv)
     if a.cmd == "show":
-        sys.stdout.write(render({"hooks": desired(os.path.abspath(a.launcher or default_launcher()))}))
+        try:
+            sys.stdout.write(render({"hooks": desired(os.path.abspath(a.launcher or default_launcher()))}))
+        except notes_config.ConfigError as e:
+            print("codex_hooks: the session-notes config is not usable (%s)" % e, file=sys.stderr)
+            return 1
         return 0
     repo = os.path.abspath(a.repo)
     problem = worktree_problem(repo)
@@ -554,6 +586,10 @@ def main(argv=None):
     launcher = os.path.abspath(a.launcher or default_launcher())
     try:
         changed, diff = refresh(a.file, launcher, dry_run=a.dry_run)
+    except notes_config.ConfigError as e:
+        print("codex_hooks: the session-notes config is not usable (%s); %s left untouched" % (e, a.file),
+              file=sys.stderr)
+        return 1
     except (ValueError, json.JSONDecodeError) as e:
         print("codex_hooks: %s is not usable (%s); left untouched" % (a.file, e), file=sys.stderr)
         return 1
@@ -578,6 +614,10 @@ def selftest():
         if not cond:
             fails.append(name)
 
+    # Nothing below may read the caller's own config: every default-derived value is the default.
+    _empty_cfg = os.path.join(tempfile.mkdtemp(prefix="codex-hooks-selftest-"), "config.toml")
+    open(_empty_cfg, "w").close()
+    os.environ["SESSION_NOTES_CONFIG"] = _empty_cfg
     launcher = "/opt/bin/session-notes"
     pre = PREFIX + " "
     oldpre = pre + "python3 "
@@ -1171,6 +1211,37 @@ def selftest():
         check("unmerge: a launcher that is gone cannot prove the entry is ours", removed3 == [] and len(left3) == 1)
         check("unmerge: a hooks object that holds only our entries is dropped",
               "hooks" not in unmerge(merge({}, la), repo_a)[0])
+        # project_handler_limit: reads OUR entry only, never raises
+        ch = os.path.join(tmp, "limit-home")
+        os.makedirs(ch)
+        hj = os.path.join(ch, "hooks.json")
+        check("limit: no hooks.json is None", project_handler_limit(ch) is None)
+        with open(hj, "w") as fh:
+            fh.write(render({"hooks": desired(launcher, 12000)}))
+        check("limit: our entry's registered limit is read", project_handler_limit(ch) == 4000)
+        with open(hj, "w") as fh:
+            fh.write(render({"hooks": {"SessionStart": [{"hooks": [
+                {"type": "command", "command": "/usr/bin/other codex_session_start", "additionalContextLimit": 7}]}]}}))
+        check("limit: a foreign handler is not ours (None)", project_handler_limit(ch) is None)
+        for junk in ("not json", "[]", '{"hooks": 3}', '{"hooks": {"SessionStart": [3]}}'):
+            with open(hj, "w") as fh:
+                fh.write(junk)
+            check("limit: unreadable hooks.json %r is None, no crash" % junk, project_handler_limit(ch) is None)
+        # F3: a bad config is reported as a config error, and `show` does not traceback
+        badcfg = os.path.join(tmp, "bad.toml")
+        with open(badcfg, "w") as fh:
+            fh.write("[agent]\ncodex_boot_bytes = 0\n")
+        benv = dict(clean_env, SESSION_NOTES_CONFIG=badcfg)
+        r = sh([sys.executable, os.path.abspath(__file__), "show", "--launcher", launcher], env=benv)
+        check("show with a bad config: one config error line, no traceback, rc 1",
+              r.returncode == 1 and "Traceback" not in r.stderr and "config is not usable" in r.stderr
+              and "codex_boot_bytes" in r.stderr)
+        mrepo = os.path.join(tmp, "mrepo")
+        os.makedirs(mrepo)
+        r = sh([sys.executable, os.path.abspath(__file__), "merge", "--repo", mrepo, "--file",
+                os.path.join(tmp, "bad-hooks.json"), "--launcher", launcher], env=benv)
+        check("merge with a bad config: names the config, not hooks.json",
+              r.returncode == 1 and "config is not usable" in r.stderr and "hooks.json is not usable" not in r.stderr)
     print("%d failed" % len(fails) if fails else "all ok")
     return 1 if fails else 0
 

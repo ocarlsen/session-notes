@@ -1003,6 +1003,24 @@ def codex_report_mode():
     return 0
 
 
+def registered_limit_findings():
+    """One line when Codex's registered additionalContextLimit for the project SessionStart
+    handler is below what the configured agent.codex_boot_bytes needs (an install made before the
+    default rose): the hook then caps itself at the smaller limit. [] when it matches, or when
+    hooks.json or our entry is not readable (nothing to compare)."""
+    cfg = _cfg()
+    ch = _codex_hooks()
+    reg = ch.project_handler_limit(cfg["agent"]["codex_home"])
+    want = ch.context_tokens(cfg["agent"]["codex_boot_bytes"])
+    if reg is None or reg >= want:
+        return []
+    return [f"CODEX HOOKS: the SessionStart handler is registered with additionalContextLimit {reg:,} "
+            f"tokens in {_display(os.path.join(cfg['agent']['codex_home'], 'hooks.json'))}, below the "
+            f"{want:,} that agent.codex_boot_bytes {cfg['agent']['codex_boot_bytes']:,} needs, so the "
+            f"hook loads at most {reg * ch.BYTES_PER_TOKEN:,} chars. Run `sh install.sh --codex` from "
+            f"the main checkout to update it"]
+
+
 def codex_check_mode():
     blind_reset()
     reports = codex_boot_report()
@@ -1010,6 +1028,7 @@ def codex_check_mode():
     violations.extend(unmigrated_findings())
     violations.extend(late_write_findings())
     violations.extend(global_common_findings())
+    violations.extend(registered_limit_findings())
     violations.extend(blind_lines())
     warnings = codex_warnings(reports)
     for w in warnings:
@@ -1296,6 +1315,24 @@ def selftest_codex(check):
         _write(Path(gstore) / "MEMORY.md", "# Memory Index\n\n- [x](x.md) - x\n")
         rc, out = run("--agent", "codex", "check")
         check(rc == 0 and out == "", "small RESUME: silent again, exit 0")
+        # a registered additionalContextLimit below what the configured cap needs is a finding
+        ch_ = _codex_hooks()
+        hjson = os.path.join(codex_home, "hooks.json")
+        for lim_bytes, junk, expect in ((12000, None, True), (24000, None, False), (None, "{ nope", False)):
+            write_cfg(boot_bytes=24000)
+            with open(hjson, "w") as fh:
+                fh.write(junk if junk is not None else
+                         ch_.render({"hooks": ch_.desired("/x/session-notes", lim_bytes)}))
+            rc, out = run("--agent", "codex", "check")
+            if expect:
+                check(rc == 1 and "CODEX HOOKS" in out and "4,000 tokens" in out and "8,000" in out
+                      and "install.sh --codex" in out,
+                      "check: a registered limit below the configured cap's is one finding naming the rerun")
+            else:
+                check(rc == 0 and "CODEX HOOKS" not in out,
+                      "check: a matching registered limit, or an unreadable hooks.json, is silent")
+        os.remove(hjson)
+        write_cfg()
         # one shared file warned across scopes counts once
         shared = str(Path(gstore) / "RESUME.md")
         twice = codex_warnings([{"name": "a", "warn": {shared: (90, 100)}},

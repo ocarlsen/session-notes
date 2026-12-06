@@ -537,10 +537,10 @@ def selftest():
         cfgf = os.path.join(d, "c.toml")
         with open(cfgf, "w") as fh:
             # resume_bytes is raised past the default Codex boot cap so a RESUME can sit under the
-                # budget and still be too big for the SessionStart pack, whatever that default is
-                fh.write('[paths]\nclaude_home = "%s/claude"\n[agent]\ncodex_home = "%s/codex"\n'
-                         '[budgets]\nresume_bytes = %d\n'
-                         % (d, d, 2 * notes_config.DEFAULTS["agent"]["codex_boot_bytes"]))
+            # budget and still be too big for the SessionStart pack, whatever that default is
+            fh.write('[paths]\nclaude_home = "%s/claude"\n[agent]\ncodex_home = "%s/codex"\n'
+                     '[budgets]\nresume_bytes = %d\n'
+                     % (d, d, 2 * notes_config.DEFAULTS["agent"]["codex_boot_bytes"]))
         os.environ["SESSION_NOTES_CONFIG"] = cfgf
         os.environ["CODEX_THREAD_ID"] = "thr-test"
         queue_root = lambda: os.path.join(d, "queue")  # noqa: E731
