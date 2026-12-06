@@ -66,6 +66,7 @@ what does not apply, it hides nothing (Claude's native load cannot filter).
 """
 import argparse
 import collections
+import copy
 import fcntl
 import json
 import os
@@ -1326,6 +1327,160 @@ def boot_lines(cfg, cwd, which=("scope", "global")):
     return out
 
 
+# ---------------------------------------------------------------- the session-start offer
+DECLINE_NAME = "shared-store-declines.json"
+
+
+def declines_path(cfg):
+    return notes_config.shared_state_path(DECLINE_NAME, cfg=cfg)
+
+
+def _read_declines(cfg):
+    """{scope root realpath: {"declined_at": stamp}}. A missing file is {}. Raises on anything
+    unreadable or of the wrong shape: the caller treats that as declined (never a crash)."""
+    path = declines_path(cfg)
+    if not os.path.lexists(path):
+        return {}
+    with open(path, encoding="utf-8") as fh:
+        data = json.load(fh)
+    if not isinstance(data, dict) or not all(isinstance(v, dict) for v in data.values()):
+        raise ValueError("not a {root: {...}} object")
+    return data
+
+
+def is_declined(cfg, scope):
+    """True when the user declined the offer for this scope. Unreadable file: declined."""
+    try:
+        return os.path.realpath(scope["root"]) in _read_declines(cfg)
+    except Exception:
+        return True
+
+
+def _write_declines(cfg, data):
+    path = declines_path(cfg)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".declines-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=1, sort_keys=True)
+            fh.write("\n")
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def _decline_scope(cfg, name):
+    scope = find_scope(cfg, name)
+    if scope.get("is_global"):
+        raise MigrationError("decline applies to a configured scope, not the global store")
+    return scope
+
+
+def cmd_decline(args, undo):
+    cfg = notes_config.load()
+    scope = _decline_scope(cfg, args.scope)
+    key = os.path.realpath(scope["root"])
+    lock = declines_path(cfg) + ".lock"
+    os.makedirs(os.path.dirname(lock), exist_ok=True)
+    with open(lock, "a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            try:
+                data = _read_declines(cfg)
+            except Exception as exc:
+                raise MigrationError("the decline file %s is unreadable (%s); fix or delete it"
+                                     % (declines_path(cfg), exc))
+            if undo:
+                had = data.pop(key, None) is not None
+                if had:
+                    _write_declines(cfg, data)
+                print("scope %s: %s" % (scope["name"], "offer restored (decline removed)" if had
+                                        else "was not declined; nothing changed"))
+            else:
+                data[key] = {"declined_at": _now()}
+                _write_declines(cfg, data)
+                print("scope %s: offer declined (undo: python3 %s undecline --scope %s)"
+                      % (scope["name"], shlex.quote(os.path.realpath(__file__)), shlex.quote(scope["name"])))
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+    return 0
+
+
+def _fits_codex_pack(cfg, scope):
+    """True when the scope's merged store, as it would be after `migrate`, loads into Codex's boot
+    pack without a dropped or truncated file. Writes only a temp dir (removed here)."""
+    stores = legacy_stores(cfg, scope)
+    if not any(has_memory_files(scope, stores[a]) for a in HARNESSES):
+        return True     # nothing to merge: the pack only gains an empty store
+    outputs, _report, problems = build(cfg, scope)
+    # an agent that never ran here has no store folder: that is an empty side, not a refusal
+    problems = [p for p in problems if " does not exist (" not in p]
+    if problems:
+        return False
+    here = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    saved = os.environ.get("SESSION_NOTES_AGENT")
+    sys.path.insert(0, os.path.join(here, "hooks"))
+    try:
+        import codex_session_start as css  # forces codex mode in os.environ at first import
+    finally:
+        sys.path.pop(0)
+        if saved is None:
+            os.environ.pop("SESSION_NOTES_AGENT", None)
+        else:
+            os.environ["SESSION_NOTES_AGENT"] = saved
+    ccfg = notes_config.load(env=dict(os.environ, SESSION_NOTES_AGENT="codex"))
+    tmp = tempfile.mkdtemp(prefix="session-notes-offer-")
+    try:
+        for name, text in outputs.items():
+            with open(os.path.join(tmp, name), "w", encoding="utf-8") as fh:
+                fh.write(text)
+        trial = copy.deepcopy(ccfg)
+        mine = next((s for s in trial["scopes"] if s["name"] == scope["name"]), None)
+        if mine is None:
+            return False
+        mine["shared_store"], mine["store"] = True, tmp
+        _text, entries = css.plan_context(scope["root"], trial)
+        real = os.path.realpath(tmp)
+        return not any(e["status"] in ("dropped", "truncated")
+                       for e in entries if os.path.realpath(e["path"]).startswith(real + os.sep))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def offer_line(cfg, cwd):
+    """The ONE line offering the shared store to a session started in `cwd`, else None. THE
+    eligibility rule: cwd is in a configured scope that does not use the shared store, is not
+    isolated, has not set shared_store_offer = false, was not declined, and its merged store would
+    load whole into Codex's boot pack. Never raises: any error means no offer."""
+    try:
+        name = notes_config.stores_for(cwd, cfg).get("scope")
+        scope = next((s for s in cfg["scopes"] if s["name"] == name), None) if name else None
+        if not scope or scope.get("shared_store") or scope.get("live") != "shared":
+            return None
+        if scope.get("shared_store_offer") is False or is_declined(cfg, scope):
+            return None
+        if not _fits_codex_pack(cfg, scope):
+            return None
+        me = shlex.quote(os.path.realpath(__file__))
+        n = shlex.quote(scope["name"])
+        decline = "Not now: python3 %s decline --scope %s." % (me, n)
+        stores = legacy_stores(cfg, scope)
+        if not any(has_memory_files(scope, stores[a]) for a in HARNESSES):
+            return ("This scope (%s) keeps separate Claude and Codex memory; both stores are empty, so there is "
+                    "nothing to copy. To share one store from the start, set `shared_store = true` in the scope's "
+                    "[[scopes]] entry, then run: python3 %s settings-line --scope %s. %s"
+                    % (scope["name"], me, n, decline))
+        # the same pasteable builder the unmigrated refusal uses (it adds --<agent>-store "$(mktemp -d)"
+        # for an agent that never had a store folder); plan takes those flags too
+        plan = migrate_command(scope["name"], cfg, scope).replace(" migrate --scope ", " plan --scope ", 1)
+        return ("This scope (%s) keeps separate Claude and Codex memory; one shared store would fit the "
+                "Codex pack. Preview: %s. %s" % (scope["name"], plan, decline))
+    except Exception:
+        return None
+
+
 def _write_record_once(dest, text):
     """Write dest/MIGRATED-FROM.txt unless one is there (atomic, exclusive: two writers racing
     to record the same fresh store both leave one intact file)."""
@@ -1673,6 +1828,9 @@ def main(argv=None):
         if n == "enable-global":
             p.add_argument("--confirm-legacy", action="store_true",
                            help="only record a verified older migration")
+    for n in ("decline", "undecline"):
+        p = sub.add_parser(n)
+        p.add_argument("--scope", required=True)
     p = sub.add_parser("fold-late")
     p.add_argument("--scope", required=True)
     p.add_argument("--done", action="append", metavar="FILE",
@@ -1698,6 +1856,8 @@ def main(argv=None):
             return cmd_migrate(args, retry)
         if args.cmd == "settings-line":
             return cmd_settings_line(args)
+        if args.cmd in ("decline", "undecline"):
+            return cmd_decline(args, args.cmd == "undecline")
         if args.cmd == "fold-late":
             return cmd_fold_late(args)
         if args.cmd == "global-state":

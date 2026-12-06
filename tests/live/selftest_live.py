@@ -105,6 +105,7 @@ FEATURES = [
     ("shared_back", "shared memory, Codex to Claude", "both"),
     ("shared_ctl", "shared memory control, not opted in", "both"),
     ("shared_global", "shared global memory, Claude to Codex", "both"),
+    ("offer", "shared memory offer at session start", "cli"),
     ("wt", "wt refuses merge without APPROVE", "both"),
     ("hookpath", "registered hook paths exist", "both"),
     ("review", "review (bin/review.py)", "cli"),
@@ -129,6 +130,7 @@ CHAPTERS = {
     "shared_back": "Shared memory: Claude picks up Codex's work",
     "shared_ctl": "Control: unshared memory stays separate",
     "shared_global": "Global memory: Codex picks up Claude's note",
+    "offer": "Offer: a new session suggests sharing memory",
     "wt": "Merge gate: no merge without approval",
     "hookpath": "Wiring: every registered path exists",
     "review": "Review: a fresh reviewer checks the change",
@@ -147,6 +149,7 @@ ALL_SHARED = SHARED_IDS + ("shared_global",)  # `--feature shared` runs all four
 NO_TOOLS = ("__none__",)
 NO_TOOLS_DENY = ["Bash", "Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "Glob", "Grep",
                  "WebFetch", "WebSearch", "Skill", "Task", "Agent"]
+OFFER_MARK = "keeps separate Claude and Codex memory"  # the text of shared_store.offer_line
 GLOBAL_INDEX_CHARS = 58000  # a realistic global index: the shared_global row seeds about this much
 INFLIGHT_Q = "Where were we? Reply with the in-flight item."
 WATCH_W, WATCH_H, STATUS_H, INNER_W, INNER_H = 180, 50, 3, 89, 46
@@ -1522,6 +1525,58 @@ def selftest():
           Live(argparse.Namespace(only=None, feature={"shared"}, keep=False, selftest=False)).want("shared_global")
           and Live(argparse.Namespace(only=None, feature={"shared_global"}, keep=False, selftest=False)).want("shared_global")
           and not Live(argparse.Namespace(only=None, feature={"boot"}, keep=False, selftest=False)).want("shared_global"))
+    # ---- offer row (offline: the table, selection and plan wiring, the seeded scope, and the row's verdicts with a fake pane) ----
+    ores = [{"feature": "offer", "title": "x", "cli": "claude", "status": PASS, "detail": ""}]
+    check("offer: the chapter title passes title_problems and the table renders the row",
+          not title_problems(CHAPTERS["offer"]) and "shared memory offer at session start" in render_table(ores, pane_rows=PANE_ROWS),
+          render_table(ores, pane_rows=PANE_ROWS))
+    check("offer: --feature offer selects it and nothing else; --feature shared does not",
+          Live(argparse.Namespace(only=None, feature={"offer"}, keep=False, selftest=False)).want("offer")
+          and not Live(argparse.Namespace(only=None, feature={"offer"}, keep=False, selftest=False)).want("boot")
+          and not Live(argparse.Namespace(only=None, feature={"shared"}, keep=False, selftest=False)).want("offer"))
+    lvf = Live(argparse.Namespace(only=None, feature={"offer"}, keep=False, selftest=False))
+    try:
+        check("offer: the plan has one step per CLI, before the realdirs step",
+              [x for x in lvf.build_plan() if x[0] == "offer"] == [("offer", "claude"), ("offer", "codex")]
+              and lvf.build_plan()[-1][0] == "realdirs", str(lvf.build_plan()))
+        lvf.repo = SRC_REPO
+        lvf.have = {"claude": True, "codex": True}
+        lvf.seed_offer()
+        of = lvf.offer
+        parsed = _notes_config().parse_toml(open(lvf.cfg).read())
+        sc = {x["name"]: x for x in parsed.get("scopes", [])}
+        check("offer: the sandbox config has a scope that is not opted in and not isolated",
+              of["err"] is None and "offer-scope" in sc and "shared_store" not in sc["offer-scope"]
+              and "live" not in sc["offer-scope"] and sc["offer-scope"]["root"] == of["root"], str((of, sc)))
+        check("offer: every written path is under the sandbox",
+              all(w == lvf.cfg or w.startswith(lvf.home + os.sep) for w in of["written"])
+              and of["root"].startswith(lvf.home + os.sep) and all(w.startswith(lvf.root + os.sep) for w in of["written"]),
+              str(of["written"]))
+        check("offer: both CLIs trust the scope root",
+              of["root"] in json.load(open(os.path.join(lvf.claude_dir, ".claude.json")))["projects"]
+              and of["root"] in open(os.path.join(lvf.codex_dir, "config.toml")).read())
+        fake = {"text": ""}
+        lvf.launch_eph = lambda name, argv, cwd=None, out=None: fake.update(cwd=cwd)
+        lvf.focus = lambda *a, **k: None
+        lvf.wait_idle = lambda *a, **k: True
+        lvf.log = lambda *a, **k: None
+        lvf.claude_argv = lambda *a, **k: ["claude"]
+        lvf.codex_argv = lambda *a, **k: ["codex"]
+        lvf.pane_reply = lambda cli, rid, assistant_only=True: fake["text"]
+        line = "This scope (offer-scope) %s; one shared store would fit the Codex pack." % OFFER_MARK
+        fake["text"] = json.dumps({"context": line}) + "\nREADY"
+        st, det, _ = lvf.row_offer("claude")
+        check("offer: a transcript carrying the line for the scope PASSes, in the scope folder",
+              st == PASS and fake["cwd"] == of["root"], str((st, det)))
+        fake["text"] = json.dumps({"context": line.replace("offer-scope", "other")}) + "\nREADY"
+        check("offer: NEGATIVE control, the line for another scope FAILs", lvf.row_offer("codex")[0] == FAIL)
+        fake["text"] = "READY"
+        check("offer: NEGATIVE control, a session whose context has no offer FAILs", lvf.row_offer("codex")[0] == FAIL)
+        fake["text"] = ""
+        st, det, _ = lvf.row_offer("claude")
+        check("offer: NEGATIVE control, no transcript FAILs naming the missing boot", st == FAIL and "never booted" in det, det)
+    finally:
+        shutil.rmtree(lvf.root, ignore_errors=True)
     tl = Live(argparse.Namespace(only=None, feature=None, keep=False, selftest=False))
     try:
         tl.claude_bin = "/x/claude"
@@ -2342,6 +2397,7 @@ class Live:
         self.tmux_bin = shutil.which("tmux") or "tmux"
         self.shared = None                # set by seed_shared() when the shared-store rows will run
         self.gl = None                    # the shared-global row's state (row_shared_global)
+        self.offer = None                 # set by seed_offer() when the offer row will run
 
     # -- environment ----------------------------------------------------------------------
     def env(self, **extra):
@@ -3447,6 +3503,62 @@ class Live:
             with open(self.cfg, "w") as fh:  # the other rows must not run on a half-built config
                 fh.write(before)
 
+    def seed_offer(self):
+        """One scratch scope in the sandbox config that is NOT opted in (no shared_store, default live),
+        trusted by both CLIs, so a fresh session there is eligible for the shared-store offer."""
+        self.offer = None
+        if self.FEATURES is not FEATURES or not self.want("offer"):
+            return
+        of = {"err": None, "written": [], "root": os.path.join(self.home, "scopes", "offer-app"), "name": "offer-scope"}
+        self.offer = of
+        os.makedirs(of["root"], exist_ok=True)
+        try:
+            with open(self.cfg) as fh:
+                before = fh.read()
+            with open(self.cfg, "w") as fh:
+                fh.write(before + '\n[[scopes]]\nname = "%s"\nroot = "%s"\n' % (of["name"], of["root"]))
+            of["written"].append(self.cfg)
+            if not self.alone:
+                cj = os.path.join(self.claude_dir, ".claude.json")
+                try:
+                    with open(cj) as fh:
+                        doc = json.load(fh)
+                except (OSError, ValueError):
+                    doc = {}
+                doc.setdefault("projects", {})[of["root"]] = {"hasTrustDialogAccepted": True, "allowedTools": []}
+                with open(cj, "w") as fh:
+                    fh.write(json.dumps(doc, indent=2))
+                of["written"].append(cj)
+            with open(os.path.join(self.codex_dir, "config.toml"), "a") as fh:
+                fh.write('\n[projects."%s"]\ntrust_level = "trusted"\n' % of["root"])
+            of["written"].append(os.path.join(self.codex_dir, "config.toml"))
+        except OSError as exc:
+            of["err"] = "offer scope setup failed: %s" % exc
+
+    def row_offer(self, cli):
+        """A FRESH `cli` session started in a scope that has not opted in: its start-of-session
+        context (in its own transcript) must carry the shared-store offer line for that scope."""
+        of = self.offer
+        if not of:
+            return FAIL, "offer row not seeded", None
+        if of["err"]:
+            return FAIL, of["err"], None
+        rid = "OF%s%s" % (self.tok, cli[:2].upper())
+        name = "offerR" + cli[:2]
+        prompt = "Reply with only the word READY %s" % rid
+        argv = self.claude_argv(prompt, name=name) if cli == "claude" else self.codex_argv(prompt)
+        self.launch_eph(name, argv, cwd=of["root"])
+        self.focus(cli, name)
+        self.wait_idle(name, 150)
+        raw = self.pane_reply(cli, rid, assistant_only=False)
+        self.log("offer-%s.txt" % cli, "reader transcript lines: %d\n" % len(raw.splitlines()))
+        if not raw.strip():
+            return FAIL, "the fresh %s session left no transcript (it never booted)" % cli, "offer-%s.txt" % cli
+        if not any(OFFER_MARK in ln and "(%s)" % of["name"] in ln for ln in raw.splitlines()):
+            return FAIL, ("the fresh %s session's start-of-session context carries no shared-store offer for %s"
+                          % (cli, of["name"])), "offer-%s.txt" % cli
+        return PASS, "a fresh %s session in a scope without shared_store was offered the shared store at start" % cli, None
+
     @staticmethod
     def marker_files(d, marker):
         out = []
@@ -4099,6 +4211,8 @@ class Live:
         for fid in ("review", "live", "env"):
             if self.want(fid):
                 plan += [(fid, "claude"), (fid, "codex")]
+        if self.want("offer"):
+            plan += [("offer", "claude"), ("offer", "codex")]
         if self.want("shared_global"):
             plan.append(("shared_global", "codex"))
         return plan + [("realdirs", "both")]
@@ -4155,6 +4269,7 @@ class Live:
         self.seed_claude()
         self.seed_codex()
         self.seed_shared()
+        self.seed_offer()
         if self.have["codex"] and not self.codex_login(ok):
             self.have["codex"], self.login_failed = False, True
 
@@ -4186,6 +4301,8 @@ class Live:
         for fid, name in (("review", "row_review"), ("live", "row_live"), ("env", "row_env")):
             for cli in ("claude", "codex"):
                 self.do(fid, cli, getattr(self, name), cli)
+        for cli in ("claude", "codex"):
+            self.do("offer", cli, self.row_offer, cli)
         # last of the CLI rows: it turns the shared global store on in the config for the rest of the run
         self.do_shared("shared_global", "codex", self.row_shared_global)
 

@@ -276,8 +276,10 @@ def test_launch_warning(tmp):
         os.makedirs(x, exist_ok=True)
     for x in (nested, flat):
         subprocess.run(gitc + ["init", "-q", x], check=True)
-    b = Box(tmp, "lw", extra='[[scopes]]\nname = "s"\nroot = "%s"\n[[scopes]]\nname = "f"\nroot = "%s"\n'
-                             '[[scopes]]\nname = "p"\nroot = "%s"\n' % (scope, flat, plain))
+    # the shared-store offer is off here: tests/test_shared_offer.py covers it
+    b = Box(tmp, "lw", extra='[[scopes]]\nname = "s"\nroot = "%s"\nshared_store_offer = false\n'
+                             '[[scopes]]\nname = "f"\nroot = "%s"\nshared_store_offer = false\n'
+                             '[[scopes]]\nname = "p"\nroot = "%s"\nshared_store_offer = false\n' % (scope, flat, plain))
     hook = os.path.join(HOOKS, "launch_warning.py")
 
     def run(cwd, agent):

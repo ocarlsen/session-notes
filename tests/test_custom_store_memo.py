@@ -34,7 +34,8 @@ def custom_box(tmp, name, scope="pilot", seed=True):
     b.scope = scope
     b.custom = os.path.join(b.home, "elsewhere", scope + "-memory")
     b.ledger = os.path.join(b.home, LEDGER)
-    b.cfg_old = '[[scopes]]\nname = "%s"\nroot = "%s"\nstore = "%s"\n' % (scope, b.project, b.custom)
+    # the shared-store offer is off here: tests/test_shared_offer.py covers it
+    b.cfg_old = '[[scopes]]\nname = "%s"\nroot = "%s"\nstore = "%s"\nshared_store_offer = false\n' % (scope, b.project, b.custom)
     b.cfg_new = '[[scopes]]\nname = "%s"\nroot = "%s"\nshared_store = true\n' % (scope, b.project)
     import notes_config
     slug = notes_config.encode_project_dir(b.project)

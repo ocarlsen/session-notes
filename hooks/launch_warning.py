@@ -7,6 +7,9 @@ applies at the scope root, so shared memory and scope notes may not load. This h
 line then (notes_config.launch_warning has the rule and the text) and nothing otherwise: silent
 at the scope root, outside every scope, and when the scope root is its own git root.
 
+It also prints the shared-store offer (shared_store.offer_line: one line, for a scope that does
+not use the shared store and meets its other conditions) for both agents, after the warning.
+
 Claude gets it as systemMessage (shown to the user) plus additionalContext (seen by the model);
 Codex as additionalContext. Never fails a session: any error exits 0 with no output.
 
@@ -48,6 +51,12 @@ def main():
                 line = "\n".join([x for x in [line] + lines if x])
             except Exception:
                 pass
+        try:  # the shared-store offer: both agents, one line, silent unless eligible
+            import shared_store
+            offer = shared_store.offer_line(notes_config.load(), cwd)
+            line = "\n".join([x for x in [line, offer] if x])
+        except Exception:
+            pass
         if line:
             print(output(line, (os.environ.get("SESSION_NOTES_AGENT") or "claude").strip()))
     except Exception:
