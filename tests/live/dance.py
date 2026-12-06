@@ -3,7 +3,7 @@
 
 A Claude Code session (left pane) and a Codex session (right pane) work together in the selftest
 sandbox, one scene per step: boot, mail over the bus, a poem one line each, the checkout guard,
-a build / review / merge across the two CLIs, shared live notes, separate memories, a replay
+a build / review / merge across the two CLIs, shared live notes, one shared memory, a replay
 of the bus log, and the one-command uninstall. It sits next to the proof film:
 
     python3 tests/live/selftest_live.py --watch --scenario dance [--pace X] [--step] [--keep] ...
@@ -62,7 +62,7 @@ FEATURES = [
     ("guard", "scene 4: the checkout guard refuses main", "cli"),
     ("review", "scene 5: build, review, merge across CLIs", "cli"),
     ("news", "scene 6: the merge reaches the other side", "cli"),
-    ("memory", "scene 7: separate memories, both clean", "cli"),
+    ("memory", "scene 7: one memory, both agents", "cli"),
     ("replay", "scene 8: the bus log, replayed", "cli"),
     ("uninstall", "scene 9: uninstall, one command per agent", "cli"),
     ("realdirs", "real dirs untouched", "both"),
@@ -75,7 +75,7 @@ CHAPTERS = {
     "guard": "The guard says no",
     "review": "One builds, the other reviews",
     "news": "Everyone hears about it",
-    "memory": "Separate memories",
+    "memory": "One memory, both agents",
     "replay": "The whole story, replayed",
     "uninstall": "One command per agent takes it all back",
     "realdirs": sl.CHAPTERS["realdirs"],
@@ -847,20 +847,23 @@ class Dance(sl.Live):
         return PASS, "the merge wrote a live-context line and Codex's $refresh showed it", None
 
     # -- scene 7 --------------------------------------------------------------------------------
+    def shared_wanted(self):
+        """The memory scene runs in the shared scope: seed it (the suite's own seeding, `Live.seed_shared`)."""
+        return not self.alone and self.want("memory")
+
     def scene_memory(self):
-        bad = []
-        for cli in ("claude", "codex"):
-            st, detail, ev = self.row_reflect(cli)
+        """Claude saves an in-flight item in a scope that opted into the shared store and a NEW Codex session
+        there answers with it; then the reverse. Each handoff is `Live.shared_handoff`: the marker must land in
+        the shared store and in neither agent's private store, and the new session's own reply must quote it."""
+        sh = self.shared
+        if not sh:
+            return FAIL, "the shared scope was not seeded", None
+        if sh.get("err"):
+            return FAIL, sh["err"], None
+        for row in (self.row_shared_cx, self.row_shared_xc):
+            st, detail, ev = row()
             if st != PASS:
-                bad.append("%s: %s" % (cli, detail))
-                evidence = ev
-        if bad:
-            return FAIL, "; ".join(bad), evidence
-        ctok, xtok = ["REFLECT%s%s" % (self.tok, c[:2].upper()) for c in ("claude", "codex")]
-        gc, gx = self.store_dirs()
-        for tok, store, what in ((ctok, gx, "Claude's fact is in the Codex store"), (xtok, gc, "Codex's fact is in the Claude store")):
-            if self.store_has(store, tok):
-                return FAIL, "the memories are not separate: " + what, None
+                return st, detail, ev
         out = os.path.join(self.logs, "nightly.txt")
         self.show_command("claude", "nightly", "python3 %s > %s 2>&1; echo \"nightly_check exit code: $?\"" % (
             shlex.quote(os.path.join(self.repo, "bin", "nightly_check.py")), shlex.quote(out)))
@@ -872,7 +875,9 @@ class Dance(sl.Live):
         notclean = ["%s/%s %s" % (c.get("agent"), c.get("check"), c.get("status")) for c in checks if c.get("status") != "clean"]
         if doc.get("rc") != 0 or notclean or not {"claude", "codex"} <= agents:
             return FAIL, "nightly_check rc=%s, agents %s, not clean: %s" % (doc.get("rc"), sorted(a for a in agents if a), notclean), "nightly.txt"
-        return PASS, "each CLI saved its own fact; nightly_check ran %d checks over both agents, all clean" % len(checks), None
+        return PASS, ("Claude's saved item reached a new Codex session and Codex's reached a new Claude session, "
+                      "through one shared store and neither private store; nightly_check ran %d checks over both agents, "
+                      "all clean" % len(checks)), None
 
     # -- scene 8 --------------------------------------------------------------------------------
     def scene_replay(self):
@@ -1009,7 +1014,7 @@ def offline_checks(check):
           str({k: sl.title_problems(v) for k, v in CHAPTERS.items() if sl.title_problems(v)}))
     check("dance: the 10 scene titles are the planned ones", [CHAPTERS[f] for f in ids[:10]] == [
         "Install once, both agents", "Two agents, one setup", "Mail between models", "A poem, one line each", "The guard says no",
-        "One builds, the other reviews", "Everyone hears about it", "Separate memories", "The whole story, replayed",
+        "One builds, the other reviews", "Everyone hears about it", "One memory, both agents", "The whole story, replayed",
         "One command per agent takes it all back"])
     check("dance: scene 9 is the uninstall, right before the isolation check",
           ids[-2:] == ["uninstall", "realdirs"] and FEATURES[-2][1] == "scene 9: uninstall, one command per agent",
@@ -1423,3 +1428,133 @@ def offline_checks(check):
     lines = timeline_lines([{"ts": 2, "from": "xA", "to": "cA", "body": "b " * 80}, {"ts": 1, "from": "cA", "to": "xA", "body": "a"}])
     check("dance: the timeline is in time order, one short line per message",
           len(lines) == 2 and "cA -> xA: a" in lines[0] and all(len(x) <= 86 for x in lines), str(lines))
+    memory_offline_checks(check, ns)
+
+
+def memory_offline_checks(check, ns):
+    """Scene 7 (one memory, both agents), offline: `turn` is stubbed with fake agents that save into, and
+    answer from, the store the repo's own resolver gives them for the folder (what a real boot load does)."""
+    import subprocess
+
+    def rig():
+        m = Dance(ns)
+        m.repo = REPO
+        m.have = {"claude": True, "codex": True}
+        m.seed_shared()
+        return m
+
+    seq = []
+
+    def fake_agents(m, silent_reader=False, private_copy=False):
+        m.wait_idle = lambda *a, **k: True
+        def turn(cli, prompt, log, timeout, name, cwd=None, until=None, tools=None, budget="0.60", sandbox="workspace-write"):
+            mk = re.search(r"in-flight item is (\w+)", prompt)
+            if mk:
+                store = m.scope_store(cwd, cli)
+                os.makedirs(store, exist_ok=True)
+                with open(os.path.join(store, "RESUME.md"), "a") as fh:
+                    fh.write("- in flight: %s\n" % mk.group(1))
+                if private_copy:  # a save that also lands in the writer's own old per-agent store
+                    old = m.shared["old_" + cli]
+                    os.makedirs(old, exist_ok=True)
+                    with open(os.path.join(old, "copy.md"), "w") as fh:
+                        fh.write(mk.group(1))
+                if cli == "codex":  # the rollout a real Codex save leaves: the commit call and its release output
+                    dd = os.path.join(m.codex_dir, "sessions", "2026")
+                    os.makedirs(dd, exist_ok=True)
+                    with open(os.path.join(dd, "r-%s.jsonl" % mk.group(1)), "w") as fh:
+                        fh.write(json.dumps({"type": "message", "text": mk.group(1)}) + "\n")
+                        fh.write(json.dumps({"type": "function_call", "call_id": "c1",
+                                             "arguments": json.dumps({"command": ["python3", "/r/bin/codex_save.py", "commit"]})}) + "\n")
+                        fh.write(json.dumps({"type": "function_call_output", "call_id": "c1",
+                                             "output": "codex_save: released the reflect lock"}) + "\n")
+                return subprocess.CompletedProcess([], 0, "saved", "")
+            held = ""
+            if not silent_reader:
+                for f in glob.glob(os.path.join(m.scope_store(cwd, cli), "*.md")):
+                    with open(f) as fh:
+                        held += fh.read()
+            reply = "Last in-flight: " + (held.strip() or "nothing recorded")
+            # the dance runs in watch mode: the reader's answer is read from the transcript its own launch created
+            base = os.path.join(m.codex_dir, "sessions") if cli == "codex" else os.path.join(m.claude_dir, "projects")
+            seq.append(1)
+            os.makedirs(os.path.join(base, "r%d" % len(seq)), exist_ok=True)
+            with open(os.path.join(base, "r%d" % len(seq), "reply.jsonl"), "w") as fh:
+                fh.write(json.dumps({"role": "assistant", "content": reply}) + "\n")
+            return subprocess.CompletedProcess([], 0, "", "")
+        m.turn = turn
+        m.show_command = lambda *a, **k: None  # the nightly pane: the record below stands in for its output
+
+    def nightly_record(m, rc=0):
+        path = m.state_paths()[1]
+        if not os.path.realpath(path).startswith(m.root + os.sep):
+            raise SystemExit("refusing to write outside the sandbox: %s" % path)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as fh:
+            json.dump({"rc": rc, "checks": [{"agent": a, "check": "x", "status": "clean"} for a in ("claude", "codex")]}, fh)
+
+    m = rig()
+    try:
+        sh = m.shared
+        check("dance memory: the dance seeds the shared scope through the suite's own seed_shared (no copy)",
+              sh and not sh["err"] and Dance.shared_wanted is not sl.Live.shared_wanted
+              and Dance.seed_shared is sl.Live.seed_shared and Dance.row_shared_cx is sl.Live.row_shared_cx, str(sh))
+        check("dance memory: every path written for the shared scope sits under the sandbox root",
+              sh and all(os.path.realpath(w).startswith(m.root + os.sep) for w in sh["written"]), str(sh and sh["written"]))
+        try:
+            m.shared_write(os.path.join(m.real_home, "sn-should-never-exist"), "x")
+            refused = False
+        except ValueError:
+            refused = True
+        check("dance memory: NEGATIVE control, a shared-scope write outside the sandbox is refused",
+              refused and not os.path.exists(os.path.join(m.real_home, "sn-should-never-exist")))
+        fake_agents(m)
+        nightly_record(m)
+        st, det, _ = m.scene_memory()
+        check("dance memory: both handoffs land in the shared store, both readers quote them, nightly clean: PASS",
+              st == sl.PASS and "one shared store" in det
+              and len(m.marker_files(sh["store"], sh["m_cx"])) == 1 and len(m.marker_files(sh["store"], sh["m_xc"])) == 1
+              and not m.marker_files(sh["old_codex"], sh["m_cx"]) and not m.marker_files(sh["old_claude"], sh["m_xc"]), str((st, det)))
+        nightly_record(m, rc=1)
+        st, det, _ = m.scene_memory()
+        check("dance memory: NEGATIVE control, a nightly_check that exits non-zero FAILs the scene",
+              st == sl.FAIL and "nightly_check rc=1" in det, str((st, det)))
+        m.shared["err"] = "shared scope setup failed: x"
+        st, det, _ = m.scene_memory()
+        check("dance memory: NEGATIVE control, a scope that failed to seed FAILs the scene", st == sl.FAIL and "setup failed" in det, str((st, det)))
+        m.shared = None
+        st, det, _ = m.scene_memory()
+        check("dance memory: NEGATIVE control, an unseeded scope FAILs the scene", st == sl.FAIL and "not seeded" in det, str((st, det)))
+    finally:
+        shutil.rmtree(m.root, ignore_errors=True)
+    m = rig()
+    try:
+        fake_agents(m, silent_reader=True)
+        nightly_record(m)
+        st, det, _ = m.scene_memory()
+        check("dance memory: NEGATIVE control, a reader whose reply lacks the marker FAILs the scene",
+              st == sl.FAIL and "does not hold" in det, str((st, det)))
+    finally:
+        shutil.rmtree(m.root, ignore_errors=True)
+    m = rig()
+    try:
+        fake_agents(m, private_copy=True)
+        nightly_record(m)
+        st, det, _ = m.scene_memory()
+        check("dance memory: NEGATIVE control, the marker also in a private store FAILs the scene",
+              st == sl.FAIL and "also sits in a private store" in det, str((st, det)))
+    finally:
+        shutil.rmtree(m.root, ignore_errors=True)
+    m = Dance(ns)
+    try:
+        check("dance memory: with the memory scene not selected, no shared scope is seeded",
+              not Dance(argparse_ns(ns, feature={"mail"})).shared_wanted() and m.shared_wanted())
+    finally:
+        shutil.rmtree(m.root, ignore_errors=True)
+
+
+def argparse_ns(ns, **kw):
+    import argparse
+    d = dict(vars(ns))
+    d.update(kw)
+    return argparse.Namespace(**d)

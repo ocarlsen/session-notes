@@ -3426,6 +3426,8 @@ class Live:
 
     # -- shared store row -------------------------------------------------------------------
     def shared_write(self, path, text):
+        if not (os.path.realpath(path) + os.sep).startswith(os.path.realpath(self.root) + os.sep):
+            raise ValueError("refusing to write outside the sandbox: %s" % path)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w") as fh:
             fh.write(text)
@@ -3442,12 +3444,17 @@ class Live:
             raise ValueError("notes_config --stores (%s) found no project store for %s" % (agent, cwd))
         return proj
 
+    def shared_wanted(self):
+        """Whether this run seeds the shared scopes: the proof film's shared rows are wanted. A subclass with
+        its own tables (the dance) overrides this to say its own scene needs them."""
+        return self.FEATURES is FEATURES and not self.alone and any(self.want(f) for f in SHARED_IDS)
+
     def seed_shared(self):
         """Two scratch scopes in the sandbox config, set up as a user would: `shared-scope` opts in
         (`shared_store = true`, plus the Claude settings line and CLAUDE.md import that
         `shared_store.py settings-line` prints); `control-scope` does not."""
         self.shared = None
-        if self.FEATURES is not FEATURES or self.alone or not any(self.want(f) for f in SHARED_IDS):
+        if not self.shared_wanted():
             return
         top = os.path.join(self.home, "scopes")
         sh = {"err": None, "written": [], "root": os.path.join(top, "shared-app"), "ctl_root": os.path.join(top, "control-app"),

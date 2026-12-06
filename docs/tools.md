@@ -991,7 +991,7 @@ selftest keys (never your own login). It needs both CLIs; `--scenario` requires 
    makes one fix commit and Codex reviews once more; the APPROVE must name the new head, and a second CHANGES
    fails the scene.
 6. Everyone hears about it: the merge writes a live-context line; Codex's `$refresh` shows it.
-7. Separate memories: `/reflect` and `$reflect` each write their own store; `bin/nightly_check.py` reports both clean.
+7. One memory, both agents: in a scratch scope that opted into the shared store, Claude saves an in-flight item and a new Codex session answers "where were we" with it; then Codex saves one and a new Claude session answers with it. Each passes only when the marker sits in the shared store and in neither agent's private store and the reader's own reply quotes it. `bin/nightly_check.py` then reports both agents clean.
 8. The whole story, replayed: the bus log as a timeline.
 9. One command per agent takes it all back: both sessions end and their processes must exit, the memory stores and the state home
    are hashed, then a visible pane runs `sh install.sh --uninstall --all --yes --bin-dir <sandbox bin>` and
