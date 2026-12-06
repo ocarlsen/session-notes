@@ -813,7 +813,7 @@ def codex_input_box_empty(raw_lines):
     """The LAST line starting with Codex's › chevron is its input box. A positive
     signature, so an unrecognized screen fails closed: after the chevron there must
     be visible text and all of it dim (the "Ask Codex to do anything" placeholder),
-    and the row below must be blank or the box's closing rule of ─ (0.174) (a draft
+    and the row below must be blank or a closing rule of ─ (both seen on 0.174) (a draft
     whose first line is empty shows a bare › with the text on the next row). Typed text is not dim; an approval menu's last
     › row is "› 1. Yes, proceed", not dim. No › line at all -> False."""
     lines = list(raw_lines or [])
@@ -827,8 +827,9 @@ def codex_input_box_empty(raw_lines):
         below = ("".join(c for c, _ in _styled_chars(lines[i + 1]))
                  if i + 1 < len(lines) else "")
         below = below.replace("\xa0", " ").strip()
-        # Codex 0.174 closes the input box with a horizontal rule right under the
-        # placeholder row; 0.170-0.173 left a blank row there. Either closes the box.
+        # Codex 0.174 may draw a ─ rule right under the placeholder row (seen in panes
+        # with no attached client); attached panes, and 0.170-0.173, show a blank row.
+        # Both close the box: keep both branches.
         return bool(rest) and all(rest) and (not below or set(below) <= {"─"})
     return False
 
@@ -1466,7 +1467,7 @@ def selftest():
           "codex: bare › with no placeholder refused (positive signature only)")
     chk(not codex_input_box_empty([cx_empty, "  draft continues", footer]),
           "codex: placeholder row with text right below refused")
-    # Codex 0.174 idle screen as captured with `capture-pane -e` on a real pane: a rule above and below the box
+    # Codex 0.174 idle screen as captured with `capture-pane -e` on a pane in a detached server: a rule above and below the box
     cx_rule = "\x1b[38;2;128;128;128m" + "─" * 60 + "\x1b[39m"
     cx_foot174 = "\x1b[39m  \x1b[38;2;15;129;163mGPT-6.2-Astra low\x1b[39m · \x1b[38;2;12;127;12m~/x\x1b[39m"
     cx_hint174 = "\x1b[39m  \x1b[1m←\x1b[0m for agents · \x1b[1m?\x1b[0m for shortcuts"
