@@ -12,7 +12,9 @@ the same EVENT whose script basename matches, whatever directory it runs from (a
 the checkout is fine). Hooks only `install.sh --all` adds (time_sense, em_dash_guard on Claude)
 are optional and never flagged.
 
-Output is one line per problem and nothing when all is registered:
+A config file that is missing, or holds none of our hooks, means "not installed for this agent"
+and is silent (the rule of codex_hooks.global_handler_registered). Output is one line per
+problem and nothing when all is registered:
     HOOK claude PreToolUse resume_size_guard.py: not registered in ~/.claude/settings.json (...)
     BLIND claude: cannot read ~/.claude/settings.json (...); hook registration not checked
 
@@ -142,6 +144,8 @@ def check_kind(kind, cfg, acks=None):
             doc = json.load(fh)
         if not isinstance(doc, dict):
             raise ValueError("not a JSON object")
+    except FileNotFoundError:
+        return []   # no config file: session-notes was never installed for this agent
     except (OSError, ValueError) as exc:
         return ["BLIND %s: cannot read %s (%s: %s); hook registration not checked"
                 % (kind, tilde(path), type(exc).__name__, getattr(exc, "strerror", None) or exc)]
@@ -150,6 +154,9 @@ def check_kind(kind, cfg, acks=None):
     else:
         problem = None
     have = _claude_registered(doc) if kind == "claude" else set(_codex_pairs(doc))
+    expected_all = expected + ([p for p in setup_claude.expected_claude_hooks(True)] if kind == "claude" else [])
+    if not any(base in {b for _e, b in have} for _e2, base in expected_all):
+        return []   # none of our hooks in it: not installed for this agent (foreign hooks only)
     lines = []
     if problem:
         lines.append("BLIND %s: cannot read %s (%s); hook acknowledgements ignored"
@@ -273,14 +280,16 @@ def selftest():
               [l.split(" ")[0] for l in got] == ["BLIND", "HOOK"], got)
         os.unlink(ack_path(cfg_c))
 
-        # unreadable / missing settings -> exactly one BLIND line
+        # unreadable -> one BLIND line; missing or foreign-only -> silent (not installed)
         with open(sp, "w") as fh:
             fh.write("{not json")
         got = check_kind("claude", cfg_c)
         check("claude: unreadable settings -> one BLIND line", len(got) == 1 and got[0].startswith("BLIND claude: cannot read "), got)
         os.unlink(sp)
-        got = check_kind("claude", cfg_c)
-        check("claude: missing settings -> one BLIND line", len(got) == 1 and got[0].startswith("BLIND claude: "), got)
+        check("claude: no settings.json -> silent (not installed)", check_kind("claude", cfg_c) == [])
+        with open(sp, "w") as fh:
+            json.dump({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "python3 /mine/other.py"}]}]}}, fh)
+        check("claude: settings with only foreign hooks -> silent", check_kind("claude", cfg_c) == [])
 
         # codex
         hp = os.path.join(codex, "hooks.json")
@@ -300,8 +309,10 @@ def selftest():
         check("codex: a hooks.json that is not an object -> one BLIND line",
               [l.split(" ")[0] for l in check_kind("codex", cfg_x)] == ["BLIND"])
         os.unlink(hp)
-        check("codex: no hooks.json -> one BLIND line",
-              [l.split(" ")[0] for l in check_kind("codex", cfg_x)] == ["BLIND"])
+        check("codex: no hooks.json -> silent (not installed)", check_kind("codex", cfg_x) == [])
+        with open(hp, "w") as fh:
+            json.dump({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo mine"}]}]}}, fh)
+        check("codex: hooks.json with only foreign hooks -> silent", check_kind("codex", cfg_x) == [])
     print("all ok" if not fails else "%d FAILED" % len(fails))
     return 0 if not fails else 1
 

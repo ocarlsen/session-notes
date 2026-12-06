@@ -384,19 +384,6 @@ def selftest():
                      % (claude_home, os.path.join(d, "state"), codex_home))
         env = {"SESSION_NOTES_CONFIG": conf, "HOME": d}
 
-        def write_registered_hooks(kind):
-            """A hooks config that registers everything, so the hook_registration check stays
-            silent in the fake homes (its own cases are below and in hook_registration.py)."""
-            import codex_hooks
-            import setup_claude
-            assert os.path.realpath(d) == os.path.realpath(os.path.dirname(claude_home))
-            if kind == "claude":
-                doc, path = {"hooks": json.loads(setup_claude.hooks_json("~/sn"))}, os.path.join(claude_home, "settings.json")
-            else:
-                doc, path = {"hooks": codex_hooks.desired("/x/session-notes")}, os.path.join(codex_home, "hooks.json")
-            with open(path, "w") as fh:
-                json.dump(doc, fh)
-
         def fake(results):
             calls = []
 
@@ -422,7 +409,6 @@ def selftest():
         command_rm = __import__("shutil").rmtree
         command_rm(claude_home)
         os.makedirs(claude_home)
-        write_registered_hooks("claude")
         run, calls = fake({})
         buf = _Buf()
         rc = run_all(env, run, buf)
@@ -431,7 +417,6 @@ def selftest():
                   ("claude", "memory_hygiene_canary.py"), ("claude", "boot_budget.py")])
 
         os.makedirs(codex_home)
-        write_registered_hooks("codex")
         run, calls = fake({("codex", "memory_hygiene_canary.py"): R(3, "## Store: global\n- x")})
         buf = _Buf()
         rc = run_all(env, run, buf)
@@ -554,9 +539,11 @@ def selftest():
 
         # --- hook_registration through run_all ---
         run, _ = fake({})
+        import setup_claude
         sp = os.path.join(claude_home, "settings.json")
-        with open(sp) as fh:
-            good = fh.read()
+        good = json.dumps({"hooks": json.loads(setup_claude.hooks_json("~/sn"))})
+        buf = _Buf()
+        check("no settings.json (not installed): silent rc 0", run_all(env, run, buf) == 0 and buf.text == "")
         with open(sp, "w") as fh:
             fh.write(good.replace("resume_size_guard.py", "other_guard.py"))
         buf = _Buf()
@@ -570,15 +557,17 @@ def selftest():
                                                             "status": "findings", "findings": 1}])
         check("count_findings-style prefix: HOOK lines are findings",
               "HOOK " in FINDING_PREFIXES and "BLIND " in FINDING_PREFIXES)
-        os.unlink(sp)
+        with open(sp, "w") as fh:
+            fh.write("{broken")
         buf = _Buf()
         rc = run_all(env, run, buf)
-        check("no settings.json: rc 3 with one BLIND line, no crash",
+        check("unparseable settings.json: rc 3 with one BLIND line, no crash",
               rc == EXIT_FINDINGS and buf.text.count("BLIND claude: cannot read ") == 1)
         with open(sp, "w") as fh:
             fh.write(good)
         buf = _Buf()
         check("registered again: silent rc 0", run_all(env, run, buf) == 0 and buf.text == "")
+        os.unlink(sp)
 
         # --- the status record ---
         status_file = os.path.join(d, "state", "last-check.json")

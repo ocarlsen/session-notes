@@ -55,7 +55,7 @@ The README covers the default install: three skills and four commands (`handoff_
   has a command with the same script name, from any directory; the hooks only `install.sh --all`
   adds (`time_sense`, `em_dash_guard`) are never flagged. Each missing one is a line like
   `HOOK claude PreToolUse resume_size_guard.py: not registered in ~/.claude/settings.json (...)`;
-  an unreadable or missing config is one `BLIND` line; nothing prints when all is registered. To
+  an unparseable or unreadable config is one `BLIND` line; a missing config, or one holding none of our hooks, means not installed for that agent and is silent; nothing prints when all is registered. To
   silence a hook you deliberately run under another name:
   `python3 bin/hook_registration.py ack add claude PreToolUse resume_size_guard.py` (`ack remove`
   undoes it, `ack list` shows them; local state in `hook-acks.json` under the shared state dir).
@@ -820,18 +820,38 @@ otherwise it prints both for you to paste. The same yes adds `SESSION_NOTES`
 `config.example.toml` to `~/.config/session-notes/config.toml` and list your
 project scopes there.
 
-**Uninstall:** remove the symlinks `install.sh` created, by hand, there is no
-`--uninstall` flag. For each skill, `rm` `${CLAUDE_HOME:-~/.claude}/skills/<name>`
-(one per directory under `skills/`). If you passed `--bin-dir`, `rm` each
-linked tool name (`session_peers`, `session_bus`, `bcast`, `bus_nudge`,
-`handoff_session`, `wt`, `reflect_lock`, `append_memory_index`, `memory_index_lint`,
-`boot_budget`, `memory_hygiene_canary`, `notes_config`) from that directory.
-The hooks and the `CLAUDE.md` lines come out by hand too (the
-`.bak-session-notes` copies are the files as they were before the first install): delete every entry under `SessionStart`,
-`UserPromptSubmit`, `Stop`, `Notification` and `PostToolUse` that points at
-this repo, and the `## Session tools` block from any `CLAUDE.md` that has it. (`make hooks`
-is unrelated: it only points this repo's own git at `.githooks` for the
-pre-commit leak scan, not Claude Code's hooks.)
+**Uninstall:** `sh install.sh --uninstall [--all] [--codex] [--bin-dir DIR] [--yes] [--dry-run]`
+(`bin/uninstall.py`) takes back what install wrote, and only that. It selects the agent the way install
+does, one per run: `--codex` is Codex only, anything else is Claude. Run it once for each agent you
+installed. Two things serve both agents: the LaunchAgents and the command links in `--bin-dir`. A run
+for one agent leaves them, with a `left:` line saying why, while the other agent is still installed for
+this checkout, and the last run removes them. Pass the same `--bin-dir` you gave the install, or the
+command links are not looked at. `--dry-run` prints a `would remove:` line per item (and a `would remove with the ... uninstall (the last run):` line per shared item it would leave) and writes nothing; a
+real run asks once (`Remove N items? [y/N]`, skipped by `--yes`), prints a `removed:` line per item, then
+a summary. A step that fails prints an `error:` line naming the item, the rest still run, and the exit
+code is nonzero.
+
+- Shared (removed by the last agent's run): the LaunchAgents whose plist runs this checkout
+  (`launchctl bootout`, then the plist; if bootout fails and the job is still loaded, the plist is kept
+  and a `left:` line says so) and the command links in `--bin-dir` that point into this checkout.
+- Claude: the skill links in `~/.claude/skills` that point into this checkout; this checkout's hook entries and the `SESSION_NOTES` value in
+  `settings.json` (`autoMode.environment` is left: `environment_render.py` wrote it from your `environment.md`); in `CLAUDE.md` the Session tools section (only when it is word for word what
+  install writes), the standing-rules `@import` lines and the marked global-store block.
+- Codex: the skill links in `~/.codex/skills`; this checkout's entries in `hooks.json`; the launcher
+  `~/.local/bin/session-notes` (when it runs this checkout and no remaining hook uses it); in
+  `config.toml` the appended `[shell_environment_policy]` and `[sandbox_workspace_write]` tables
+  (only when they hold nothing of yours), the default model lines (only at the values install set)
+  and the marked environment block; the `codex_save` allow rules and the marked environment block in
+  `rules/default.rules`; the marked block in `AGENTS.md`; the `build` and `review` profile files when
+  unchanged.
+
+Anything it cannot prove is its own is left, and a `left:` line says what and how to remove it by
+hand: a link to somewhere else, a file where install would have put a link, a hook entry for another
+checkout, an edited Session tools section, a default you changed. It never touches memory stores,
+the state home (`~/.local/state/session-notes`), `environment.md` or session-notes' own
+`config.toml`. Before it edits a file it copies it to `<file>.bak-session-notes-<UTC stamp>`; no
+backup is ever overwritten or pruned, and install's `.bak` copies stay. (`make hooks` is unrelated:
+it only points this repo's own git at `.githooks` for the pre-commit leak scan.)
 
 ### tmux setup
 
@@ -942,7 +962,7 @@ selftest keys (never your own login). It needs both CLIs; `--scenario` requires 
 
 0. Install once, both agents: the window opens first, then a visible pane runs what a new user types, in the
    sandbox: `sh install.sh --all --yes --bin-dir <sandbox bin>`, `sh install.sh --codex --yes`, and
-   `python3 bin/environment_render.py apply --yes` (the dance writes a synthetic `environment.md` first). The
+   `python3 bin/environment_render.py apply --yes` (the dance copies a synthetic `environment.md` in after the two installs, just before the render). The
    output also lands in the same `install-claude.txt`, `install-codex.txt` and `env-apply.txt` logs as the suite's
    off-screen install, and each command's own exit code decides: a failure fails the scene and stops the run.
    Only after it passes are the stores seeded and Codex logged in (the suite still installs, seeds and logs in
@@ -962,7 +982,13 @@ selftest keys (never your own login). It needs both CLIs; `--scenario` requires 
    fails the scene.
 6. Everyone hears about it: the merge writes a live-context line; Codex's `$refresh` shows it.
 7. Separate memories: `/reflect` and `$reflect` each write their own store; `bin/nightly_check.py` reports both clean.
-8. The whole story, replayed: the bus log as a timeline; then the normal teardown (`--keep` keeps the sandbox).
+8. The whole story, replayed: the bus log as a timeline.
+9. One command per agent takes it all back: both sessions end and their processes must exit, the memory stores and the state home
+   are hashed, then a visible pane runs `sh install.sh --uninstall --all --yes --bin-dir <sandbox bin>` and
+   `sh install.sh --uninstall --codex --yes --bin-dir <sandbox bin>` (one per agent, in the installs' order; the
+   shared links and jobs go with the second). The scene passes only when both exit codes are 0, every link the installs made is gone, no hook entry of the checkout is left in `hooks.json`, the launcher
+   and the marked blocks and `@import` lines are gone, both memory stores and the state home hash byte for byte as
+   before, and the stubbed `launchctl` was called only with `bootout`. Then the normal teardown (`--keep` keeps the sandbox).
 
 The consent hook (the Claude `settings.json` and the Codex `hooks.json` entries) and `wt` keep their grants and
 `seen/` markers in the sandbox (they are normally under the user's real home, so the sandbox swaps in two small

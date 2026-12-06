@@ -12,7 +12,7 @@ Two jobs, each installed only after a yes:
     python3 launch_agents.py status
     python3 launch_agents.py install nightly-check [--yes] [--dry-run]
     python3 launch_agents.py install bus-nudge [--yes] [--dry-run]
-    python3 launch_agents.py uninstall bus-nudge
+    python3 launch_agents.py uninstall bus-nudge [--bootout]
     python3 launch_agents.py --selftest
 
 macOS only for now. Logs: ~/Library/Logs/session-notes/<job>.{out,err}.
@@ -128,13 +128,39 @@ def install(job, dry=False, yes=False, home=None, ask=None, out=None, run=subpro
     return 0
 
 
-def uninstall(job, home=None, out=None, run=subprocess.run):
+def bootout_argv(job, uid=None):
+    return ["launchctl", "bootout", "gui/%d/%s" % (os.getuid() if uid is None else uid, label(job))]
+
+
+def runs_checkout(job, repo, home=None):
+    """True when the installed plist for `job` runs a script of THIS checkout's bin/ (what
+    install.sh --uninstall must prove before it removes a job)."""
+    try:
+        with open(plist_path(job, home), "rb") as fh:
+            args = plistlib.load(fh)["ProgramArguments"]
+        script = os.path.realpath(os.path.expanduser(args[1]))
+    except (OSError, ValueError, KeyError, IndexError, TypeError, plistlib.InvalidFileException):
+        return False
+    return script.startswith(os.path.join(os.path.realpath(repo), "bin") + os.sep)
+
+
+def uninstall(job, home=None, out=None, run=subprocess.run, bootout=False):
+    """Stop the job and remove its plist. `bootout` stops it with `launchctl bootout` (leaves
+    launchd's disabled-jobs list alone); the default is the older `unload -w`."""
     out = out or sys.stdout
     path = plist_path(job, home)
     if not os.path.exists(path):
         out.write("%s: not installed\n" % job)
         return 0
-    run(["launchctl", "unload", "-w", path], capture_output=True, text=True)
+    r = run(bootout_argv(job) if bootout else ["launchctl", "unload", "-w", path], capture_output=True, text=True)
+    if bootout and r.returncode != 0:
+        # not loaded (never started, or already stopped) is fine; still loaded means the job keeps running
+        # under a plist we are about to delete, so keep the plist and say so
+        loaded = run(["launchctl", "print", bootout_argv(job)[2]], capture_output=True, text=True)
+        if loaded.returncode == 0:
+            out.write("%s: launchctl bootout failed (rc %s: %s) and the job is still loaded; kept %s\n"
+                      % (job, r.returncode, (r.stderr or "").strip(), path))
+            return 1
     os.remove(path)
     out.write("%s: unloaded and removed %s\n" % (job, path))
     return 0
@@ -222,6 +248,33 @@ def selftest():
         uninstall("bus-nudge", home=home, out=Buf(), run=run)
         check("uninstall unloads and removes",
               not installed("bus-nudge", home) and calls[-1][:2] == ["launchctl", "unload"])
+        install("bus-nudge", yes=True, home=home, out=Buf(), run=run, platform="darwin")
+        check("runs_checkout: a plist running this checkout's bus_nudge.py",
+              runs_checkout("bus-nudge", os.path.dirname(BIN), home)
+              and not runs_checkout("bus-nudge", os.path.join(home, "elsewhere"), home)
+              and not runs_checkout("nightly-check", os.path.dirname(BIN), home))
+        uninstall("bus-nudge", home=home, out=Buf(), run=run, bootout=True)
+        check("uninstall --bootout boots the job out, then removes the plist",
+              not installed("bus-nudge", home) and calls[-1][:2] == ["launchctl", "bootout"]
+              and calls[-1][2].endswith("/" + label("bus-nudge")))
+        install("bus-nudge", yes=True, home=home, out=Buf(), run=run, platform="darwin")
+
+        def failing(argv, **kw):
+            class R(object):
+                returncode, stderr = (5 if argv[1] == "bootout" else 0), "boom"   # print says: still loaded
+            return R()
+
+        b = Buf()
+        rc = uninstall("bus-nudge", home=home, out=b, run=failing, bootout=True)
+        check("bootout fails and the job is still loaded: plist kept, rc 1",
+              rc == 1 and installed("bus-nudge", home) and "still loaded" in b.text)
+
+        def not_loaded(argv, **kw):
+            class R(object):
+                returncode, stderr = (5 if argv[1] in ("bootout", "print") else 0), "not found"
+            return R()
+        rc = uninstall("bus-nudge", home=home, out=Buf(), run=not_loaded, bootout=True)
+        check("bootout fails but the job is not loaded: plist removed", rc == 0 and not installed("bus-nudge", home))
         b = Buf()
         install("bus-nudge", yes=True, home=home, out=b, run=run, platform="linux")
         check("not macOS: says so, writes nothing",
@@ -237,6 +290,7 @@ def main(argv=None):
     ap.add_argument("job", nargs="?", choices=JOBS)
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--yes", action="store_true")
+    ap.add_argument("--bootout", action="store_true", help="uninstall: stop the job with launchctl bootout")
     ap.add_argument("--selftest", action="store_true")
     a = ap.parse_args(argv)
     if a.selftest:
@@ -246,7 +300,7 @@ def main(argv=None):
     if a.cmd == "install":
         return install(a.job, dry=a.dry_run, yes=a.yes)
     if a.cmd == "uninstall":
-        return uninstall(a.job)
+        return uninstall(a.job, bootout=a.bootout)
     return status()
 
 
