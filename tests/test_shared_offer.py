@@ -273,6 +273,69 @@ def test_offer_custom_store(tmp):
           all(x.under(tg.snap(x.home).keys()) for x in (b, snug, roomy, empty, gone, d2, d3, same, moved)))
 
 
+def test_offer_dropped_store_key(tmp):
+    """`store` dropped after a session recorded the custom store: the offer never says "empty" while any
+    old Claude store holds memory, and never prints a failing or placeholder command."""
+    def dropped_box(name, with_default=False):
+        cust = os.path.join(tmp, name + "-custom")
+        b = scope_box(tmp, name, scope_extra='store = "%s"\n' % cust, seed=False)
+        b.custom = cust
+        w(os.path.join(cust, "RESUME.md"), "# RESUME\n\n- the recorded custom line\n")
+        if with_default:
+            w(os.path.join(b.pold_claude, "RESUME.md"), "# RESUME\n\n- default claude line\n")
+        hook(b, "claude")   # a session with `store` set records the custom store in the ledger
+        ledger = os.path.join(b.home, ".local", "state", "session-notes", "shared", "custom-stores.json")
+        check("%s: control, the custom store is in the ledger" % name,
+              os.path.isfile(ledger) and cust in open(ledger).read(), ledger)
+        w(b.cfg, open(b.cfg).read().replace('store = "%s"\n' % cust, ""))
+        return b
+
+    def cmd_of(ctx):
+        return ctx.split("Preview: ", 1)[1].split(". Not now: ", 1)[0] if "Preview: " in ctx else ""
+
+    one = dropped_box("drop-one")
+    for agent in AGENTS:
+        rc, ctx, msg, out, err = hook(one, agent)
+        cmd = cmd_of(ctx)
+        check("%s: recorded store with content, `store` dropped: never 'empty', no placeholder" % agent,
+              rc == 0 and err == "" and "empty" not in ctx and "nothing to copy" not in ctx
+              and "<the one folder" not in ctx and (out.strip() == "" or cmd), (out, err))
+        p = subprocess.run(["sh", "-c", cmd], env=dict(one.env, TMPDIR=tmp), capture_output=True, text=True, cwd=one.home) if cmd else None
+        check("%s: the offered plan command exits 0 and reads the recorded store" % agent,
+              p is not None and p.returncode == 0 and "source claude: %s (1 files)" % one.custom in p.stdout,
+              (cmd, p and p.stdout, p and p.stderr))
+    both = dropped_box("drop-both", with_default=True)
+    check("recorded store AND default Claude store with content, `store` dropped: silent (both agents)",
+          all(silent(both, a) for a in AGENTS))
+    check("everything written sits under the sandbox", all(x.under(tg.snap(x.home).keys()) for x in (one, both)))
+
+
+def test_offer_ledger_warn_quiet(tmp):
+    """recorded_conflict warns on stderr about an unreadable ledger on a migrated scope; the offer never does."""
+    import contextlib
+    import io
+    import notes_config
+    sys.path.insert(0, BIN)
+    import shared_store
+    b = scope_box(tmp, "quiet")
+    os.environ["HOME"] = b.home
+    cfg = notes_config.load(b.cfg, env={"SESSION_NOTES_AGENT": "claude"})
+    scope = cfg["scopes"][0]
+    w(os.path.join(scope["store"], shared_store.MIGRATION_MANIFEST), "Merged by shared_store.py migrate from:\n")
+    w(shared_store.ledger_path(cfg), "{not json")
+    check("fixture: the corrupt ledger and the manifest sit under the sandbox",
+          b.under([shared_store.ledger_path(cfg), scope["store"]]))
+    loud = io.StringIO()
+    with contextlib.redirect_stderr(loud):
+        shared_store.recorded_conflict(cfg, scope, None)
+    check("control: recorded_conflict warns by default", "WARN the custom-store ledger" in loud.getvalue(), loud.getvalue())
+    quiet = io.StringIO()
+    with contextlib.redirect_stderr(quiet):
+        shared_store.recorded_conflict(cfg, scope, None, quiet=True)
+        shared_store.offer_line(cfg, b.project)
+    check("quiet=True and the offer path emit no warning", quiet.getvalue() == "", quiet.getvalue())
+
+
 def test_offer_single_agent(tmp):
     only_claude = scope_box(tmp, "sa-claude", codex=False, seed=False)  # seeding would create ~/.codex
     w(os.path.join(only_claude.pold_claude, "RESUME.md"), "# RESUME\n\n- claude line\n")
@@ -330,7 +393,7 @@ def main():
     try:
         for fn in (test_offer_shown, test_offer_empty_stores, test_offer_silent_cases, test_offer_decline,
                    test_offer_pack_fit, test_offer_command_works, test_offer_custom_store,
-                   test_offer_single_agent, test_offer_with_warning, test_offer_config):
+                   test_offer_dropped_store_key, test_offer_ledger_warn_quiet, test_offer_single_agent, test_offer_with_warning, test_offer_config):
             fn(tmp)
     finally:
         if real_home is not None:
