@@ -1035,7 +1035,16 @@ login keychain first: `security unlock-keychain`), and no `sn-watch` link left o
   unscanned (the guard still scans the rest of the run, and the held final table).
 - The film runs the dance WITHOUT `--no-hold-final`: the dance holds its final table (window, sandbox and status file stay)
   while the film captions it, then the film ends it with SIGTERM, which in that hold is the runner's own clean quit and
-  teardown (exit 0). A nonzero exit is reported as failed scenes.
+  teardown (exit 0). A nonzero exit at the table is reported as failed scenes; an end anywhere else (the film was
+  interrupted, or the run threw) is reported as aborted, and a dance that does not end within 180 s is killed.
+- The runner is started in its own process group, so a terminal Ctrl-C or a closed terminal reaches only the film. The
+  film then continues the runner, sends it SIGTERM once (its own teardown runs), waits for it, kills TourKit's own tmux
+  servers and exits with 128 plus the signal number. While it is ending the dance no card or caption stops the runner again,
+  and a second Ctrl-C kills the runner's group at once instead of waiting out the 180 s. An end before the final table is
+  reported with its exit code or the signal that killed it, and the film checks that the `sn-watch` link and the sandbox
+  are gone (or names what is still there). If the runner had to be killed, the film prints what may be left
+  behind: the `sn-watch` link, the tmux server on it (`tmux -L sn-watch kill-server`) and the sandbox, which holds the
+  Codex `auth.json` and must be removed by hand.
 - Captions are pinned on text the harness or the tools print (the status note, the merge ask, the guard's refusal, the
   timeline lines), with the scene's status row as the fallback. The scene's PASS and the sandbox's logs back them
   (`t.must`), not the pinned text itself.
@@ -1043,7 +1052,7 @@ login keychain first: `security unlock-keychain`), and no `sn-watch` link left o
   scripts after a first look. Typed lines, answers and results stay at 1x.
 - A take writes its work files to `tests/live/out/` (ignored by git); pass `--out DIR` to put them elsewhere.
 - `python3 tests/test_dance_film.py` (in `make test`) keeps the storyboard's chapter titles equal to `dance.py`'s and runs
-  `tests/dance_film_flow_test.ts` (node 23+; skipped with a printed line otherwise): the film's live logic against a
+  `tests/dance_film_flow_test.ts` (node 23.6+; skipped with a printed line otherwise): the film's live logic against a
   scripted status file, with the runner held at the final table.
 
 #### Status file

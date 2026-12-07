@@ -38,11 +38,11 @@
 // Needs the same as `make dance-watch`: Keychain keys for both CLIs, tmux, vhs, and no `sn-watch`
 // link left behind. Over SSH, unlock the login keychain first (`security unlock-keychain`).
 
-import { spawn, type ChildProcess } from "node:child_process";
-import { closeSync, existsSync, mkdtempSync, openSync, readFileSync } from "node:fs";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { closeSync, existsSync, lstatSync, mkdtempSync, openSync, readFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { endDance, playFinish, playScene, REALDIRS, type IO, type Scene, type UI } from "./dance_film_flow.ts";
+import { FINAL_CAPTION, guardSignals, makeEnder, playFinish, playScene, REALDIRS, REALDIRS_SUB, type IO, type Scene, type UI } from "./dance_film_flow.ts";
 
 // TourKit is a separate checkout (run.ts loads this film and sets TOURKIT_HOME), so there is no relative path to its
 // types from here; the film only uses TermTour's documented methods (core/terminal.ts).
@@ -119,11 +119,14 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const esc = (x: string) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 let dance: ChildProcess | null = null;
-let exited = false, exitCode: number | null = null;
+let exited = false, exitCode: number | null = null, exitSignal: string | null = null;
+let ender: ReturnType<typeof makeEnder> | null = null;
 let statusPath = "", logPath = "";
 const status = (): any => { try { return JSON.parse(readFileSync(statusPath, "utf8")); } catch { return null; } };
 const logs = () => join(dirname(statusPath), "logs");
-const freeze = (on: boolean) => { if (dance && !exited) try { dance.kill(on ? "SIGSTOP" : "SIGCONT"); } catch { /* gone */ } };
+const rawFreeze = (on: boolean) => { if (dance && !exited) try { dance.kill(on ? "SIGSTOP" : "SIGCONT"); } catch { /* gone */ } };
+/** Once the dance is being ended, nothing may stop it again (its teardown must not be delayed by a card). */
+const freeze = (on: boolean) => (ender ? ender.freeze(on) : rawFreeze(on));
 const logTail = () => { try { return readFileSync(logPath, "utf8").trim().split("\n").slice(-12).join("\n"); } catch { return ""; } };
 
 /** Polls until ok(); false on timeout. Throws if the dance ended and nothing more can change. */
@@ -137,10 +140,43 @@ async function until(ok: () => boolean, ms: number, every = 150) {
   return true;
 }
 
+const rawIo: IO = {
+  status, freeze: rawFreeze, sleep, until,
+  logFilled: (name) => { const f = join(logs(), name); return existsSync(f) && readFileSync(f, "utf8").trim() !== ""; },
+};
 const io: IO = {
   status, freeze, sleep, until,
   logFilled: (name) => { const f = join(logs(), name); return existsSync(f) && readFileSync(f, "utf8").trim() !== ""; },
 };
+
+const sn = () => join(process.env.TMUX_TMPDIR || "/tmp", `tmux-${process.getuid?.() ?? 0}`, "sn-watch");
+const exists = (f: string) => { try { lstatSync(f); return true; } catch { return false; } };
+const sandbox = () => (statusPath ? dirname(statusPath) : "");
+/** What the dance's teardown should have removed and the film can see is still there. */
+const leftovers = () => [exists(sn()) ? `the sn-watch link (${sn()}; and the tmux server on it: tmux -L sn-watch kill-server)` : "",
+  sandbox() && exists(sandbox()) ? `the sandbox ${sandbox()} (holds the Codex auth.json: remove it)` : ""].filter(Boolean);
+
+/** Says how the dance ended, only what the code established. */
+function report(endedAs: string) {
+  const how = ender?.wasHurried() ? "killed" : endedAs;
+  const sig = exitSignal ? `signal ${exitSignal}` : `exit code ${exitCode}`;
+  const left = leftovers();
+  const label = how === "failed scenes" ? `ended at its table with ${sig} (failed scenes, see its log)`
+    : how === "aborted" ? `ended before its final table with ${sig}`
+    : how;
+  console.log(`dance: ${label}; log ${logPath}`);
+  if (how === "killed" || ender?.wasHurried()) {
+    console.log(`dance: it was killed, so its teardown did not run. May be left behind: the sn-watch link (${sn()}), the tmux server ` +
+      `on it (tmux -L sn-watch kill-server), and the sandbox ${sandbox() || "(unknown)"} (holds the Codex auth.json: remove it).`);
+  } else if (how === "aborted" || how === "failed scenes") {
+    console.log(left.length ? `dance: still there after it ended: ${left.join("; ")}` : "dance: its sn-watch link and sandbox are gone");
+  }
+}
+
+/** Ends the dance (once: the signal handler and TourKit's stop() share the call). */
+function finish(): Promise<unknown> {
+  return ender ? ender.end() : Promise.resolve();
+}
 
 const sb: TerminalStoryboard = {
   kind: "terminal",
@@ -172,16 +208,28 @@ const sb: TerminalStoryboard = {
       const fd = openSync(logPath, "a");
       const args = [join(REPO, "tests/live/selftest_live.py"), "--watch", "--scenario", "dance"];
       if (existsSync(LEAK_TERMS)) args.push("--leak-terms", LEAK_TERMS);
-      dance = spawn("python3", args, { cwd: REPO, stdio: ["ignore", fd, fd] });
+      // Its own process group: a terminal Ctrl-C or hangup reaches only the film, which ends the dance once (finish()).
+      // Not unref'd: the film holds the child until stop() has ended it.
+      dance = spawn("python3", args, { cwd: REPO, stdio: ["ignore", fd, fd], detached: true });
       closeSync(fd);
-      dance.on("exit", (code) => { exited = true; exitCode = code; });
+      dance.on("exit", (code, signal) => { exited = true; exitCode = code; exitSignal = signal; });
+      const d = dance;
+      // SIGKILL (the last resort, or a second Ctrl-C) takes the runner's whole group: it is its own group leader.
+      ender = makeEnder(rawIo, { exited: () => exited, code: () => exitCode, kill: (g) => { try { if (g === "SIGKILL" && d.pid) process.kill(-d.pid, "SIGKILL"); else d.kill(g as NodeJS.Signals); } catch { /* gone */ } } },
+        { report });
       console.log(`dance: started (pid ${dance.pid}), log ${logPath}`);
+      // The runner is often SIGSTOPped (cards, captions) and then never sees a pending signal: on Ctrl-C, a closed
+      // terminal or a kill, continue it, ask it to quit, wait for its teardown, and leave TourKit's own servers.
+      guardSignals(process, async () => {
+        await finish();
+        for (const sock of ["tourkit-dance-film", "tourkit-dance-film-agents"]) spawnSync("tmux", ["-L", sock, "kill-server"]);
+      }, (code) => process.exit(code), { again: () => { ender?.hurry(); } });
       // The runner prints its status file's path once its window is open.
       const found = await until(() => { const m = /watch: status file (\S+)/.exec(readFileSync(logPath, "utf8")); if (m) statusPath = m[1]!; return !!statusPath; }, 120000, 300);
-      if (!found) { dance.kill("SIGTERM"); throw new Error(`the dance never printed its status file:\n${logTail()}`); }
+      if (!found) { await finish(); throw new Error(`the dance never printed its status file:\n${logTail()}`); }
       // Hold it at scene 0's title card until the film's own title card has played.
       const first = await until(() => { const s = status(); return !!s && s.id === "install" && s.phase === "title"; }, 120000, 50);
-      if (!first) { dance.kill("SIGTERM"); throw new Error(`the dance never reached its first title:\n${logTail()}`); }
+      if (!first) { await finish(); throw new Error(`the dance never reached its first title:\n${logTail()}`); }
       freeze(true);
       console.log(`dance: held at the install title; status ${statusPath}`);
     }
@@ -191,9 +239,7 @@ const sb: TerminalStoryboard = {
       async stop() {
         // Continue it and ask it to quit: at its held final table SIGTERM is the runner's own clean quit, and its
         // teardown removes the sn-watch link and the sandbox. TourKit never touched its tmux server.
-        if (!dance) return;
-        const how = await endDance(io, { exited: () => exited, code: () => exitCode, kill: (g) => dance!.kill(g as NodeJS.Signals) });
-        console.log(`dance: ${how === "failed scenes" ? `ended with exit code ${exitCode} (failed scenes, see its log)` : how}; log ${logPath}`);
+        await finish();
       },
     };
   },
@@ -232,9 +278,9 @@ const sb: TerminalStoryboard = {
         if (sc.note) await ui.sayNote(sc.note.text, sc.note.match);
         for (const c of sc.caps) await ui.pin(c.text, sc, c.at, c.to);
       }
-      await t.chapter(REALDIRS, "Last, the real home folders are compared with before the run. Nothing changed.");
+      await t.chapter(REALDIRS, REALDIRS_SUB);
       await t.showPanes();
-      await ui.pin("Every scene passed on both agents. This is the harness's own table.", SCENES[0]!);
+      await ui.pin(FINAL_CAPTION, SCENES[0]!);
     }
     await t.outro("Install once.\nBoth agents remember.", "One setup, one memory, two agents.", 3500);
   },
