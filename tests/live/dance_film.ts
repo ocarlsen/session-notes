@@ -42,7 +42,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { closeSync, existsSync, mkdtempSync, openSync, readFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { endDance, FINAL_CAPTION, guardSignals, playFinish, playScene, REALDIRS, REALDIRS_SUB, type IO, type Scene, type UI } from "./dance_film_flow.ts";
+import { endDance, FINAL_CAPTION, guardSignals, once, playFinish, playScene, REALDIRS, REALDIRS_SUB, type IO, type Scene, type UI } from "./dance_film_flow.ts";
 
 // TourKit is a separate checkout (run.ts loads this film and sets TOURKIT_HOME), so there is no relative path to its
 // types from here; the film only uses TermTour's documented methods (core/terminal.ts).
@@ -142,10 +142,18 @@ const io: IO = {
   logFilled: (name) => { const f = join(logs(), name); return existsSync(f) && readFileSync(f, "utf8").trim() !== ""; },
 };
 
-/** Ends the dance and says how; on the killed path says what may be left behind. */
-async function finish() {
-  if (!dance) return;
-  const how = await endDance(io, { exited: () => exited, code: () => exitCode, kill: (g) => dance!.kill(g as NodeJS.Signals) });
+/** Ends the dance and says how; on the killed path says what may be left behind. The first call's promise is kept
+ *  and returned to every later caller (the signal handler, then TourKit's stop()), so CONT and SIGTERM go out once:
+ *  a second SIGTERM would interrupt the runner's teardown. */
+const finishOnce = once(() => doFinish());
+function finish(): Promise<void> {
+  return dance ? finishOnce() : Promise.resolve();
+}
+async function doFinish() {
+  const d = dance!;
+  // SIGKILL (the last resort) takes the runner's whole group: the runner is its own group leader (detached).
+  const kill = (g: string) => { try { if (g === "SIGKILL" && d.pid) process.kill(-d.pid, "SIGKILL"); else d.kill(g as NodeJS.Signals); } catch { /* gone */ } };
+  const how = await endDance(io, { exited: () => exited, code: () => exitCode, kill });
   const label = how === "failed scenes" ? `ended at its table with exit code ${exitCode} (failed scenes, see its log)`
     : how === "aborted" ? `aborted before its final table (exit code ${exitCode}); its own teardown ran`
     : how;
@@ -188,7 +196,9 @@ const sb: TerminalStoryboard = {
       const fd = openSync(logPath, "a");
       const args = [join(REPO, "tests/live/selftest_live.py"), "--watch", "--scenario", "dance"];
       if (existsSync(LEAK_TERMS)) args.push("--leak-terms", LEAK_TERMS);
-      dance = spawn("python3", args, { cwd: REPO, stdio: ["ignore", fd, fd] });
+      // Its own process group: a terminal Ctrl-C or hangup reaches only the film, which ends the dance once (finish()).
+      // Not unref'd: the film holds the child until stop() has ended it.
+      dance = spawn("python3", args, { cwd: REPO, stdio: ["ignore", fd, fd], detached: true });
       closeSync(fd);
       dance.on("exit", (code) => { exited = true; exitCode = code; });
       console.log(`dance: started (pid ${dance.pid}), log ${logPath}`);

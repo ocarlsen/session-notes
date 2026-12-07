@@ -3,7 +3,7 @@
 // then `done` HELD until the film ends it. Run: node tests/dance_film_flow_test.ts (no TourKit, no models).
 // The runner honours SIGSTOP/SIGCONT/SIGTERM like the real one: stopped it makes no progress and ignores
 // SIGTERM, and it writes `running` only some time after it wakes from its title hold.
-import { endDance, FINAL_CAPTION, guardSignals, playFinish, playScene, runPhase, REALDIRS, type IO, type Scene, type UI } from "./live/dance_film_flow.ts";
+import { endDance, FINAL_CAPTION, guardSignals, once, playFinish, playScene, runPhase, REALDIRS, type IO, type Scene, type UI } from "./live/dance_film_flow.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 let bad = 0;
@@ -101,12 +101,21 @@ check("B2: a stopped runner ignores SIGTERM, so CONT had to come first", exited 
   let report = "";
   guardSignals({ on: (sig, fn) => { handlers[sig] = fn; } },
     async () => { report = await endDance(stoppedIo, proc, 3000); calls.push("report:" + report); }, (c) => { exitCode = c; });
-  handlers["SIGINT"]!(); handlers["SIGINT"]!();  // a second Ctrl-C while ending changes nothing
+  handlers["SIGINT"]!(); handlers["SIGINT"]!();  // a second signal while the film is ending the dance changes nothing
   while (exitCode === null) await sleep(10);
   check("N1: Ctrl-C on a stopped runner continues it, terminates it, and waits for its teardown", calls.join() === "CONT,SIGTERM,teardown done,report:aborted", calls.join());
+  check("F1: two concurrent ends send one SIGTERM", calls.filter((c) => c === "SIGTERM").length === 1, calls.join());
   check("N1: the film exits 130 after the teardown", exitCode === 130, String(exitCode));
   check("N7: an end before the final table is labelled aborted, not failed scenes", report === "aborted");
   check("N1: all three signals are guarded", ["SIGINT", "SIGTERM", "SIGHUP"].every((g) => g in handlers));
+}
+
+// ---- F1: the film's finish() keeps its first promise, so a signal and TourKit's stop() together end the dance once
+{
+  let n = 0;
+  const finish = once(async () => { n++; await sleep(30); });
+  await Promise.all([finish(), finish(), finish()]);
+  check("F1: a memoised finish() runs its body once for concurrent callers", n === 1, String(n));
 }
 
 // ---- N3 and N2: a missed note is recorded; the first look runs from the end of the note caption

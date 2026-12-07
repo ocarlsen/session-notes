@@ -150,3 +150,9 @@ export function guardSignals(proc: { on(sig: string, fn: () => void): unknown },
     end().catch(() => {}).finally(() => exit(128 + SIGNUM[sig]!));
   });
 }
+
+/** Runs fn on the first call; every later call (even while the first is still running) gets the first call's promise. */
+export function once<T>(fn: () => Promise<T>): () => Promise<T> {
+  let pr: Promise<T> | null = null;
+  return () => (pr ??= fn());
+}
