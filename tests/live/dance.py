@@ -499,6 +499,19 @@ class Dance(sl.Live):
         for n in (self.CLAUDE_PANE, self.CODEX_PANE):
             self.wait_idle(n, 150)
 
+    # The model scenes that start on a clean screen: the previous scene's output stays out of the next one's
+    # opening frame. The checks read transcripts by run id, never the screen, so a clear that does nothing
+    # costs nothing.
+    CLEAN_SCENES = ("mail", "poem", "guard", "review", "news", "memory")
+
+    def clean_panes(self):
+        """Clears both agent panes before a scene: waits for each to be idle, sends the TUI's own clear key
+        (Ctrl+L) and drops tmux's scrollback for the pane."""
+        for n in (self.CLAUDE_PANE, self.CODEX_PANE):
+            self.wait_idle(n, 60)
+            self.tmux("send-keys", "-t", "=%s:" % n, "C-l")
+            self.tmux("clear-history", "-t", "=%s:" % n)
+
     # -- orchestration --------------------------------------------------------------------------
     def need_both(self):
         if not (self.have["claude"] and self.have["codex"]):
@@ -517,6 +530,8 @@ class Dance(sl.Live):
                         ("guard", self.scene_guard), ("review", self.scene_review), ("news", self.scene_news),
                         ("memory", self.scene_memory), ("replay", self.scene_replay),
                         ("uninstall", self.scene_uninstall)):
+            if fid in self.CLEAN_SCENES:
+                self.clean_panes()
             self.do(fid, "both", fn)
 
     # -- scene 0 --------------------------------------------------------------------------------
@@ -1287,6 +1302,19 @@ def offline_checks(check):
               str(done.get("table")))
         d.results.clear()
         d.panes_of = {}
+        # a model scene starts on a clean screen: both agent panes get Ctrl+L and lose their scrollback
+        sent, idle = [], []
+        d.tmux = lambda *a, **k: sent.append(a)
+        saved_idle, d.wait_idle = d.wait_idle, (lambda n, timeout=90: idle.append(n))
+        d.clean_panes()
+        d.wait_idle = saved_idle
+        want = []
+        for n in (d.CLAUDE_PANE, d.CODEX_PANE):
+            want += [("send-keys", "-t", "=%s:" % n, "C-l"), ("clear-history", "-t", "=%s:" % n)]
+        check("dance: clean_panes clears both agent panes after each is idle",
+              sent == want and idle == [d.CLAUDE_PANE, d.CODEX_PANE], "%s %s" % (sent, idle))
+        check("dance: every model scene after setup starts clean, the shell scenes do not",
+              d.CLEAN_SCENES == ("mail", "poem", "guard", "review", "news", "memory"), str(d.CLEAN_SCENES))
         # B1: the bus log and the nightly record are read where the tools write them (dot directories)
         bus_path, lc_path = d.state_paths()
         if not (bus_path.startswith(d.home + os.sep) and lc_path.startswith(d.home + os.sep)):

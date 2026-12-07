@@ -973,7 +973,9 @@ A scripted story film on the same watch harness (`python3 tests/live/selftest_li
 --scenario dance`, options through `ARGS` as above). A Claude session (left, Sonnet) and a Codex
 session (right, gpt-6.2-sol) work together in the sandbox, one chapter per scene, on the capped
 selftest keys (never your own login). It needs both CLIs; `--scenario` requires `--watch` and refuses
-`--feature`, `--only` and `--codex-alone`. The scenes, in order:
+`--feature`, `--only` and `--codex-alone`. Each model scene from 2 to 7 starts on a clean screen: once both
+agent panes are idle, the dance sends each one Ctrl+L and drops its tmux scrollback (the checks read
+transcripts, never the screen). The scenes, in order:
 
 0. Install once, both agents: the window opens first, then a visible pane runs what a new user types, in the
    sandbox: `sh install.sh --all --yes --bin-dir <sandbox bin>`, `sh install.sh --codex --yes`, and
