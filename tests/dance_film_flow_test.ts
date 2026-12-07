@@ -3,7 +3,7 @@
 // then `done` HELD until the film ends it. Run: node tests/dance_film_flow_test.ts (no TourKit, no models).
 // The runner honours SIGSTOP/SIGCONT/SIGTERM like the real one: stopped it makes no progress and ignores
 // SIGTERM, and it writes `running` only some time after it wakes from its title hold.
-import { endDance, FINAL_CAPTION, guardSignals, makeEnder, once, playFinish, playScene, runPhase, REALDIRS, type IO, type Scene, type UI } from "./live/dance_film_flow.ts";
+import { dividerCol, endDance, FINAL_CAPTION, guardSignals, halfCols, makeEnder, makeUi, once, playFinish, playScene, runPhase, REALDIRS, type IO, type Say, type Scene, type Side, type UI } from "./live/dance_film_flow.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 let bad = 0;
@@ -175,5 +175,123 @@ function fakeRunner(o: { exitsOnTerm: boolean }) {
   setTimeout(() => { phase = "result"; }, 900);
   await runPhase(io3, ui3, sc);
   check("model scene with a note: 6x, then the note captioned at 1x, then 6x again", ev.join() === "fast,note,fast" && sp.every((x) => x === 6), ev.join());
+}
+
+// ---- captions that fire when their subject shows (says): a scripted scene whose screen gains lines at set times
+type Rig = { events: string[]; problems: string[]; frozenAtSay: boolean[]; fastAtSay: boolean[]; spans: number; frozenAtEnd: boolean };
+async function rigScene(says: Say[], shows: Record<string, number>, runMs: number, extra: Partial<Scene> = {}): Promise<Rig> {
+  const sc: Scene = { id: "t", title: "Trig scene", sub: "x", speed: 6, says, caps: [], ...extra };
+  const r: Rig = { events: [], problems: [], frozenAtSay: [], fastAtSay: [], spans: 0, frozenAtEnd: false };
+  let phase = "title", frozen2 = false, inFast = false, t0 = 0;
+  const tick2 = async (ms: number) => { const end = Date.now() + ms; while (Date.now() < end || frozen2) await sleep(5); };
+  const run = (async () => {
+    await tick2(40); phase = "running"; t0 = Date.now();
+    await tick2(runMs);
+    phase = "result"; await tick2(40);
+  })();
+  const key = (at: RegExp, side: Side) => `${side}:${at.source}`;
+  const io2: IO = {
+    status: () => ({ id: sc.id, title: sc.title, phase, result: "PASS" }),
+    freeze: (on) => { frozen2 = on; },
+    sleep,
+    until: async (ok, ms, every = 20) => { const e = Date.now() + ms; while (!ok()) { if (Date.now() > e) return false; await sleep(Math.min(every, 20)); } return true; },
+    logFilled: () => true,
+  };
+  const ui2: UI = {
+    real: true, chapter: async () => {}, showPanes: async () => {}, sayNote: async () => {},
+    pin: async () => {},
+    shows: (at, side) => { const k = key(at, side); return k in shows && phase !== "title" && (shows[k]! < 0 ? phase === "result" : Date.now() - t0 >= shows[k]!); },
+    sayAt: async (x) => { r.events.push(x.text); r.frozenAtSay.push(frozen2); r.fastAtSay.push(inFast); await sleep(30); },
+    fast: async (_s, fn) => { r.spans++; inFast = true; try { return await fn(); } finally { inFast = false; } },
+    must: (ok, what) => { if (!ok) r.problems.push(what); },
+  };
+  await playScene(io2, ui2, sc);
+  r.frozenAtEnd = frozen2;
+  await run;
+  return r;
+}
+const sayA: Say = { text: "say A", side: "claude", at: /prompt A/ };
+const sayB: Say = { text: "say B", side: "codex", at: /prompt B/ };
+{
+  const r = await rigScene([sayA, sayB], { "claude:prompt A": 300, "codex:prompt B": 900 }, 1600);
+  check("says: both captions fire, in their listed order", r.events.join() === "say A,say B", r.events.join());
+  check("says: each caption plays with the runner stopped, and at 1x (outside any fast span)", r.frozenAtSay.every(Boolean) && r.fastAtSay.every((x) => !x), `${r.frozenAtSay} ${r.fastAtSay}`);
+  check("says: the scene plays at speed before, between and after them (a new span each time)", r.spans >= 3, String(r.spans));
+  check("says: the runner is stopped only as the caption is said, and it ends the scene running", !r.frozenAtEnd && r.problems.length === 0, r.problems.join("; "));
+}
+{
+  const r = await rigScene([sayA, sayB], { "codex:prompt B": 200 }, 800);
+  check("says: a caption that never appears is a failure that names it", r.problems.length === 1 && /say A/.test(r.problems[0]!) && /never found its target/.test(r.problems[0]!), r.problems.join("; "));
+  check("says: they fire in their listed order, so one that shows early waits behind the missing one (it is said on the held result)",
+    r.events.join() === "say B" && r.frozenAtSay[0] === true && r.problems.length === 1, `${r.events} ${r.frozenAtSay}`);
+}
+{
+  const r = await rigScene([{ ...sayA, optional: true }, sayB], { "codex:prompt B": 200 }, 800);
+  check("says: an optional caption never seen is no failure and does not block the next one",
+    r.problems.length === 0 && r.events.join() === "say B" && r.fastAtSay[0] === false, `${r.problems} ${r.events}`);
+}
+{
+  const r = await rigScene([sayA], { "claude:prompt A": -1 }, 400);   // -1: on screen only once the result phase is reached
+  check("says: a target that only shows once the scene ended is captioned on the held result, runner stopped",
+    r.events.join() === "say A" && r.frozenAtSay[0] === true && r.problems.length === 0, `${r.events} ${r.problems}`);
+}
+{
+  const r = await rigScene([sayA], { "codex:prompt A": 100 }, 400);
+  check("says: a target on the other side does not count (the side is part of the target)", r.problems.length === 1 && r.events.length === 0, `${r.events} ${r.problems}`);
+}
+
+// ---- the halves: where the divider is, and what the film's UI hands TourKit
+const screenOf = (rows: number, border: number, boxRows = 0) =>
+  Array.from({ length: 3 }, () => "status row").concat(Array.from({ length: rows }, (_, i) => {
+    const l = [...(" ".repeat(border) + "\u2502" + " ".repeat(40))];
+    if (i < boxRows) l[0] = "\u2502";
+    return l.join("");
+  })).join("\n");
+{
+  const scr = screenOf(46, 89, 6);
+  check("halves: the divider is the column that holds the border on most rows, not a box edge on a few", dividerCol(scr) === 89, String(dividerCol(scr)));
+  check("halves: claude is the columns before the divider, codex the columns after it, status the full width",
+    JSON.stringify(halfCols("claude", scr)) === "[0,89]" && JSON.stringify(halfCols("codex", scr)) === "[90,1000]" && halfCols("status", scr) === undefined);
+  check("halves: no divider on screen is null (nothing on a side can be found), a few box edges are no divider",
+    halfCols("claude", "just text\nmore") === null && dividerCol(screenOf(0, 5, 0) + "\n\u2502 a\n\u2502 b") === null);
+  const wideRows = Array.from({ length: 30 }, (_, i) => (i < 4 ? "\u4f60\u597d" + " ".repeat(85) : " ".repeat(89)) + "\u2502 x").join("\n");
+  check("halves: the divider is a cell column: a few rows with wide glyphs left of it do not move it", dividerCol(wideRows) === 89, String(dividerCol(wideRows)));
+  const allWide = Array.from({ length: 30 }, () => "\u4f60" + " ".repeat(87) + "\u2502 x").join("\n");
+  check("halves: wide glyphs count two cells (a border after one wide glyph and 87 spaces is cell 89)", dividerCol(allWide) === 89, String(dividerCol(allWide)));
+  const other = screenOf(46, 60);
+  check("halves: the divider is read off the screen, not fixed at 89", dividerCol(other) === 60);
+}
+{
+  const calls: any[] = [], probs: string[] = [];
+  let screen = screenOf(46, 89);
+  const seen = (at: RegExp, pane: string, w: any) => ({ at: String(at), w });
+  const fakeT: any = {
+    paneScreen: () => screen,
+    shows: (at: RegExp, _pane: string, w: any) => { calls.push({ shows: String(at), w }); return /on screen/.test(String(at)); },
+    say: async (text: string, o: any) => { calls.push({ say: text, o }); },
+    must: (ok: boolean, what: string) => { if (!ok) probs.push(what); },
+    chapter: async () => {}, showPanes: async () => {}, fast: async (_s: number, fn: any) => fn(),
+  };
+  const u = makeUi(fakeT, true);
+  await u.sayAt!({ text: "codex cap", side: "codex", at: /on screen/ }, { id: "x", title: "T", sub: "", caps: [] });
+  await u.sayAt!({ text: "claude cap", side: "claude", at: /on screen/, place: "below" }, { id: "x", title: "T", sub: "", caps: [] });
+  await u.sayAt!({ text: "status cap", side: "status", at: /on screen/ }, { id: "x", title: "T", sub: "", caps: [] });
+  const said = (t: string) => calls.find((c) => c.say === t)?.o;
+  check("UI: a codex caption is limited to the right half and prefers the newest match", JSON.stringify(said("codex cap")?.cols) === "[90,1000]" && said("codex cap")?.last === true && said("codex cap")?.pane === "watch", JSON.stringify(said("codex cap")));
+  check("UI: a claude caption is limited to the left half, and keeps its placement", JSON.stringify(said("claude cap")?.cols) === "[0,89]" && said("claude cap")?.place === "below", JSON.stringify(said("claude cap")));
+  check("UI: a status caption keeps the full width", said("status cap") && !("cols" in said("status cap")) && said("status cap").last === true, JSON.stringify(said("status cap")));
+  calls.length = 0;
+  check("UI: shows looks on one side only (the codex half's columns)", u.shows!(/on screen/, "codex") && JSON.stringify(calls[0]?.w?.cols) === "[90,1000]", JSON.stringify(calls[0]));
+  calls.length = 0;
+  await u.pin("lost cap", { id: "x", title: "Some scene", sub: "", caps: [] }, [/absent one/, /absent two/], undefined, "codex");
+  check("UI: a result caption whose target is absent is a recorded failure and says nothing (no pin on the status row)",
+    probs.length === 1 && /absent one/.test(probs[0]!) && !calls.some((c) => c.say), `${probs} ${JSON.stringify(calls)}`);
+  probs.length = 0; calls.length = 0;
+  await u.pin("status cap", { id: "x", title: "Some scene", sub: "", caps: [] }, [], undefined, "status");
+  check("UI: a status caption with no line targets the scene's own status row; absent, it fails", probs.length === 1 && /Some scene/.test(probs[0]!) && !calls.some((c) => c.say), `${probs}`);
+  screen = "no divider here\nat all";
+  probs.length = 0; calls.length = 0;
+  await u.sayAt!({ text: "no divider", side: "claude", at: /on screen/ }, { id: "x", title: "T", sub: "", caps: [] });
+  check("UI: with no divider on screen a half caption is a failure, and shows is false", probs.length === 1 && !calls.some((c) => c.say) && u.shows!(/on screen/, "claude") === false, `${probs}`);
 }
 process.exit(bad ? 1 : 0);

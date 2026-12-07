@@ -5,6 +5,22 @@
 // SIGSTOP/SIGCONT, waiting) and `ui` (cards, captions, the fast spans, the screen). tests/live/dance_film.ts
 // binds them to the real dance and to TourKit.
 
+/** Which half of the watch screen a caption is about: the Claude pane (left), the Codex pane (right), or the status header (full width). */
+export type Side = "claude" | "codex" | "status";
+
+/** A caption that appears the moment its subject does (a typed prompt, a refusal, a command line), at 1x. */
+export type Say = {
+  text: string;
+  side: Side;
+  /** The line it is about, searched on its side only; the newest match wins (old scrollback never does). */
+  at: RegExp;
+  to?: RegExp;
+  /** Which side of the framed lines the balloon sits on, when the default would cover something that matters. */
+  place?: "above" | "below" | "left" | "right";
+  /** A beat that only some runs have (a fix round after CHANGES): never seen is not a failure, and it never blocks the next one. */
+  optional?: boolean;
+};
+
 export type Scene = {
   id: string;
   /** The dance's chapter title (tests/live/dance.py CHAPTERS; tests/test_dance_film.py compares them). */
@@ -18,8 +34,12 @@ export type Scene = {
   speed?: number;
   /** A line the status note shows mid-scene, captioned when it appears (the runner is stopped briefly meanwhile). */
   note?: { match: RegExp; text: string };
-  /** Captions at the scene's result: preferred lines (first one on screen wins), the text. */
-  caps: { text: string; at?: RegExp[]; to?: RegExp }[];
+  /** Captions that fire mid-scene, each when its target is on screen, in this order (the note above is one more). A
+   *  scene's runner is stopped while one plays. One that never shows is a failure that names it, unless it is optional. */
+  says?: Say[];
+  /** Captions at the scene's result: preferred lines (first one on screen wins), the text. `side` names the half
+   *  (default: the status header, whose own row is the target when `at` is empty). No target on screen is a failure. */
+  caps: { text: string; at?: RegExp[]; to?: RegExp; side?: Side; place?: Say["place"] }[];
   /** Sandbox files (under logs/) that must exist and be non-empty when the scene ends. */
   files?: string[];
 };
@@ -41,16 +61,96 @@ export type UI = {
   showPanes(): Promise<void>;
   /** A caption on the scene's note row (the note's own text is the target). */
   sayNote(text: string, match: RegExp): Promise<void>;
-  /** A caption on the first preferred line on screen, else the scene's status row. */
-  pin(text: string, scene: Scene, at?: RegExp[], to?: RegExp): Promise<void>;
+  /** A caption on the first preferred line on screen on its side (the status side with no line: the scene's own
+   *  status row). When none of them is on screen it records a failure; it never falls back to another row. */
+  pin(text: string, scene: Scene, at?: RegExp[], to?: RegExp, side?: Side, place?: Say["place"]): Promise<void>;
+  /** True when `at` is on screen right now, on that side (no problem recorded). */
+  shows?(at: RegExp, side: Side): boolean;
+  /** The caption of a Say, on its side, framed on its target. */
+  sayAt?(say: Say, scene: Scene): Promise<void>;
   /** Plays what fn waits for at `speed` times, badged. */
   fast<T>(speed: number, fn: () => Promise<T>): Promise<T>;
   must(ok: unknown, what: string): void;
 };
 
+/** The column of tmux's vertical border between the two panes, read off the watch screen (the column that holds
+ *  the border character on most rows), or null when no such column is there. */
+export function dividerCol(screen: string): number | null {
+  const n = new Map<number, number>();
+  for (const line of screen.split("\n")) {
+    let cell = 0;
+    for (const ch of line) {
+      if (ch === "\u2502") n.set(cell, (n.get(cell) ?? 0) + 1);
+      cell += cellsOf(ch);
+    }
+  }
+  let best: number | null = null, most = 0;
+  for (const [col, c] of n) if (c > most) { best = col; most = c; }
+  return most >= 20 ? best : null;
+}
+
+/** Terminal cells one character takes: 2 for wide glyphs (CJK, emoji), 0 for combining marks, else 1. TourKit's `cols`
+ *  counts cells, so the divider is a cell column, and a wide glyph left of the border moves it by one more. */
+export function cellsOf(ch: string): number {
+  const c = ch.codePointAt(0)!;
+  if ((c >= 0x300 && c <= 0x36f) || (c >= 0x200b && c <= 0x200f) || (c >= 0xfe00 && c <= 0xfe0f)) return 0;
+  if ((c >= 0x1100 && c <= 0x115f) || (c >= 0x2e80 && c <= 0xa4cf) || (c >= 0xac00 && c <= 0xd7a3) || (c >= 0xf900 && c <= 0xfaff) ||
+      (c >= 0xfe30 && c <= 0xfe6f) || (c >= 0xff00 && c <= 0xff60) || (c >= 0xffe0 && c <= 0xffe6) ||
+      (c >= 0x1f300 && c <= 0x1f64f) || (c >= 0x1f900 && c <= 0x1f9ff) || (c >= 0x20000 && c <= 0x3fffd)) return 2;
+  return 1;
+}
+
+/** The column range [from, to) a caption's search and frame are limited to: the left half for claude, the right half
+ *  for codex, undefined (the full width) for status, and null when the divider cannot be found on this screen. */
+export function halfCols(side: Side, screen: string): [number, number] | undefined | null {
+  if (side === "status") return undefined;
+  const d = dividerCol(screen);
+  if (d === null) return null;
+  return side === "claude" ? [0, d] : [d + 1, 1000];
+}
+
 export const REALDIRS = "Isolation: the real home stays untouched";
 export const REALDIRS_SUB = "Last, the real home folders are compared with before the run.";
 export const FINAL_CAPTION = "Every scene passed on both agents. This is the harness's own table.";
+
+export const esc = (x: string) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+/** The regex of a scene's own row on the status header ("3/11 \u00b7 Mail between models"). */
+export const statusRowOf = (scene: Scene) => new RegExp(`\\d+/\\d+ \u00b7 ${esc(scene.title.slice(0, 30))}`);
+
+/** The film's UI over TourKit's TermTour (`t`: paneScreen, shows, say, must, chapter, showPanes, fast). Every caption is
+ *  searched on its own half (halfCols) and prefers the newest matching line; one whose target is not on screen is a
+ *  recorded failure, never a pin on another row. `real` false is --check: a stand-in screen with a line on every side. */
+export function makeUi(t: any, real: boolean): UI {
+  const CHECK_ROW = /check: nothing live/;
+  const CHECK_STATUS = /0\/0 - check: nothing live/;
+  /** The columns of a side on the screen as it is now; null when the divider is not there (then nothing on that side can be found). */
+  const colsOf = (side: Side) => halfCols(side, t.paneScreen("watch"));
+  const where = (cols: [number, number] | undefined) => (cols ? { cols } : {});
+  return {
+    real,
+    chapter: (title, sub) => t.chapter(title, sub),
+    showPanes: () => t.showPanes(),
+    sayNote: (text, match) => t.say(text, { pane: "watch", at: real ? match : CHECK_STATUS, soft: true }),
+    shows: (at, side) => { const c = colsOf(side); return c !== null && t.shows(at, "watch", where(c)); },
+    sayAt: async (s) => {
+      const c = colsOf(s.side);
+      if (c === null) { t.must(false, `caption "${s.text}": the divider between the two halves is not on screen`); return; }
+      await t.say(s.text, { pane: "watch", at: real ? s.at : s.side === "status" ? CHECK_STATUS : CHECK_ROW, to: real ? s.to : undefined,
+        place: s.place, soft: true, last: true, ...where(c) });
+    },
+    pin: async (text, scene, at = [], to, side = "status", place) => {
+      const c = colsOf(side);
+      if (c === null) { t.must(false, `caption "${text}": the divider between the two halves is not on screen`); return; }
+      if (!real) return t.say(text, { pane: "watch", at: side === "status" ? CHECK_STATUS : CHECK_ROW, place, soft: true, last: true, ...where(c) });
+      const targets = at.length ? at : side === "status" ? [statusRowOf(scene)] : [];
+      const hit = targets.find((re) => t.shows(re, "watch", where(c)));
+      if (!hit) { t.must(false, `${scene.id}: caption "${text}": none of ${targets.join(", ") || "(no target)"} is on the ${side} side`); return; }
+      return t.say(text, { pane: "watch", at: hit, to, place, soft: true, last: true, ...where(c) });
+    },
+    fast: (speed, fn) => t.fast(speed, fn),
+    must: (ok, what) => t.must(!real || ok, what),
+  };
+}
 
 /** One scene: its title card (the runner held on the title), the running phase, then the result captions. */
 export async function playScene(io: IO, ui: UI, sc: Scene) {
@@ -63,21 +163,38 @@ export async function playScene(io: IO, ui: UI, sc: Scene) {
   io.freeze(false);
   // The runner writes `running` only after it wakes from the title hold: reading now would see `title` still.
   ui.must(await io.until(() => !!here() && here().phase !== "title", 120000), `${sc.id}: it never left its title`);
-  await runPhase(io, ui, sc);
+  const left = await runPhase(io, ui, sc);
   ui.must(await io.until(() => !!here() && here().phase === "result", 120000), `${sc.id}: no result phase`);
   io.freeze(true);  // the result: no model is working; hold it while the captions play
   ui.must(io.status()?.result === "PASS", `${sc.id}: the scene did not PASS (${io.status()?.result})`);
   for (const f of sc.files ?? []) ui.must(io.logFilled(f), `${sc.id}: ${f} is missing or empty`);
-  for (const c of sc.caps) await ui.pin(c.text, sc, c.at, c.to);
+  for (const s of left) {  // a caption whose subject only showed as the scene ended: it still gets its turn, on the held screen
+    if (ui.shows!(s.at, s.side)) await ui.sayAt!(s, sc);
+    else if (!s.optional) ui.must(false, `${sc.id}: the caption "${s.text}" never found its target ${s.at} on the ${s.side} side`);
+  }
+  for (const c of sc.caps) await ui.pin(c.text, sc, c.at, c.to, c.side, c.place);
   io.freeze(false);
 }
 
-/** The running phase of a scene: at speed from the start, 1x only for a caption on its note. */
-export async function runPhase(io: IO, ui: UI, sc: Scene) {
-  let began = Date.now();  // a script scene's first look at 1x is measured from the end of its note caption
+/** The running phase of a scene: at speed from the start; 1x for the note caption and for each caption (`says`) the
+ *  moment its target is on screen, with the runner stopped meanwhile. Returns the captions that never showed during the
+ *  phase (the caller gives them one more look on the held result, then fails the ones still absent). */
+export async function runPhase(io: IO, ui: UI, sc: Scene): Promise<Say[]> {
+  let began = Date.now();  // a script scene's first look at 1x is measured from the end of its last caption
   const running = () => { const s = io.status(); return !!s && s.id === sc.id && s.phase === "running"; };
   let noted = !sc.note;
   const fresh = () => !noted && sc.note!.match.test(io.status()?.note ?? "");
+  const pending = [...(sc.says ?? [])];
+  /** Index of the first pending caption whose target is on screen, in order: an optional one in front that is not
+   *  there is skipped over, a required one in front blocks the rest (they fire in their listed order). */
+  const due = () => {
+    for (let i = 0; i < pending.length; i++) {
+      if (ui.shows!(pending[i]!.at, pending[i]!.side)) return i;
+      if (!pending[i]!.optional) return -1;
+    }
+    return -1;
+  };
+  const every = pending.length ? 200 : 400;
   while (running()) {
     if (fresh()) {  // the runner holds its note a couple of seconds before it acts: stop it while the caption plays
       io.freeze(true);
@@ -87,17 +204,27 @@ export async function runPhase(io: IO, ui: UI, sc: Scene) {
       began = Date.now();
       continue;
     }
+    const k = due();
+    if (k >= 0) {  // its subject is on screen now: stop the runner, say it at 1x, go on
+      io.freeze(true);
+      await ui.sayAt!(pending[k]!, sc);
+      pending.splice(0, k + 1);
+      io.freeze(false);
+      began = Date.now();
+      continue;
+    }
     if (sc.script) {
       if (Date.now() - began >= sc.script.lead * 1000 && noted) {
-        await ui.fast(sc.script.speed, () => io.until(() => !running(), 900000, 400));
+        await ui.fast(sc.script.speed, () => io.until(() => !running() || fresh() || due() >= 0, 900000, every));
       } else await io.sleep(250);
       continue;
     }
-    // A model scene plays at speed from the start, and stops only for a note caption (TourKit forbids a caption
-    // inside a fast span, so the span ends when the note shows up).
-    await ui.fast(sc.speed ?? 6, () => io.until(() => !running() || fresh(), 900000, 400));
+    // A model scene plays at speed from the start, and stops only for a caption (TourKit forbids a caption
+    // inside a fast span, so the span ends when the note or a target shows up).
+    await ui.fast(sc.speed ?? 6, () => io.until(() => !running() || fresh() || due() >= 0, 900000, every));
   }
   ui.must(noted, `${sc.id}: its note never appeared on the status row (dance.py's wording changed?), so it was not captioned`);
+  return pending;
 }
 
 /** After the last scene: the isolation card, then the final table, captioned while the runner HOLDS it (the
@@ -115,7 +242,7 @@ export async function playFinish(io: IO, ui: UI) {
   const s = io.status();
   ui.must(s && s.fail === 0, `the run finished with ${s?.fail} failed scenes`);
   await ui.showPanes();
-  await ui.pin(FINAL_CAPTION, { id: "done", title: "Finished", sub: "", caps: [] }, [/pass\s+\d+\s+fail\s+0/]);
+  await ui.pin(FINAL_CAPTION, { id: "done", title: "Finished", sub: "", caps: [] }, [/pass\s+\d+\s+fail\s+0/], undefined, "status");
 }
 
 /** The end of the run, whatever state the dance is in: continue it (a stopped process ignores SIGTERM), ask it to
