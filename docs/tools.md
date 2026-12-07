@@ -973,7 +973,9 @@ A scripted story film on the same watch harness (`python3 tests/live/selftest_li
 --scenario dance`, options through `ARGS` as above). A Claude session (left, Sonnet) and a Codex
 session (right, gpt-6.2-sol) work together in the sandbox, one chapter per scene, on the capped
 selftest keys (never your own login). It needs both CLIs; `--scenario` requires `--watch` and refuses
-`--feature`, `--only` and `--codex-alone`. The scenes, in order:
+`--feature`, `--only` and `--codex-alone`. Each model scene from 2 to 7 starts on a clean screen: once both
+agent panes are idle, the dance sends each one Ctrl+L and drops its tmux scrollback (the checks read
+transcripts, never the screen). The scenes, in order:
 
 0. Install once, both agents: the window opens first, then a visible pane runs what a new user types, in the
    sandbox: `sh install.sh --all --yes --bin-dir <sandbox bin>`, `sh install.sh --codex --yes`, and
@@ -988,7 +990,7 @@ selftest keys (never your own login). It needs both CLIs; `--scenario` requires 
    replies, and the reply arrives in Claude's next prompt.
 3. A poem, one line each: two rounds over the bus; each line must be in both transcripts.
 4. The guard says no: Claude is asked to add the poem to a tracked `poem.md` on main; the checkout guard
-   refuses; Claude runs `wt new poem` and writes it in the worktree. Main stays untouched. The poem goes in as four consecutive lines under the title, each but the last ending in a backslash (a Markdown hard break).
+   refuses; Claude does what the refusal says (the prompt only asks it to call the branch `poem`) and writes it in the worktree. Main stays untouched. The poem goes in as four consecutive lines under the title, each but the last ending in a backslash (a Markdown hard break).
 5. One builds, the other reviews: Claude commits and runs `wt pr` (stub `gh`); `wt merge` refuses with no review;
    Codex runs `$review 7` on gpt-6.2-sol at low effort; Claude ends on `merge #7?`; the harness types `yes` into
    that pane (a reply that starts with a yes grants; anything after it is an instruction the session follows, and a retraction cancels the merge; the status line says `user types: yes` first, so the film never shows it as a model decision); the
@@ -1016,9 +1018,9 @@ the status note, the state paths and the merge ask read from real transcript sha
 
 `tests/live/dance_film.ts` is a TourKit storyboard that films the dance with a chapter card per scene and a few
 captions on what each scene demonstrates (the message crossing the bus, the hook injecting it, the guard's
-refusal, the merge ask, the live-context line). From a TourKit checkout:
+refusal, the merge ask, the live-context line). From a TourKit checkout with `say(..., { cols, last })` and `shows` (TourKit main since #1):
 
-    node <TourKit>/run.ts tests/live/dance_film.ts --check   # dry run, free: every card and caption, nothing live
+    node <TourKit>/run.ts tests/live/dance_film.ts --check   # dry run, free: every card and caption (it prints the copy), nothing live
     node <TourKit>/run.ts tests/live/dance_film.ts           # the live take (spends the capped OpenAI key)
 
 The live take starts the dance itself (the same command as `make dance-watch`, at normal pace, with
@@ -1045,11 +1047,25 @@ login keychain first: `security unlock-keychain`), and no `sn-watch` link left o
   are gone (or names what is still there). If the runner had to be killed, the film prints what may be left
   behind: the `sn-watch` link, the tmux server on it (`tmux -L sn-watch kill-server`) and the sandbox, which holds the
   Codex `auth.json` and must be removed by hand.
-- Captions are pinned on text the harness or the tools print (the status note, the merge ask, the guard's refusal, the
-  timeline lines), with the scene's status row as the fallback. The scene's PASS and the sandbox's logs back them
-  (`t.must`), not the pinned text itself.
-- A model working (the CLIs' `esc to interrupt` line) plays at 4x with a badge; so do the install and uninstall
-  scripts after a first look. Typed lines, answers and results stay at 1x.
+- Captions name their side (`claude`, `codex` or `status`). The film reads the divider column off the watch screen (the
+  column that holds tmux's border on most rows), limits the search and the frame to that half, and takes the newest
+  matching line, so a balloon never frames a row across both halves or old scrollback. A caption whose target is not on
+  its side is a recorded failure; it never falls back to the status row (a `status` caption with no line targets the
+  scene's own status row).
+- Captions appear when their subject does. Each scene lists them in order (`says`): while the scene plays at speed the film
+  polls the screen, and when the next one's target shows it ends the fast span, stops the runner, says it at 1x and goes
+  on. One that never shows is a failure naming it (an `optional` one, such as the fix beat after a CHANGES verdict, is
+  skipped). Every prompt typed into either agent has one saying why the dance asks it. Result captions (the final table,
+  the status rows) stay at the result.
+- The install, uninstall, replay and nightly panes do not end on a `sleep`: they wait for a release file the runner
+  touches after a short hold, so a stopped runner keeps them on screen. The install and uninstall scripts also stop at
+  each command line (`install_script(..., gated=True)`) until the runner opens that step's gate, so the film can caption
+  a command on a screen that is not moving. Without the film the dance behaves as before, plus a second or two per step.
+- Speed: a model scene's whole running phase plays at 6x with a badge, and drops to 1x only for a note caption (the
+  typed yes). A model's turns last a few seconds, so a "model is busy" rule almost never fired; answers and results stay
+  readable because each caption plays at 1x, with the runner stopped, when its target shows. The install and uninstall scripts play 3 s at 1x
+  from the end of their note caption, then the rest, mostly nearly blank panes, at 8x. Cards carry one sentence each,
+  so the whole line shows in the first beat.
 - A take writes its work files to `tests/live/out/` (ignored by git); pass `--out DIR` to put them elsewhere.
 - `python3 tests/test_dance_film.py` (in `make test`) keeps the storyboard's chapter titles equal to `dance.py`'s and runs
   `tests/dance_film_flow_test.ts` (node 23.6+; skipped with a printed line otherwise): the film's live logic against a

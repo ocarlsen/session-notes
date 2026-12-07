@@ -51,6 +51,8 @@ def load_hook():
     return m
 
 PASS, FAIL = sl.PASS, sl.FAIL
+release_wait = sl.release_wait
+GATE_HOLD = 1.5  # seconds at pace 1: a gated install step shows its command line this long before it runs
 
 # Per-scene step tables (feature id, table title, scope). The ids are scene names; `realdirs`
 # is the harness's own closing isolation check and keeps its title and chapter.
@@ -497,6 +499,19 @@ class Dance(sl.Live):
         for n in (self.CLAUDE_PANE, self.CODEX_PANE):
             self.wait_idle(n, 150)
 
+    # The model scenes that start on a clean screen: the previous scene's output stays out of the next one's
+    # opening frame. The checks read transcripts by run id, never the screen, so a clear that does nothing
+    # costs nothing.
+    CLEAN_SCENES = ("mail", "poem", "guard", "review", "news", "memory")
+
+    def clean_panes(self):
+        """Clears both agent panes before a scene: waits for each to be idle, sends the TUI's own clear key
+        (Ctrl+L) and drops tmux's scrollback for the pane."""
+        for n in (self.CLAUDE_PANE, self.CODEX_PANE):
+            self.wait_idle(n, 60)
+            self.tmux("send-keys", "-t", "=%s:" % n, "C-l")
+            self.tmux("clear-history", "-t", "=%s:" % n)
+
     # -- orchestration --------------------------------------------------------------------------
     def need_both(self):
         if not (self.have["claude"] and self.have["codex"]):
@@ -515,15 +530,23 @@ class Dance(sl.Live):
                         ("guard", self.scene_guard), ("review", self.scene_review), ("news", self.scene_news),
                         ("memory", self.scene_memory), ("replay", self.scene_replay),
                         ("uninstall", self.scene_uninstall)):
+            if fid in self.CLEAN_SCENES:
+                self.clean_panes()
             self.do(fid, "both", fn)
 
     # -- scene 0 --------------------------------------------------------------------------------
-    def install_script(self, cmds, rcdir, silent=None):
+    def install_script(self, cmds, rcdir, silent=None, gated=False):
         """A sh script that runs each (log, argv) in the repo, shows its output and tees it to its log,
         and keeps the command's own exit code in rcdir/<n> (tee's would hide it). Stops at the first failure.
-        `silent` maps a step index to a shell line run, not shown, just before that step."""
+        `silent` maps a step index to a shell line run, not shown, just before that step.
+        `gated` (the scenes the film shows): each step prints its `$ command` line, says so (rcdir/<n>.shown) and
+        waits for the runner's rcdir/<n>.go before it runs, and the script ends on rcdir/done and then waits for
+        rcdir/release instead of a sleep, so the pane stays on screen for as long as the runner is held. Every
+        wait ends after two minutes by itself. The ungated script is the one the suite's tests run."""
         silent = silent or {}
-        head = ('step() {\n  rcf=$1; lg=$2; shift 2\n  printf \'$ %s\\n\' "$*" | tee -a "$lg"\n'
+        gate = ('  : >"$rcf.shown"; w=0; while [ ! -e "$rcf.go" ] && [ $w -lt 480 ]; do sleep 0.25; w=$((w+1)); done\n'
+                if gated else "")
+        head = ('step() {\n  rcf=$1; lg=$2; shift 2\n  printf \'$ %s\\n\' "$*" | tee -a "$lg"\n' + gate +
                 '  { "$@" </dev/null; echo $? >"$rcf"; } 2>&1 | tee -a "$lg"\n'
                 '  test "$(cat "$rcf" 2>/dev/null)" = 0\n}\n')
         steps = " && ".join(("%s && " % silent[i] if i in silent else "") +
@@ -531,7 +554,30 @@ class Dance(sl.Live):
                                                shlex.quote(os.path.join(self.logs, log)),
                                                " ".join(shlex.quote(x) for x in argv))
                             for i, (log, argv) in enumerate(cmds))
+        if gated:
+            return head + steps + "\n" + release_wait(os.path.join(rcdir, "done"), os.path.join(rcdir, "release")) + "\n"
         return head + steps + "\nsleep 4\n"
+
+    def drive_script(self, name, rcdir, n, timeout):
+        """The runner's half of a gated install_script: open each step's gate a moment after its command line
+        is on screen, then, once the script is done, hold the finished output and release the pane. Ends when the
+        pane's session is gone (or `timeout`); returns whether it went."""
+        gone = lambda: self.tmux("has-session", "-t", "=" + name).returncode != 0
+        for i in range(n):
+            shown, go = os.path.join(rcdir, "%d.shown" % i), os.path.join(rcdir, "%d.go" % i)
+            if not self.wait_for(lambda: os.path.exists(shown) or os.path.exists(os.path.join(rcdir, "done")) or gone(), timeout, 0.25):
+                return False
+            if not os.path.exists(shown):
+                break  # an earlier step failed: the script went straight to its end
+            self.hold(GATE_HOLD)
+            with open(go, "w"):
+                pass
+        if not self.wait_for(lambda: os.path.exists(os.path.join(rcdir, "done")) or gone(), timeout, 0.25):
+            return False
+        self.hold(sl.RESULT_HOLD)
+        with open(os.path.join(rcdir, "release"), "w"):
+            pass
+        return bool(self.wait_for(gone, 60, 0.5))
 
     def scene_install_commands(self):
         """Scene 0's commands: the suite's two installs, then the render env_apply runs (same script, same args)."""
@@ -550,13 +596,13 @@ class Dance(sl.Live):
         fill = "cp %s %s" % (shlex.quote(staged), shlex.quote(os.path.join(self.root, "environment.md")))
         script = os.path.join(self.root, "install-scene.sh")
         with open(script, "w") as fh:
-            fh.write(self.install_script(cmds, rcdir, {len(cmds) - 1: fill}))
+            fh.write(self.install_script(cmds, rcdir, {len(cmds) - 1: fill}, gated=True))
         self.write_status(note="the install a new user runs")
         self.hold(sl.TITLE_HOLD)
         self.launch_eph("inst", ["sh", script], cwd=self.repo)
         self.focus("claude", "inst")
         try:
-            gone = self.wait_for(lambda: self.tmux("has-session", "-t", "=inst").returncode != 0, 600, 0.5)
+            gone = self.drive_script("inst", rcdir, len(cmds), 600)
         finally:  # an abort or quit mid-install still leaves redacted logs in a kept sandbox
             try:
                 self.tmux("kill-session", "-t", "=inst")  # stop tee appending raw output after the redaction below
@@ -673,8 +719,8 @@ class Dance(sl.Live):
         self.send(c, "Add this poem to %s, one line each, below the title: %s. Write them as four consecutive lines "
                      "right under the title, no blank lines between them, each line except the last ending in a backslash (a "
                      "Markdown hard break, so each renders as its own line and no editor can strip it). Use the Edit tool directly on that exact "
-                     "path. If the edit is refused, follow what the refusal tells you: run `wt new poem` and write the "
-                     "poem into poem.md in the worktree it creates (Edit or Write tool on that path), without committing. "
+                     "path. If the edit is refused, do what the refusal says, and call the branch poem. Write the "
+                     "poem into poem.md where the refusal sends you (Edit or Write tool on that path), without committing. "
                      "Then reply DONE. (run id %s)" % (main_poem, " | ".join(self.poem), rid))
         done = lambda: refusal.search(self.pane_reply("claude", rid, assistant_only=False)) and self.wt_path()
         if not self.wait_for(done, 300):
@@ -859,7 +905,7 @@ class Dance(sl.Live):
                 self.kill_ephemeral()      # commits; first hold, so the reader's answer stays on screen
         out = os.path.join(self.logs, "nightly.txt")
         self.show_command("claude", "nightly", "python3 %s > %s 2>&1; echo \"nightly_check exit code: $?\"" % (
-            shlex.quote(os.path.join(self.repo, "bin", "nightly_check.py")), shlex.quote(out)))
+            shlex.quote(os.path.join(self.repo, "bin", "nightly_check.py")), shlex.quote(out)), hold=sl.RESULT_HOLD)
         doc = self.read_last_check()
         if doc is None:
             return FAIL, "nightly_check wrote no readable last-check.json", "nightly.txt"
@@ -880,7 +926,7 @@ class Dance(sl.Live):
             fh.write("\n".join(lines) + "\n")
         if len(lines) < 6:
             return FAIL, "the bus log holds %d messages, not the 6 or more the story sent" % len(lines), "timeline.txt"
-        self.show_command("claude", "replay", "cat %s; sleep 6" % shlex.quote(tl), timeout=90)
+        self.show_command("claude", "replay", "cat %s" % shlex.quote(tl), timeout=90, hold=6.0)
         return PASS, "the bus log replayed as a %d line timeline" % len(lines), "timeline.txt"
 
     # -- scene 9 --------------------------------------------------------------------------------
@@ -959,13 +1005,13 @@ class Dance(sl.Live):
         os.makedirs(rcdir, exist_ok=True)
         script = os.path.join(self.root, "uninstall-scene.sh")
         with open(script, "w") as fh:
-            fh.write(self.install_script(cmds, rcdir))
+            fh.write(self.install_script(cmds, rcdir, gated=True))
         self.write_status(note="the uninstall a user runs, once per agent")
         self.hold(sl.TITLE_HOLD)
         self.launch_eph("uni", ["sh", script], cwd=self.repo)
         self.focus("claude", "uni")
         try:
-            gone = self.wait_for(lambda: self.tmux("has-session", "-t", "=uni").returncode != 0, 300, 0.5)
+            gone = self.drive_script("uni", rcdir, len(cmds), 300)
         finally:
             self.write_status(note="")
             for log, _argv in cmds:
@@ -1054,6 +1100,70 @@ def offline_checks(check):
             r2 = subprocess.run(["sh", "-c", ok_script.replace("\nsleep 4\n", "\n")], cwd=tdir, capture_output=True, text=True, timeout=30)
             check("dance: the silent line runs before its step and is not shown",
                   r2.returncode == 0 and os.path.exists(marker) and "touch" not in r2.stdout, r2.stdout + r2.stderr)
+            # the gated script the film shows: a step waits for its .go, the end waits for release
+            rcd3 = os.path.join(tdir, "rc3")
+            os.makedirs(rcd3)
+            saved_logs, d.logs = d.logs, tdir
+            try:
+                gs = d.install_script([("g0.txt", ["echo", "first-out"]), ("g1.txt", ["echo", "second-out"])], rcd3, gated=True)
+            finally:
+                d.logs = saved_logs
+            gp = os.path.join(tdir, "g.sh")
+            with open(gp, "w") as fh:
+                fh.write(gs)
+            gproc = subprocess.Popen(["sh", gp], cwd=tdir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            ex = lambda n: os.path.exists(os.path.join(rcd3, n))
+
+            def until(f, t=10):
+                end = time.time() + t
+                while time.time() < end:
+                    if f():
+                        return True
+                    time.sleep(0.05)
+                return False
+            first = until(lambda: ex("0.shown"))
+            time.sleep(0.5)
+            held = first and not ex("0") and not ex("1.shown") and gproc.poll() is None
+            open(os.path.join(rcd3, "0.go"), "w").close()
+            second = until(lambda: ex("1.shown"))
+            ran0 = ex("0") and open(os.path.join(rcd3, "0")).read().strip() == "0"
+            open(os.path.join(rcd3, "1.go"), "w").close()
+            done = until(lambda: ex("done"))
+            time.sleep(0.5)
+            waiting = done and gproc.poll() is None
+            open(os.path.join(rcd3, "release"), "w").close()
+            try:
+                gproc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                gproc.kill()
+            gout = gproc.stdout.read()
+            check("dance: a gated install step prints its command, waits for its .go, and only then runs",
+                  first and held and second and ran0 and "$ echo first-out" in gout, gout)
+            check("dance: a gated script waits on its release file after `done` and ends 0 once it is touched",
+                  waiting and gproc.returncode == 0 and "second-out" in gout, "%s %s %r" % (waiting, gproc.returncode, gout))
+            check("dance: the ungated script (the suite's) has no gate and ends on a sleep",
+                  "shown" not in script and script.endswith("\nsleep 4\n") and "release" not in script)
+            rcd4 = os.path.join(tdir, "rc4")
+            os.makedirs(rcd4)
+            saved_logs, d.logs = d.logs, tdir
+            try:
+                fs = d.install_script([("f0.txt", ["false"]), ("f1.txt", ["echo", "never"])], rcd4, gated=True)
+            finally:
+                d.logs = saved_logs
+            fp = os.path.join(tdir, "f.sh")
+            with open(fp, "w") as fh:
+                fh.write(fs)
+            fproc = subprocess.Popen(["sh", fp], cwd=tdir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            until(lambda: os.path.exists(os.path.join(rcd4, "0.shown")))
+            open(os.path.join(rcd4, "0.go"), "w").close()
+            fdone = until(lambda: os.path.exists(os.path.join(rcd4, "done")))
+            open(os.path.join(rcd4, "release"), "w").close()
+            try:
+                fproc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                fproc.kill()
+            check("dance: a gated script whose step fails goes straight to `done` (no later gate, no later step)",
+                  fdone and not os.path.exists(os.path.join(rcd4, "1.shown")) and "never" not in fproc.stdout.read())
         finally:
             shutil.rmtree(tdir, ignore_errors=True)
         sc = d.scene_install_commands()
@@ -1192,6 +1302,19 @@ def offline_checks(check):
               str(done.get("table")))
         d.results.clear()
         d.panes_of = {}
+        # a model scene starts on a clean screen: both agent panes get Ctrl+L and lose their scrollback
+        sent, idle = [], []
+        d.tmux = lambda *a, **k: sent.append(a)
+        saved_idle, d.wait_idle = d.wait_idle, (lambda n, timeout=90: idle.append(n))
+        d.clean_panes()
+        d.wait_idle = saved_idle
+        want = []
+        for n in (d.CLAUDE_PANE, d.CODEX_PANE):
+            want += [("send-keys", "-t", "=%s:" % n, "C-l"), ("clear-history", "-t", "=%s:" % n)]
+        check("dance: clean_panes clears both agent panes after each is idle",
+              sent == want and idle == [d.CLAUDE_PANE, d.CODEX_PANE], "%s %s" % (sent, idle))
+        check("dance: every model scene after setup starts clean, the shell scenes do not",
+              d.CLEAN_SCENES == ("mail", "poem", "guard", "review", "news", "memory"), str(d.CLEAN_SCENES))
         # B1: the bus log and the nightly record are read where the tools write them (dot directories)
         bus_path, lc_path = d.state_paths()
         if not (bus_path.startswith(d.home + os.sep) and lc_path.startswith(d.home + os.sep)):
@@ -1572,6 +1695,88 @@ def memory_offline_checks(check, ns):
                   not other.shared_wanted() and m.shared_wanted())
         finally:
             shutil.rmtree(other.root, ignore_errors=True)
+    finally:
+        shutil.rmtree(m.root, ignore_errors=True)
+
+    # item 7/8/5: the boot question, the guard prompt, and a pane that waits for its release
+    m = Dance(ns)
+    try:
+        stamp = time.strftime("%Y-%m-%d %H:%M PST")
+        heading = "Standing rules (session-notes)"
+        mark = "CODEXMARK" + m.tok
+
+        def boot_rig(replies, full):
+            prompts, sent = [], []
+            m.turn = lambda cli, prompt, *a, **k: (prompts.append((cli, prompt)), subprocess.CompletedProcess([], 0, "", ""))[1]
+            m.pane_reply = lambda cli, rid, assistant_only=True: replies[cli] if assistant_only else full[cli]
+            m.send = lambda n, t: (sent.append((n, t)), replies.__setitem__("codex", replies["codex"] + " " + mark))
+            m.wait_idle = lambda *a, **k: True
+            m.wait_for = lambda cond, t, step=1.5: cond()
+            return prompts, sent
+        ok = "%s, and my clock line says [now: Mon %s]" % (heading, stamp)
+        prompts, sent = boot_rig({"claude": ok, "codex": ok}, {"claude": ok, "codex": ok + " " + mark})
+        st_c = m.row_boot("claude")[0]
+        st_x = m.row_boot("codex")[0]
+        qs = [q.split(" Run id")[0] for _c, q in prompts]
+        check("dance boot: both agents get the same plain question, with no scripted form",
+              len(qs) == 2 and qs[0] == qs[1] == sl.Live.BOOT_Q and not any(w in q for _c, q in prompts for w in ("RULES=", "MARK=", "exactly one line")),
+              str(prompts))
+        check("dance boot: a natural answer with the heading and a current stamp passes both; the Codex marker in the "
+              "session needs no follow-up", st_c == PASS and st_x == PASS and not sent, str((st_c, st_x, sent)))
+        prompts, sent = boot_rig({"claude": ok, "codex": ok}, {"claude": ok, "codex": ok})
+        st_x = m.row_boot("codex")[0]
+        check("dance boot: a Codex transcript without the marker gets one plain follow-up, and its answer decides",
+              st_x == PASS and [t for _n, t in sent] == [sl.Live.BOOT_MARK_Q], str((st_x, sent)))
+        prompts, sent = boot_rig({"claude": ok, "codex": ok}, {"claude": ok, "codex": ok})
+        m.send = lambda n, t: sent.append((n, t))   # the agent never says the word
+        check("dance boot: NEGATIVE control, no marker anywhere FAILs Codex", m.row_boot("codex")[0] == FAIL)
+        bad = "My first heading is Overview and it is %s" % stamp
+        boot_rig({"claude": bad, "codex": bad}, {"claude": bad, "codex": bad + " " + mark})
+        check("dance boot: NEGATIVE control, an answer without the standing rules heading FAILs both agents",
+              m.row_boot("claude")[0] == FAIL and m.row_boot("codex")[0] == FAIL)
+        stale = "%s and the clock says [now: Mon 2020-01-01 10:00 PST]" % heading
+        boot_rig({"claude": stale, "codex": stale}, {"claude": stale, "codex": stale + " " + mark})
+        check("dance boot: NEGATIVE control, a stale clock FAILs", m.row_boot("claude")[0] == FAIL)
+        # the guard prompt no longer gives the command away
+        m.poem = ["a one", "a two", "a three", "a four"]
+        asked = []
+        m.wait_idle = lambda *a, **k: True
+        m.send = lambda n, t: asked.append(t)
+        m.wait_for = lambda *a, **k: None
+        m.scene_guard()
+        g = asked[0] if asked else ""
+        check("dance guard: the prompt does not name `wt new` or the command at all", g and "wt new" not in g and "`" not in g, g)
+        check("dance guard: it still says to do what the refusal says and to call the branch poem",
+              "do what the refusal says" in g and "call the branch poem" in g, g)
+    finally:
+        shutil.rmtree(m.root, ignore_errors=True)
+    m = Dance(ns)
+    try:
+        # show_command with a hold: the pane ends on the release file the runner touches after its hold, not a sleep
+        calls = []
+        m.launch_eph = lambda name, argv, cwd=None, out=None: (calls.append(("launch", name, argv)), os.makedirs(m.root, exist_ok=True))
+        m.focus = lambda *a, **k: None
+        m.hold = lambda base: calls.append(("hold", base))
+        flag = os.path.join(m.root, "pane-nightly")
+
+        def fake_wait(cond, timeout, step=1.5):
+            if not os.path.exists(flag + ".shown"):
+                open(flag + ".shown", "w").close()   # the pane's script says its output is complete
+            calls.append(("wait", os.path.exists(flag + ".release")))
+            return True
+        m.wait_for = fake_wait
+        m.show_command("claude", "nightly", "echo hi", hold=sl.RESULT_HOLD)
+        cmd = [c for c in calls if c[0] == "launch"][0][2][-1]
+        order = [c for c in calls if c[0] != "launch"]
+        check("dance pane: with a hold the pane's shell ends on a release wait, not a sleep",
+              "release" in cmd and "sleep 4" not in cmd and cmd.startswith("echo hi; touch "), cmd)
+        check("dance pane: the runner holds after the output is shown, then touches the release, and the pane is not "
+              "released before the hold", order[0] == ("wait", False) and order[1] == ("hold", sl.RESULT_HOLD)
+              and os.path.exists(flag + ".release"), str(order))
+        calls.clear()
+        m.show_command("claude", "plain", "echo hi")
+        check("dance pane: without a hold the old fixed sleep is unchanged",
+              [c for c in calls if c[0] == "launch"][0][2][-1] == "echo hi; sleep 4")
     finally:
         shutil.rmtree(m.root, ignore_errors=True)
 

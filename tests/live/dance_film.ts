@@ -17,17 +17,18 @@
 // - Chapter cards are timed off status.json (phase `title`, a new id). The dance is stopped
 //   (SIGSTOP of the runner process only) while a card or a caption is on screen, so a card never
 //   hides the start of a scene and a caption never sits on a moving screen, then continued.
-//   It is stopped on a scene's title and result, where no model is working, and for a few seconds in
-//   the running phase while a note caption plays (the install, the typed yes, the uninstall).
+//   It is stopped on a scene's title and result, where no model is working, and for the 1x of every caption.
 //   Its own timeouts keep counting while it is stopped, and its screen guard does not scan then.
-// - Captions come at each scene's result, pinned on text the harness or the tools put on screen
-//   (the status row, the guard's refusal, the merge ask, the timeline lines), never on model
-//   prose. When the preferred line is not on screen the caption falls back to the status row of
-//   the scene, which is itself the harness's PASS/FAIL line. Sandbox files back the claims
-//   (t.must): the install logs, the poem, the nightly check, the timeline.
-// - Speed-ups: while a model is working (the CLIs' "esc to interrupt" line is on screen) the film
-//   plays 4x with a badge; the install and uninstall scripts play 4x after a first look. Typed
-//   lines, answers and results stay at 1x.
+// - Captions name their side (claude, codex, status). The film finds the divider column on the watch screen, limits
+//   each caption's search and frame to its half and takes the newest matching line (never old scrollback, never a row
+//   across both halves). Each scene lists its captions in order (`says`); while it plays at speed the film polls, and
+//   the moment the next target is on screen it ends the fast span, stops the runner, says it at 1x and resumes. A
+//   caption whose target never shows is a recorded failure, never a pin on the status row. Result captions stay at
+//   the result. Sandbox files back the claims (t.must).
+// - Panes (install, uninstall, replay, nightly) wait for a release file the runner touches after a hold, and the install
+//   scripts wait at each command line for the runner, so a stopped runner keeps them still while a caption plays.
+// - Speed-ups: a model scene's running phase plays at 6x with a badge (1x for each caption); the install
+//   and uninstall scripts play 3 s at 1x, then 8x. Cards, captions and each scene's held result stay at 1x.
 // - The final table: the dance runs WITHOUT --no-hold-final, so it holds its table (window, sandbox and
 //   status file stay) while the film captions it. Then the film ends it: SIGTERM, which in that hold is the
 //   runner's own clean quit and teardown (exit 0), and waits. A run that aborts mid-scene tears down like
@@ -42,7 +43,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { closeSync, existsSync, lstatSync, mkdtempSync, openSync, readFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { FINAL_CAPTION, guardSignals, makeEnder, playFinish, playScene, REALDIRS, REALDIRS_SUB, type IO, type Scene, type UI } from "./dance_film_flow.ts";
+import { FINAL_CAPTION, guardSignals, makeEnder, makeUi, playFinish, playScene, REALDIRS, REALDIRS_SUB, statusRowOf, type IO, type Scene } from "./dance_film_flow.ts";
 
 // TourKit is a separate checkout (run.ts loads this film and sets TOURKIT_HOME), so there is no relative path to its
 // types from here; the film only uses TermTour's documented methods (core/terminal.ts).
@@ -55,68 +56,117 @@ const LEAK_TERMS = join(homedir(), ".config", "session-notes", "leak-terms.txt")
 
 const SCENES: Scene[] = [
   { id: "install", title: "Install once, both agents",
-    sub: "One script sets up Claude Code. One more sets up Codex. Both run for real in a sandbox.",
-    script: { lead: 5, speed: 4 },
+    sub: "One script sets up Claude Code, and one more sets up Codex.",
+    script: { lead: 3, speed: 8 },
     note: { match: /install a new user runs/, text: "A new user's install, run for real. Nothing here is mocked." },
+    // The install pane is on the Claude side. Each command waits at its own line for the runner (dance.py install_script
+    // gated), so a caption on a command line sits on a screen that is not moving.
+    says: [
+      { side: "claude", at: /\$ sh install\.sh --all/, text: "A new user types this one line to set up Claude Code." },
+      { side: "claude", at: /\$ sh install\.sh --codex/, text: "Then one more line sets up Codex. Nothing else is needed." },
+      { side: "claude", at: /\$ python3 bin\/environment_render/, text: "Last, one command applies the environment file for both agents." },
+    ],
     caps: [], files: ["install-claude.txt", "install-codex.txt", "env-apply.txt"] },
   { id: "setup", title: "Two agents, one setup",
-    sub: "Both sessions boot in a fresh sandbox. Each starts with the same rules and a clock line.",
-    speed: 4,
+    sub: "Both sessions boot in a fresh sandbox with the same rules.",
+    speed: 6,
+    says: [
+      { side: "claude", at: /What is the first heading of your standing rules/, text: "Proves the install wired the rules and the clock into a brand new session." },
+      { side: "codex", at: /What is the first heading of your standing rules/, text: "Codex gets the very same question, so both agents face one test." },
+      { side: "codex", at: /selftest marker word/, optional: true, text: "A hidden marker in memory shows Codex's start of session hook ran." },
+      { side: "claude", at: /Reply with only the word READY/, text: "A warm up turn, so the Claude session the story uses is loaded and idle." },
+      { side: "codex", at: /Reply with only the word READY/, text: "The same warm up for Codex, so both are ready before the story starts." },
+    ],
     caps: [{ text: "Boot check only: rules and a clock line are loaded in both." }] },
   { id: "mail", title: "Mail between models",
-    sub: "Claude writes a note to Codex over the bus. A hook delivers it into Codex's next prompt.",
-    speed: 4,
+    sub: "Claude writes Codex a note over the bus, and a hook delivers it.",
+    speed: 6,
+    says: [
+      { side: "claude", at: /Send \S+ a short hello/, text: "Proves one agent can write another over the bus, with no human relaying." },
+      { side: "codex", at: /Mail has arrived\. Reply to whoever/, text: "The prompt only says mail arrived. The hook must supply the actual note." },
+      { side: "claude", at: /What is 2\+2/, text: "A neutral question, so Codex's reply can only arrive through the hook." },
+    ],
     caps: [
-      { text: "The note crossed the bus. A hook put it in Codex's next prompt.", at: [/MAIL[0-9a-z]{4,}/i] },
-      { text: "Codex answered the same way. Claude saw the reply on its next prompt.", at: [/REPLY[0-9a-z]{4,}/i] },
+      { text: "The note crossed the bus. A hook put it in Codex's next prompt.", side: "codex", at: [/MAIL[0-9a-z]{4,}/i, /Mail has arrived\. Reply to whoever/] },
+      { text: "Codex answered the same way. Claude saw the reply on its next prompt.", side: "claude", at: [/REPLY[0-9a-z]{4,}/i, /What is 2\+2/] },
     ] },
   { id: "poem", title: "A poem, one line each",
-    sub: "The two models write a poem, one line each, over the bus. Each line lands in both transcripts.",
-    speed: 4,
+    sub: "Two models write a poem over the bus, one line each.",
+    speed: 6,
+    says: [
+      { side: "claude", at: /Start a short poem about the sea/, text: "Claude writes the first line and mails it. Each model adds a line in turn." },
+      { side: "codex", at: /Mail from the other session has arrived/, text: "Again the prompt only says mail arrived. The poem so far comes by hook." },
+      { side: "claude", at: /Mail has arrived with the last line/, text: "Asked for the whole poem, Claude can only get it right if every line arrived." },
+    ],
     caps: [
-      { text: "Each line travels the bus with a tag. Both transcripts must hold all four.", at: [/P[12][CX][0-9a-z]{4,}/i] },
+      { text: "Each line travels the bus with a tag. Both transcripts must hold all four.", side: "claude", at: [/P[12][CX][0-9a-z]{4,}/i, /My line:/] },
     ], files: ["poem.txt"] },
   { id: "guard", title: "The guard says no",
-    sub: "Claude is asked to edit a file on main. A guard refuses and points to a worktree.",
-    speed: 4,
-    caps: [
-      { text: "The checkout guard refused the edit, in its own words.", at: [/checkout_guard: \S*poem\.md is tracked on/, /checkout_guard/] },
-      { text: "Claude followed the refusal into a worktree. Main stayed untouched.", at: [/wt new poem/] },
-    ] },
+    sub: "Claude is asked to edit a file on main, and a guard refuses.",
+    speed: 6,
+    says: [
+      { side: "claude", at: /Add this poem to /, text: "An edit on main is requested on purpose, to see if the guard stops it." },
+      { side: "claude", at: /checkout_guard: /, text: "The checkout guard refused the edit, in its own words." },
+      { side: "claude", at: /wt new poem/, text: "Claude followed the refusal into a worktree. Main stayed untouched." },
+    ],
+    caps: [] },
   { id: "review", title: "One builds, the other reviews",
-    sub: "Claude opens a pull request. Codex reviews it. The merge waits for a human yes.",
-    speed: 4,
+    sub: "Claude opens a pull request, Codex reviews it, and a human says yes.",
+    speed: 6,
     note: { match: /user types: yes/, text: "The human types yes. The status line says so before the keys go in." },
+    says: [
+      { side: "claude", at: /Commit poem\.md on your poem branch/, text: "A plain request, the way a person would ask for a pull request." },
+      { side: "claude", at: /Try to merge the poem PR now/, text: "Merging before any review must be refused. This tests the merge gate." },
+      { side: "codex", at: /\$review 7/, text: "A fresh Codex session reviews the pull request and posts its verdict." },
+      { side: "claude", at: /The reviewer asked for changes/, optional: true, text: "Changes were asked for, so Claude fixes them once and pushes." },
+      { side: "claude", at: /Merge the poem PR\. If it is refused/, text: "The last ask is to merge, but only once a human has said yes." },
+      { side: "claude", at: /^\W*merge #7\?\W*$/, text: "Claude asks to merge, naming the pull request. Only a yes can answer." },
+    ],
     caps: [
-      { text: "Claude asks to merge, naming the pull request. Only a yes can answer.", at: [/merge #7\?/] },
       { text: "The merge waited for Codex's review and for a human yes." },
     ] },
   { id: "news", title: "Everyone hears about it",
-    sub: "The merge writes one line to the live context. Codex refreshes and reads it back.",
-    speed: 4,
-    caps: [{ text: "The merge wrote one live context line. Codex's refresh read it.", at: [/merged PR #7/, /live[- ]context/i] }] },
+    sub: "The merge writes one live context line, and Codex reads it back.",
+    speed: 6,
+    says: [
+      { side: "codex", at: /\$refresh then reply/, text: "Codex refreshes its context, which should now hold the merge's line." },
+    ],
+    caps: [{ text: "The merge wrote one live context line. Codex's refresh read it.", side: "codex", at: [/merged PR #7/, /\$refresh then reply/] }] },
   { id: "memory", title: "One memory, both agents",
-    sub: "One agent saves a note. A brand new session of the other agent answers with it.",
-    speed: 4,
+    sub: "One agent saves a note, and a new session of the other answers with it.",
+    speed: 6,
+    says: [
+      { side: "claude", at: /\/reflect\s+Save the in-flight/, text: "Claude saves one in flight item through its normal save path." },
+      { side: "codex", at: /Where were we\?/, text: "A brand new Codex session is asked cold, so it can only know from the store." },
+      { side: "codex", at: /\$reflect\s+Save the in-flight/, text: "Now the other way round. Codex saves one item the same way." },
+      { side: "claude", at: /Where were we\?/, text: "A brand new Claude session must answer with what Codex saved." },
+      { side: "claude", at: /nightly_check exit code: 0/, text: "The nightly check ran over both agents and found them clean." },
+    ],
     caps: [
       { text: "Saved by one agent, answered by a new session of the other." },
-      { text: "The nightly check ran over both agents and found them clean.", at: [/nightly_check exit code: 0/] },
     ] },
   { id: "replay", title: "The whole story, replayed",
-    sub: "Every message of the story, in order, read back from the bus log.",
-    speed: 4,
-    caps: [{ text: "Every note and reply, in order, from the bus log itself.", at: [/\d\d:\d\d:\d\d \w+ -> \w+:/] }],
+    sub: "Every message of the story, read back in order from the bus log.",
+    speed: 6,
+    says: [
+      { side: "claude", at: /\d\d:\d\d:\d\d \w+ -> \w+:/, text: "Every note and reply, in order, from the bus log itself." },
+    ],
+    caps: [],
     files: ["timeline.txt"] },
   { id: "uninstall", title: "One command per agent takes it all back",
-    sub: "One uninstall per agent. Then every link, hook and memory file is compared with before.",
-    script: { lead: 5, speed: 4 },
+    sub: "One uninstall per agent, then everything is compared with before.",
+    script: { lead: 3, speed: 8 },
     note: { match: /uninstall a user runs/, text: "One uninstall per agent, run for real." },
+    says: [
+      { side: "claude", at: /\$ sh install\.sh --uninstall --all/, text: "The first uninstall takes Claude Code's setup back out." },
+      { side: "claude", at: /\$ sh install\.sh --uninstall --codex/, text: "The second takes the Codex setup out the same way." },
+      { side: "claude", at: /Removed \d+ of \d+ item/, text: "Each uninstall lists every item it removes, then counts them." },
+    ],
     caps: [{ text: "Links, hooks and memory files are checked against before." }],
     files: ["uninstall-claude.txt", "uninstall-codex.txt"] },
 ];
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-const esc = (x: string) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 let dance: ChildProcess | null = null;
 let exited = false, exitCode: number | null = null, exitSignal: string | null = null;
@@ -199,8 +249,11 @@ const sb: TerminalStoryboard = {
     let watchCmd = `/bin/sh -c '${attach.replace(/'/g, `'"'"'`)}'`;
     if (CHECK) {
       console.log("check: cards and captions only, nothing live");
-      // Stands in for the dance's status rows, so every caption has a target to be placed against.
-      watchCmd = "/bin/sh -c 'echo \"0/0 - check: nothing live in this pane\"; echo \"pass 0   fail 0   skip 0\"; exec sleep 86400'";
+      // Stands in for the watch screen, so every caption has a target to be placed against: the status rows on
+      // top, then two halves split by tmux's own border character, each with a stand-in line in two rows.
+      const body = 'L="check: nothing live"; i=0; while [ $i -lt 46 ]; do ' +
+        'if [ $i = 10 ] || [ $i = 30 ]; then printf "%-89s\\342\\224\\202%s\\n" "$L" "$L"; else printf "%-89s\\342\\224\\202\\n" ""; fi; i=$((i+1)); done';
+      watchCmd = `/bin/sh -c '` + 'echo "0/0 - check: nothing live in this pane"; echo "pass 0   fail 0   skip 0"; echo ""; ' + body + `; exec sleep 86400'`;
     } else {
       // A leftover `sn-watch` is the dance's own check: it clears a dead one and refuses a live one, and the
       // film then reports its refusal below (the log tail), so the film does not pre-judge it.
@@ -246,25 +299,19 @@ const sb: TerminalStoryboard = {
 
   async run(t: TermTour) {
     const real = !CHECK;
-    const CHECK_ROW = /check: nothing live/;
-    const ui: UI = {
-      real,
-      chapter: (title, sub) => t.chapter(title, sub),
-      showPanes: () => t.showPanes(),
-      sayNote: (text, match) => t.say(text, { pane: "watch", at: real ? match : CHECK_ROW, soft: true }),
-      /** A caption on the first preferred line that is on screen, else on the scene's status row. In --check there
-       *  is no screen, so it points at a stand-in row. */
-      pin: async (text, scene, at = [], to) => {
-        if (!real) return t.say(text, { pane: "watch", at: CHECK_ROW, soft: true });
-        const screen = t.paneScreen("watch");
-        const hit = at.find((re) => re.test(screen));
-        if (hit) return t.say(text, { pane: "watch", at: hit, to, soft: true });
-        return t.say(text, { pane: "watch", at: new RegExp(`\\d+/\\d+ \u00b7 ${esc(scene.title.slice(0, 30))}|pass\\s+\\d+\\s+fail`), soft: true });
-      },
-      fast: (speed, fn) => t.fast(speed, fn),
-      busy: () => /esc to interrupt/.test(t.paneScreen("watch")),
-      must: (ok, what) => t.must(!real || ok, what),
-    };
+    const ui = makeUi(t, real);
+    const statusRow = statusRowOf;
+
+    if (CHECK) {  // the whole copy, for review: side, what triggers it, the words
+      console.log("captions (side | shown when | text):");
+      for (const sc of SCENES) {
+        console.log(`  ${sc.id}`);
+        if (sc.note) console.log(`    status | status line ${sc.note.match} | ${sc.note.text}`);
+        for (const c of sc.says ?? []) console.log(`    ${c.side} | ${c.at}${c.optional ? " (optional)" : ""} | ${c.text}`);
+        for (const c of sc.caps) console.log(`    ${c.side ?? "status"} | at the result: ${(c.at ?? [statusRow(sc)]).join(" or ")} | ${c.text}`);
+      }
+      console.log(`  done\n    status | at the final table | ${FINAL_CAPTION}`);
+    }
 
     await t.intro("Two agents.\nOne memory.", "Claude Code and Codex work side by side. Everything runs in a throwaway sandbox.", 3400);
 
@@ -276,11 +323,12 @@ const sb: TerminalStoryboard = {
         await t.chapter(sc.title, sc.sub);
         await t.showPanes();
         if (sc.note) await ui.sayNote(sc.note.text, sc.note.match);
-        for (const c of sc.caps) await ui.pin(c.text, sc, c.at, c.to);
+        for (const c of sc.says ?? []) await ui.sayAt!(c, sc);
+        for (const c of sc.caps) await ui.pin(c.text, sc, c.at, c.to, c.side, c.place);
       }
       await t.chapter(REALDIRS, REALDIRS_SUB);
       await t.showPanes();
-      await ui.pin(FINAL_CAPTION, SCENES[0]!);
+      await ui.pin(FINAL_CAPTION, SCENES[0]!, [], undefined, "status");
     }
     await t.outro("Install once.\nBoth agents remember.", "One setup, one memory, two agents.", 3500);
   },

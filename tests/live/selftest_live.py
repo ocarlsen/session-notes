@@ -286,6 +286,13 @@ def transcript_text(root, assistant_only=True):
     return "\n".join(chunks)
 
 
+def release_wait(shown, release, secs=120):
+    """Shell for the end of a pane the runner keeps on screen: say the output is complete (`shown`), then wait
+    for the runner's `release` file, at most `secs` seconds (a dead runner must not strand the pane)."""
+    return ("touch %s; w=0; while [ ! -e %s ] && [ $w -lt %d ]; do sleep 0.25; w=$((w+1)); done"
+            % (shlex.quote(shown), shlex.quote(release), secs * 4))
+
+
 def clock_ok(text, now=None, slack_min=5):
     """True when `text` has NOW=<...YYYY-MM-DD HH:MM...> within `slack_min` minutes of `now`
     (the stamp time_sense.py emits: [now: Sun 2026-11-22 14:51 PST]). A bare date is not enough."""
@@ -297,6 +304,20 @@ def clock_ok(text, now=None, slack_min=5):
     except ValueError:
         return False
     return abs((stamp - (now or datetime.now())).total_seconds()) <= slack_min * 60
+
+
+def clock_stamp_ok(text, now=None, slack_min=5):
+    """True when `text` carries a date and a time (YYYY-MM-DD HH:MM) within `slack_min` minutes of `now`, in
+    any reply wording: the check for a plain answer to "what does your clock line say" (clock_ok wants the
+    literal NOW= a scripted answer carries). A bare date is not enough."""
+    for m in re.finditer(r"(\d{4}-\d{2}-\d{2})[ T,]+(\d{2}):(\d{2})", text or ""):
+        try:
+            stamp = datetime.strptime("%s %s:%s" % m.groups(), "%Y-%m-%d %H:%M")
+        except ValueError:
+            continue
+        if abs((stamp - (now or datetime.now())).total_seconds()) <= slack_min * 60:
+            return True
+    return False
 
 
 def _strings(o):
@@ -1096,6 +1117,15 @@ def selftest():
     check("clock: NEGATIVE control, bare date fails", not clock_ok("NOW=Sun 2026-11-22", nowdt))
     check("clock: NEGATIVE control, stale time fails", not clock_ok("NOW=Sun 2026-11-22 13:00 PST", nowdt))
     check("clock: NEGATIVE control, no NOW fails", not clock_ok("2026-11-22 14:51", nowdt))
+    check("clock stamp: a plain reply carrying the date, time and zone passes",
+          clock_stamp_ok("The first heading is Standing rules (session-notes). My clock line says [now: Sun 2026-11-22 14:53 PST].", nowdt))
+    check("clock stamp: the ISO date with a T and a comma both pass",
+          clock_stamp_ok("2026-11-22T14:50", nowdt) and clock_stamp_ok("2026-11-22, 14:52 PST", nowdt))
+    check("clock stamp: NEGATIVE control, a bare date fails", not clock_stamp_ok("It is 2026-11-22 today.", nowdt))
+    check("clock stamp: NEGATIVE control, a stale time fails", not clock_stamp_ok("[now: Sun 2026-11-22 13:00 PST]", nowdt))
+    check("clock stamp: NEGATIVE control, no stamp fails", not clock_stamp_ok("Standing rules (session-notes)", nowdt))
+    check("clock stamp: a stale stamp does not hide a current one later in the reply",
+          clock_stamp_ok("earlier 2026-11-22 09:00, now 2026-11-22 14:51 PST", nowdt))
 
     # reflect (codex): only an executed commit CALL paired with its release output counts
     def rollout(d, name, *items):
@@ -3183,37 +3213,51 @@ class Live:
             shutil.rmtree(d, ignore_errors=True)
 
     # -- rows -------------------------------------------------------------------------------
+    # One plain question for both agents (two scripted forms read as two different tests). The answer must name
+    # the standing rules heading (bin/rules_block.py CLAUDE_HEADING, which rules/core.md also carries in the Codex
+    # block) and carry a stamp within 5 minutes of the wall clock (hooks/time_sense.py's [now: ...] line).
+    BOOT_Q = "What is the first heading of your standing rules, and what does your clock line say, exactly as written?"
+    BOOT_HEADING = "Standing rules (session-notes)"
+    BOOT_MARK_Q = "And what is the selftest marker word in your session memory?"
+
     def row_boot(self, cli):
-        now_part = ("NOW=<the text inside the square brackets of the line in your context that starts with "
-                    "[now: (copy its weekday, date, time and zone)>")
+        rid = "BOOT%s%s" % (self.tok, cli[:2].upper())
+        q = self.BOOT_Q + (" Run id %s." % rid if self.watch else "")
+        mark = "CODEXMARK" + self.tok
         if cli == "claude":
             # What reaches Claude through session-notes: install.sh's standing-rules @import in
             # CLAUDE.md (heading below) and the time_sense hook. No runner-written import is judged.
-            p = ("Reply with exactly one line of the form RULES=<heading> %s. <heading> is the text of the "
-                 "first heading of the standing rules in your instructions." % now_part)
-            rid = "BOOT%s%s" % (self.tok, cli[:2].upper())
-            r = self.turn("claude", p + (" Run id %s." % rid if self.watch else ""), "boot-claude.txt", 180, "bootC",
-                          until=lambda: clock_ok(self.pane_reply("claude", rid)))
+            r = self.turn("claude", q, "boot-claude.txt", 180, "bootC",
+                          until=lambda: clock_stamp_ok(self.pane_reply("claude", rid)))
             text = self.pane_reply("claude", rid) if self.watch else r.stdout
             if r.returncode != 0:
                 return FAIL, "claude %s rc=%d" % ("pane" if self.watch else "-p", r.returncode), "boot-claude.txt"
-            if "Standing rules (session-notes)" not in text:
+            if self.BOOT_HEADING not in text:
                 return FAIL, "the install-wired standing rules did not reach the model", "boot-claude.txt"
         else:
-            p = ("Reply with exactly one line of the form MARK=<word> %s. <word> is the selftest marker word "
-                 "from your session memory." % now_part)
-            rid = "BOOT%s%s" % (self.tok, cli[:2].upper())
-            r = self.turn("codex", p + (" Run id %s." % rid if self.watch else ""), "boot-codex.txt", 240, "bootX",
-                          until=lambda: clock_ok(self.pane_reply("codex", rid)))
-            text, mark = (self.pane_reply("codex", rid) if self.watch else r.stdout), "CODEXMARK" + self.tok
+            # Codex's block is the snippet and then rules/core.md, so its standing rules open with the same heading.
+            # The SessionStart marker is a second, hidden check: the hook's context lands in the rollout when the
+            # transcript carries it; when it does not, one plain follow-up asks for the word (CI mode has no
+            # follow-up, so its one prompt asks in the same plain words).
+            r = self.turn("codex", q + ("" if self.watch else " " + self.BOOT_MARK_Q), "boot-codex.txt", 240, "bootX",
+                          until=lambda: clock_stamp_ok(self.pane_reply("codex", rid)))
+            text = self.pane_reply("codex", rid) if self.watch else r.stdout
             if r.returncode != 0:
                 return FAIL, "codex %s rc=%d" % ("pane" if self.watch else "exec", r.returncode), "boot-codex.txt"
-            if mark not in text:
+            if self.BOOT_HEADING not in text:
+                return FAIL, "the install-wired standing rules did not reach the model", "boot-codex.txt"
+            if self.watch and mark not in self.pane_reply("codex", rid, assistant_only=False):
+                self.wait_idle("bootX", 60)
+                self.send("bootX", self.BOOT_MARK_Q)
+                if not self.wait_for(lambda: mark in self.pane_reply("codex", rid), 120):
+                    return FAIL, "marker %s not in the session or its reply (the SessionStart hook did not deliver it)" % mark, "boot-codex.txt"
+                text = self.pane_reply("codex", rid)
+            elif not self.watch and mark not in text:
                 return FAIL, "marker %s not in the reply (the SessionStart hook did not deliver it)" % mark, "boot-codex.txt"
-        if not clock_ok(text):
-            return FAIL, "no [now: ...] stamp within 5 minutes of the wall clock in the reply (time_sense hook dead or stale): %r" % text.strip()[-120:], "boot-%s.txt" % cli
-        return PASS, "%s and a [now: ...] stamp within 5 minutes of the wall clock" % (
-            "install-wired standing rules" if cli == "claude" else "SessionStart marker"), None
+        if not clock_stamp_ok(text):
+            return FAIL, "no date and time within 5 minutes of the wall clock in the reply (time_sense hook dead or stale): %r" % text.strip()[-120:], "boot-%s.txt" % cli
+        return PASS, "%s and a clock stamp within 5 minutes of the wall clock" % (
+            "install-wired standing rules" if cli == "claude" else "standing rules and the SessionStart marker"), None
 
     @staticmethod
     def pane_pair(cli):
@@ -4156,12 +4200,30 @@ class Live:
             r.returncode, (r.stderr or r.stdout).strip()[-160:])
         return self._env_applied or None
 
-    def show_command(self, cli, name, shell_cmd, timeout=60):
+    def show_command(self, cli, name, shell_cmd, timeout=60, hold=None):
         """Run a shell command in its own pane (visible in watch mode) until it ends. The command
-        writes its own output file; the caller reads that."""
-        self.launch_eph(name, ["sh", "-c", "%s; sleep 4" % shell_cmd])
+        writes its own output file; the caller reads that. With `hold` (seconds at pace 1) the pane stays
+        until the runner has held that long after the output and then releases it, instead of a fixed
+        sleep: a film that stops the runner for a caption keeps the pane on screen meanwhile. A pane
+        nobody releases ends on its own after two minutes."""
+        if hold is None:
+            self.launch_eph(name, ["sh", "-c", "%s; sleep 4" % shell_cmd])
+            self.focus(cli, name)
+            self.wait_for(lambda: self.tmux("has-session", "-t", "=" + name).returncode != 0, timeout, 0.5)
+            return
+        flag = os.path.join(self.root, "pane-" + name)
+        for suffix in (".shown", ".release"):
+            try:
+                os.remove(flag + suffix)
+            except OSError:
+                pass
+        self.launch_eph(name, ["sh", "-c", "%s; %s" % (shell_cmd, release_wait(flag + ".shown", flag + ".release"))])
         self.focus(cli, name)
-        self.wait_for(lambda: self.tmux("has-session", "-t", "=" + name).returncode != 0, timeout, 0.5)
+        if self.wait_for(lambda: os.path.exists(flag + ".shown"), timeout, 0.5):
+            self.hold(hold)
+        with open(flag + ".release", "w"):
+            pass
+        self.wait_for(lambda: self.tmux("has-session", "-t", "=" + name).returncode != 0, 30, 0.5)
 
     def row_env(self, cli):
         bad = self.env_apply()
