@@ -38,11 +38,11 @@
 // Needs the same as `make dance-watch`: Keychain keys for both CLIs, tmux, vhs, and no `sn-watch`
 // link left behind. Over SSH, unlock the login keychain first (`security unlock-keychain`).
 
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { closeSync, existsSync, mkdtempSync, openSync, readFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { endDance, playFinish, playScene, REALDIRS, type IO, type Scene, type UI } from "./dance_film_flow.ts";
+import { endDance, FINAL_CAPTION, guardSignals, playFinish, playScene, REALDIRS, REALDIRS_SUB, type IO, type Scene, type UI } from "./dance_film_flow.ts";
 
 // TourKit is a separate checkout (run.ts loads this film and sets TOURKIT_HOME), so there is no relative path to its
 // types from here; the film only uses TermTour's documented methods (core/terminal.ts).
@@ -142,6 +142,22 @@ const io: IO = {
   logFilled: (name) => { const f = join(logs(), name); return existsSync(f) && readFileSync(f, "utf8").trim() !== ""; },
 };
 
+/** Ends the dance and says how; on the killed path says what may be left behind. */
+async function finish() {
+  if (!dance) return;
+  const how = await endDance(io, { exited: () => exited, code: () => exitCode, kill: (g) => dance!.kill(g as NodeJS.Signals) });
+  const label = how === "failed scenes" ? `ended at its table with exit code ${exitCode} (failed scenes, see its log)`
+    : how === "aborted" ? `aborted before its final table (exit code ${exitCode}); its own teardown ran`
+    : how;
+  console.log(`dance: ${label}; log ${logPath}`);
+  if (how === "killed") {
+    console.log(`dance: it did not end in time and was killed; its teardown did not run. May be left behind: the sn-watch link ` +
+      `(${join(process.env.TMUX_TMPDIR || "/tmp", `tmux-${process.getuid?.() ?? 0}`, "sn-watch")}), the tmux server on it ` +
+      `(tmux -L sn-watch kill-server), and the sandbox ${statusPath ? dirname(statusPath) : "(unknown)"} (holds the Codex auth.json: remove it).`);
+  }
+  dance = null;
+}
+
 const sb: TerminalStoryboard = {
   kind: "terminal",
   name: "dance-film",
@@ -176,6 +192,12 @@ const sb: TerminalStoryboard = {
       closeSync(fd);
       dance.on("exit", (code) => { exited = true; exitCode = code; });
       console.log(`dance: started (pid ${dance.pid}), log ${logPath}`);
+      // The runner is often SIGSTOPped (cards, captions) and then never sees a pending signal: on Ctrl-C, a closed
+      // terminal or a kill, continue it, ask it to quit, wait for its teardown, and leave TourKit's own servers.
+      guardSignals(process, async () => {
+        await finish();
+        for (const sock of ["tourkit-dance-film", "tourkit-dance-film-agents"]) spawnSync("tmux", ["-L", sock, "kill-server"]);
+      }, (code) => process.exit(code));
       // The runner prints its status file's path once its window is open.
       const found = await until(() => { const m = /watch: status file (\S+)/.exec(readFileSync(logPath, "utf8")); if (m) statusPath = m[1]!; return !!statusPath; }, 120000, 300);
       if (!found) { dance.kill("SIGTERM"); throw new Error(`the dance never printed its status file:\n${logTail()}`); }
@@ -191,9 +213,7 @@ const sb: TerminalStoryboard = {
       async stop() {
         // Continue it and ask it to quit: at its held final table SIGTERM is the runner's own clean quit, and its
         // teardown removes the sn-watch link and the sandbox. TourKit never touched its tmux server.
-        if (!dance) return;
-        const how = await endDance(io, { exited: () => exited, code: () => exitCode, kill: (g) => dance!.kill(g as NodeJS.Signals) });
-        console.log(`dance: ${how === "failed scenes" ? `ended with exit code ${exitCode} (failed scenes, see its log)` : how}; log ${logPath}`);
+        await finish();
       },
     };
   },
@@ -232,9 +252,9 @@ const sb: TerminalStoryboard = {
         if (sc.note) await ui.sayNote(sc.note.text, sc.note.match);
         for (const c of sc.caps) await ui.pin(c.text, sc, c.at, c.to);
       }
-      await t.chapter(REALDIRS, "Last, the real home folders are compared with before the run. Nothing changed.");
+      await t.chapter(REALDIRS, REALDIRS_SUB);
       await t.showPanes();
-      await ui.pin("Every scene passed on both agents. This is the harness's own table.", SCENES[0]!);
+      await ui.pin(FINAL_CAPTION, SCENES[0]!);
     }
     await t.outro("Install once.\nBoth agents remember.", "One setup, one memory, two agents.", 3500);
   },

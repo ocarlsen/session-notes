@@ -3,7 +3,7 @@
 // then `done` HELD until the film ends it. Run: node tests/dance_film_flow_test.ts (no TourKit, no models).
 // The runner honours SIGSTOP/SIGCONT/SIGTERM like the real one: stopped it makes no progress and ignores
 // SIGTERM, and it writes `running` only some time after it wakes from its title hold.
-import { endDance, FINAL_CAPTION, playFinish, playScene, REALDIRS, type IO, type Scene, type UI } from "./live/dance_film_flow.ts";
+import { endDance, FINAL_CAPTION, guardSignals, playFinish, playScene, runPhase, REALDIRS, type IO, type Scene, type UI } from "./live/dance_film_flow.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 let bad = 0;
@@ -88,4 +88,47 @@ check("scene order: card, then captions at the result", events.join("|") === [
 check("B2: the final table was captioned while the dance still held it", finalSaid && finalWhileHeld);
 check("B2: the film ended the held dance with CONT then SIGTERM, and it quit clean", how === "clean" && sig.slice(-2).join() === "CONT,SIGTERM", `${how} ${sig.join()}`);
 check("B2: a stopped runner ignores SIGTERM, so CONT had to come first", exited && states.includes("runner exits"));
+
+// ---- N1: a signal while the runner is stopped continues it, ends it, waits for its teardown, then exits 128+n
+{
+  let frozen2 = true, exited2 = false, term2 = false, code2: number | null = null;
+  const calls: string[] = [];
+  const stoppedIo: IO = { ...io, until: async (ok, ms) => { const e = Date.now() + ms; while (!ok()) { if (Date.now() > e) return false; await sleep(10); } return true; }, status: () => ({ phase: "running" }), freeze: (on) => { calls.push(on ? "STOP" : "CONT"); frozen2 = on; } };
+  const proc = { exited: () => exited2, code: () => code2, kill: (g: string) => { calls.push(g); if (g === "SIGTERM") term2 = true; } };
+  (async () => { while (!(term2 && !frozen2)) await sleep(5); await sleep(40); exited2 = true; code2 = 1; calls.push("teardown done"); })();
+  const handlers: Record<string, () => void> = {};
+  let exitCode: number | null = null;
+  let report = "";
+  guardSignals({ on: (sig, fn) => { handlers[sig] = fn; } },
+    async () => { report = await endDance(stoppedIo, proc, 3000); calls.push("report:" + report); }, (c) => { exitCode = c; });
+  handlers["SIGINT"]!(); handlers["SIGINT"]!();  // a second Ctrl-C while ending changes nothing
+  while (exitCode === null) await sleep(10);
+  check("N1: Ctrl-C on a stopped runner continues it, terminates it, and waits for its teardown", calls.join() === "CONT,SIGTERM,teardown done,report:aborted", calls.join());
+  check("N1: the film exits 130 after the teardown", exitCode === 130, String(exitCode));
+  check("N7: an end before the final table is labelled aborted, not failed scenes", report === "aborted");
+  check("N1: all three signals are guarded", ["SIGINT", "SIGTERM", "SIGHUP"].every((g) => g in handlers));
+}
+
+// ---- N3 and N2: a missed note is recorded; the first look runs from the end of the note caption
+{
+  const sc: Scene = { id: "n", title: "T", sub: "x", script: { lead: 0.3, speed: 4 }, note: { match: /the n note/, text: "n" }, caps: [] };
+  for (const withNote of [false, true]) {
+    let phase = "running", note = "";
+    const log: string[] = [], probs: string[] = [];
+    const t0 = Date.now();
+    let fastAt = 0, noteEnd = 0;
+    const io2: IO = { status: () => ({ id: "n", phase, note }), freeze: () => {}, sleep, until: async (ok, ms) => { const e = Date.now() + ms; while (!ok()) { if (Date.now() > e) return false; await sleep(10); } return true; }, logFilled: () => true };
+    const ui2: UI = { ...ui, sayNote: async () => { await sleep(400); noteEnd = Date.now(); }, fast: async (_s, fn) => { fastAt = Date.now(); return fn(); }, must: (ok, what) => { if (!ok) probs.push(what); } };
+    setTimeout(() => { if (withNote) note = "the n note"; }, 50);
+    setTimeout(() => { phase = "result"; }, 1500);
+    await runPhase(io2, ui2, sc);
+    if (withNote) {
+      check("N2: the 4x span starts a full lead after the note caption ended", fastAt - noteEnd >= 280, `${fastAt - noteEnd} ms`);
+      check("N3: a seen note records no problem", probs.length === 0, probs.join());
+    } else {
+      check("N3: a note that never appears is recorded", probs.some((p) => /note never appeared/.test(p)), probs.join());
+    }
+    void log; void t0;
+  }
+}
 process.exit(bad ? 1 : 0);

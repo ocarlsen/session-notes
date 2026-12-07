@@ -43,7 +43,17 @@ caps = re.findall(r'text: "([^"]+)"', src)
 check("film: captions found", len(caps) >= 10, str(len(caps)))
 check("film: captions are at most 18 words", all(len(c.split()) <= 18 for c in caps),
       str([c for c in caps if len(c.split()) > 18]))
-check("film: no em or en dash anywhere", not re.search("[‒-―⸺⸻]", src))
+check("film: no em or en dash anywhere (film and flow)", not re.search("[\u2012-\u2015\u2e3a\u2e3b]", src + flow))
+flow_text = [re.search(r'%s = "([^"]+)"' % n, flow).group(1) for n in ("REALDIRS_SUB", "FINAL_CAPTION")]
+check("film: the isolation sub and the final caption live in the flow file only (the film imports them)",
+      all(t not in src for t in flow_text) and "FINAL_CAPTION" in src and "REALDIRS_SUB" in src)
+check("film: the flow file's card and caption words are within the limits",
+      len(flow_text[0].split()) <= 22 and len(flow_text[1].split()) <= 18, str(flow_text))
+dance_src = open(os.path.join(ROOT, "tests", "live", "dance.py"), encoding="utf-8").read()
+notes = re.findall(r"match: /([^/]+)/", src)
+check("film: the three note matches are found", len(notes) == 3, str(notes))
+check("film: dance.py still writes each status note the film waits for",
+      all(n in dance_src for n in notes), str([n for n in notes if n not in dance_src]))
 check("film: no sound (a film with sound cannot take the 4x spans)", "sound: false" in src)
 check("film: the film never kills the dance's tmux server (its agents socket is not sn-watch)",
       "agentSocket" not in src and 'tmux -L sn-watch attach -r' in src)
@@ -55,13 +65,14 @@ check("film: scenes with a card have unique captions", len(caps) == len(set(caps
 # The film's live logic against a scripted runner (tests/dance_film_flow_test.ts). Needs node with type stripping.
 node = shutil.which("node")
 ver = subprocess.run([node, "--version"], capture_output=True, text=True).stdout.strip() if node else ""
-major = int(re.match(r"v(\d+)", ver).group(1)) if re.match(r"v(\d+)", ver) else 0
-if major >= 23:
+vm = re.match(r"v(\d+)\.(\d+)", ver)
+major, minor = (int(vm.group(1)), int(vm.group(2))) if vm else (0, 0)
+if (major, minor) >= (23, 6):  # unflagged TypeScript type stripping
     r = subprocess.run([node, os.path.join(ROOT, "tests", "dance_film_flow_test.ts")], capture_output=True, text=True, timeout=120)
     print(r.stdout.rstrip())
     check("flow: the film's live logic passes against a scripted status.json sequence", r.returncode == 0, r.stdout + r.stderr)
 else:
-    print("skip flow: needs node 23+ (type stripping); found %r" % (ver or "no node"))
+    print("skip flow: needs node 23.6+ (type stripping); found %r" % (ver or "no node"))
 
 if fails:
     print("%d failed" % len(fails))

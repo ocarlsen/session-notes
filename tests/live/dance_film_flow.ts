@@ -50,6 +50,7 @@ export type UI = {
 };
 
 export const REALDIRS = "Isolation: the real home stays untouched";
+export const REALDIRS_SUB = "Last, the real home folders are compared with before the run. Nothing changed.";
 export const FINAL_CAPTION = "Every scene passed on both agents. This is the harness's own table.";
 
 /** One scene: its title card (the runner held on the title), the running phase, then the result captions. */
@@ -74,7 +75,7 @@ export async function playScene(io: IO, ui: UI, sc: Scene) {
 
 /** The running phase of a scene: 1x to read, 4x while it works, a caption on its note. */
 export async function runPhase(io: IO, ui: UI, sc: Scene) {
-  const began = Date.now();
+  let began = Date.now();  // a script scene's first look at 1x is measured from the end of its note caption
   const running = () => { const s = io.status(); return !!s && s.id === sc.id && s.phase === "running"; };
   let noted = !sc.note, busySince = 0;
   const fresh = () => !noted && sc.note!.match.test(io.status()?.note ?? "");
@@ -84,6 +85,7 @@ export async function runPhase(io: IO, ui: UI, sc: Scene) {
       await ui.sayNote(sc.note!.text, sc.note!.match);
       noted = true;
       io.freeze(false);
+      began = Date.now();
       continue;
     }
     if (sc.script) {
@@ -98,15 +100,16 @@ export async function runPhase(io: IO, ui: UI, sc: Scene) {
       busySince = 0;
     } else await io.sleep(300);
   }
+  ui.must(noted, `${sc.id}: its note never appeared on the status row (dance.py's wording changed?), so it was not captioned`);
 }
 
 /** After the last scene: the isolation card, then the final table, captioned while the runner HOLDS it (the
  *  dance runs without --no-hold-final, so its window, sandbox and status file stay until the film ends it). */
-export async function playFinish(io: IO, ui: UI, o: { checkOnly?: boolean } = {}) {
+export async function playFinish(io: IO, ui: UI) {
   await io.until(() => { const s = io.status(); return !!s && (s.id === "realdirs" || s.phase === "done"); }, 300000);
   io.freeze(true);
   if (io.status()?.id === "realdirs") {
-    await ui.chapter(REALDIRS, "Last, the real home folders are compared with before the run. Nothing changed.");
+    await ui.chapter(REALDIRS, REALDIRS_SUB);
     await ui.showPanes();
   }
   io.freeze(false);
@@ -120,13 +123,30 @@ export async function playFinish(io: IO, ui: UI, o: { checkOnly?: boolean } = {}
 
 /** The end of the run, whatever state the dance is in: continue it (a stopped process ignores SIGTERM), ask it to
  *  quit (SIGTERM, which the runner turns into its own teardown: the sn-watch link, the sandbox, the tmux server),
- *  and wait. At the held final table that is a clean quit. Returns how it ended. */
+ *  and wait. At the held final table that is a clean quit (exit 0) or, with failed scenes, exit 1; anywhere else it
+ *  is an abort. Returns how it ended. */
 export async function endDance(io: IO, p: { exited(): boolean; code(): number | null; kill(sig: string): void },
-  waitMs = 180000): Promise<"already ended" | "clean" | "failed scenes" | "killed"> {
+  waitMs = 180000): Promise<"already ended" | "clean" | "failed scenes" | "aborted" | "killed"> {
   if (p.exited()) return "already ended";
+  const atTable = io.status()?.phase === "done";
   io.freeze(false);
   p.kill("SIGTERM");
   const ended = await io.until(() => p.exited(), waitMs, 100).catch(() => p.exited());
   if (!ended) { p.kill("SIGKILL"); return "killed"; }
+  if (!atTable) return "aborted";
   return p.code() === 0 ? "clean" : "failed scenes";
+}
+
+const SIGNUM: Record<string, number> = { SIGHUP: 1, SIGINT: 2, SIGTERM: 15 };
+
+/** Ctrl-C, a closed terminal or a kill of the film must not leave a stopped runner behind (it never sees a pending
+ *  SIGTERM): run `end` (endDance and its report), wait for the dance's teardown, then exit 128+signal. */
+export function guardSignals(proc: { on(sig: string, fn: () => void): unknown }, end: () => Promise<void>,
+  exit: (code: number) => void, sigs: string[] = Object.keys(SIGNUM)) {
+  let ending = false;
+  for (const sig of sigs) proc.on(sig, () => {
+    if (ending) return;
+    ending = true;
+    end().catch(() => {}).finally(() => exit(128 + SIGNUM[sig]!));
+  });
 }
