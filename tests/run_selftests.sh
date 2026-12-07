@@ -98,6 +98,12 @@ else
   echo "FAIL tests/test_codex_save_hardening.py"; echo "$out" | grep -v '^ok' | sed 's/^/    /'; fail=1
 fi
 
+if out=$(HOME="$SANDBOX" python3 "$ROOT/tests/test_dance_film.py" 2>&1); then
+  echo "PASS tests/test_dance_film.py"
+else
+  echo "FAIL tests/test_dance_film.py"; echo "$out" | grep -v '^ok' | sed 's/^/    /'; fail=1
+fi
+
 if out=$(python3 "$ROOT/tests/consent_guard.py" --selftest 2>&1); then
   echo "PASS tests/consent_guard.py"
 else

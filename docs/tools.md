@@ -1012,6 +1012,30 @@ launchers that set the same test override the selftests use). The
 `python3 tests/live/selftest_live.py --selftest` covers the scenes' offline parts (titles, plan, argument checks,
 the status note, the state paths and the merge ask read from real transcript shapes, the launchers); the live scenes need your own `--watch` run.
 
+#### Filming the dance
+
+`tests/live/dance_film.ts` is a TourKit storyboard that films the dance with a chapter card per scene and a few
+captions on what each scene demonstrates (the message crossing the bus, the hook injecting it, the guard's
+refusal, the merge ask, the live-context line). From a TourKit checkout:
+
+    node <TourKit>/run.ts tests/live/dance_film.ts --check   # dry run, free: every card and caption, nothing live
+    node <TourKit>/run.ts tests/live/dance_film.ts           # the live take (spends the capped OpenAI key)
+
+The live take starts the dance itself (the same command as `make dance-watch`, at normal pace, with
+`--no-hold-final` and your `leak-terms.txt` when it exists) and shows its `watch` window through a read-only nested
+attach, so nothing in it needs a keypress. Needs `vhs` and `tmux`, the Keychain keys for both CLIs (over SSH unlock the
+login keychain first: `security unlock-keychain`), and no `sn-watch` link left over. How it works:
+
+- TourKit kills the server on its agents socket at start and at stop, so that socket is TourKit's own and never
+  `sn-watch`: the dance's tmux server and its teardown are never touched.
+- Cards are timed off `status.json` (`title` phase, a new id). The dance's runner is stopped (SIGSTOP) while a card or
+  a caption is up, in its title, result and done phases only (no model is working then), and continued after.
+- Captions are pinned on text the harness or the tools print, with the scene's status row as the fallback, and the
+  sandbox's logs back them (`t.must`). The READY boot ping is shown as a boot check, never as a feature.
+- A model working (the CLIs' `esc to interrupt` line) plays at 4x with a badge; so do the install and uninstall
+  scripts after a first look. Typed lines, answers and results stay at 1x.
+- `python3 tests/test_dance_film.py` (in `make test`) keeps the storyboard's chapter titles equal to `dance.py`'s.
+
 #### Status file
 
 The runner writes `status.json` in the sandbox root (the path is printed at start), rewritten
