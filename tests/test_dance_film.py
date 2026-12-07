@@ -62,6 +62,13 @@ check("film: the dance is started WITHOUT --no-hold-final (it must hold the tabl
       '"--scenario", "dance"]' in src and '"--no-hold-final"' not in src)
 check("film: scenes with a card have unique captions", len(caps) == len(set(caps)))
 
+check("film: the runner is spawned detached (its own process group)",
+      re.search(r'spawn\("python3", args, \{[^}]*detached: true', src) is not None)
+check("film: finish() goes through the ender (one CONT/SIGTERM for the signal handler and stop())",
+      "ender.end()" in src and "makeEnder(" in src and 'dance.kill("SIGTERM")' not in src)
+check("film: a second signal hurries the runner, and cards cannot re-stop it while it is ended",
+      "again: () => { ender?.hurry(); }" in src and "ender.freeze(on)" in src)
+
 # The film's live logic against a scripted runner (tests/dance_film_flow_test.ts). Needs node with type stripping.
 node = shutil.which("node")
 ver = subprocess.run([node, "--version"], capture_output=True, text=True).stdout.strip() if node else ""

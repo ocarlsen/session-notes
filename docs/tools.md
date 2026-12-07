@@ -1039,7 +1039,10 @@ login keychain first: `security unlock-keychain`), and no `sn-watch` link left o
   interrupted, or the run threw) is reported as aborted, and a dance that does not end within 180 s is killed.
 - The runner is started in its own process group, so a terminal Ctrl-C or a closed terminal reaches only the film. The
   film then continues the runner, sends it SIGTERM once (its own teardown runs), waits for it, kills TourKit's own tmux
-  servers and exits with 128 plus the signal number. If the runner had to be killed, the film prints what may be left
+  servers and exits with 128 plus the signal number. While it is ending the dance no card or caption stops the runner again,
+  and a second Ctrl-C kills the runner's group at once instead of waiting out the 180 s. An end before the final table is
+  reported with its exit code or the signal that killed it, and the film checks that the `sn-watch` link and the sandbox
+  are gone (or names what is still there). If the runner had to be killed, the film prints what may be left
   behind: the `sn-watch` link, the tmux server on it (`tmux -L sn-watch kill-server`) and the sandbox, which holds the
   Codex `auth.json` and must be removed by hand.
 - Captions are pinned on text the harness or the tools print (the status note, the merge ask, the guard's refusal, the

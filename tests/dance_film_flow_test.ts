@@ -3,7 +3,7 @@
 // then `done` HELD until the film ends it. Run: node tests/dance_film_flow_test.ts (no TourKit, no models).
 // The runner honours SIGSTOP/SIGCONT/SIGTERM like the real one: stopped it makes no progress and ignores
 // SIGTERM, and it writes `running` only some time after it wakes from its title hold.
-import { endDance, FINAL_CAPTION, guardSignals, once, playFinish, playScene, runPhase, REALDIRS, type IO, type Scene, type UI } from "./live/dance_film_flow.ts";
+import { endDance, FINAL_CAPTION, guardSignals, makeEnder, once, playFinish, playScene, runPhase, REALDIRS, type IO, type Scene, type UI } from "./live/dance_film_flow.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 let bad = 0;
@@ -89,33 +89,57 @@ check("B2: the final table was captioned while the dance still held it", finalSa
 check("B2: the film ended the held dance with CONT then SIGTERM, and it quit clean", how === "clean" && sig.slice(-2).join() === "CONT,SIGTERM", `${how} ${sig.join()}`);
 check("B2: a stopped runner ignores SIGTERM, so CONT had to come first", exited && states.includes("runner exits"));
 
-// ---- N1: a signal while the runner is stopped continues it, ends it, waits for its teardown, then exits 128+n
+// ---- N1, F1, G1, G3, F3: the film's whole ending, composed: signal handler + stop() + a second Ctrl-C + cards
+function fakeRunner(o: { exitsOnTerm: boolean }) {
+  const r = { stopped: true, exited: false, code: null as number | null, calls: [] as string[], term: 0 };
+  const rawIo: IO = { ...io, until: async (ok, ms) => { const e = Date.now() + ms; while (!ok()) { if (Date.now() > e) return false; await sleep(10); } return true; },
+    status: () => ({ phase: "running" }), freeze: (on) => { r.calls.push(on ? "STOP" : "CONT"); r.stopped = on; } };
+  const proc = { exited: () => r.exited, code: () => r.code, kill: (g: string) => {
+    r.calls.push(g);
+    if (g === "SIGTERM") { r.term++; if (o.exitsOnTerm) (async () => { while (r.stopped) await sleep(5); await sleep(40); r.exited = true; r.code = 1; r.calls.push("teardown done"); })(); }
+    if (g === "SIGKILL") { r.exited = true; r.code = null; r.calls.push("killed"); }
+  } };
+  return { r, rawIo, proc };
+}
 {
-  let frozen2 = true, exited2 = false, term2 = false, code2: number | null = null;
-  const calls: string[] = [];
-  const stoppedIo: IO = { ...io, until: async (ok, ms) => { const e = Date.now() + ms; while (!ok()) { if (Date.now() > e) return false; await sleep(10); } return true; }, status: () => ({ phase: "running" }), freeze: (on) => { calls.push(on ? "STOP" : "CONT"); frozen2 = on; } };
-  const proc = { exited: () => exited2, code: () => code2, kill: (g: string) => { calls.push(g); if (g === "SIGTERM") term2 = true; } };
-  (async () => { while (!(term2 && !frozen2)) await sleep(5); await sleep(40); exited2 = true; code2 = 1; calls.push("teardown done"); })();
+  const { r, rawIo, proc } = fakeRunner({ exitsOnTerm: true });
+  const ender = makeEnder(rawIo, proc, { waitMs: 3000 });
   const handlers: Record<string, () => void> = {};
   let exitCode: number | null = null;
-  let report = "";
-  guardSignals({ on: (sig, fn) => { handlers[sig] = fn; } },
-    async () => { report = await endDance(stoppedIo, proc, 3000); calls.push("report:" + report); }, (c) => { exitCode = c; });
-  handlers["SIGINT"]!(); handlers["SIGINT"]!();  // a second signal while the film is ending the dance changes nothing
+  guardSignals({ on: (sig, fn) => { handlers[sig] = fn; } }, () => ender.end(), (c) => { exitCode = c; }, { again: () => ender.hurry() });
+  handlers["SIGINT"]!();                 // the signal handler's end ...
+  const stopEnd = ender.end();           // ... and TourKit's stop() (finish()) at the same time
+  await stopEnd;
   while (exitCode === null) await sleep(10);
-  check("N1: Ctrl-C on a stopped runner continues it, terminates it, and waits for its teardown", calls.join() === "CONT,SIGTERM,teardown done,report:aborted", calls.join());
-  check("F1: two concurrent ends send one SIGTERM", calls.filter((c) => c === "SIGTERM").length === 1, calls.join());
+  check("G1: the signal handler and stop() together send one SIGTERM (the composition, not guardSignals' own guard)", r.calls.filter((c) => c === "SIGTERM").length === 1, r.calls.join());
+  check("N1: Ctrl-C on a stopped runner continues it, terminates it once, and waits for its teardown", r.calls.join() === "CONT,SIGTERM,teardown done", r.calls.join());
   check("N1: the film exits 130 after the teardown", exitCode === 130, String(exitCode));
-  check("N7: an end before the final table is labelled aborted, not failed scenes", report === "aborted");
   check("N1: all three signals are guarded", ["SIGINT", "SIGTERM", "SIGHUP"].every((g) => g in handlers));
+  check("N7: an end before the final table is labelled aborted", (await ender.end()) === "aborted");
+  check("G3: no hurry when the first end was enough", !ender.wasHurried());
 }
-
-// ---- F1: the film's finish() keeps its first promise, so a signal and TourKit's stop() together end the dance once
 {
-  let n = 0;
-  const finish = once(async () => { n++; await sleep(30); });
-  await Promise.all([finish(), finish(), finish()]);
-  check("F1: a memoised finish() runs its body once for concurrent callers", n === 1, String(n));
+  const { r, rawIo, proc } = fakeRunner({ exitsOnTerm: false });   // a runner that hangs in its teardown
+  const ender = makeEnder(rawIo, proc, { waitMs: 5000 });
+  const handlers: Record<string, () => void> = {};
+  let exitCode: number | null = null;
+  guardSignals({ on: (sig, fn) => { handlers[sig] = fn; } }, () => ender.end(), (c) => { exitCode = c; }, { again: () => ender.hurry() });
+  handlers["SIGINT"]!();
+  await sleep(100);
+  check("G3: the first signal does not kill it", !r.calls.includes("SIGKILL"), r.calls.join());
+  handlers["SIGINT"]!();                 // a second Ctrl-C
+  while (exitCode === null) await sleep(10);
+  check("G3: a second signal while ending SIGKILLs the runner at once, and the first end still finishes", r.calls.join() === "CONT,SIGTERM,SIGKILL,killed" && ender.wasHurried() && exitCode === 130, r.calls.join());
+}
+{
+  const { r, rawIo, proc } = fakeRunner({ exitsOnTerm: false });
+  const ender = makeEnder(rawIo, proc, { waitMs: 300 });
+  ender.freeze(true);                    // before ending: a card may stop it
+  const ending = ender.end();
+  ender.freeze(true); ender.freeze(true);   // playScene's next card or caption: refused now
+  await ending;
+  check("F3: once the dance is being ended, freeze(true) is refused", r.calls.filter((c) => c === "STOP").length === 1, r.calls.join());
+  check("F3: freeze(false) still goes through", (ender.freeze(false), r.calls.at(-1) === "CONT"), r.calls.join());
 }
 
 // ---- N3 and N2: a missed note is recorded; the first look runs from the end of the note caption
