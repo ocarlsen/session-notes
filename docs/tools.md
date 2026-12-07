@@ -1022,19 +1022,29 @@ refusal, the merge ask, the live-context line). From a TourKit checkout:
     node <TourKit>/run.ts tests/live/dance_film.ts           # the live take (spends the capped OpenAI key)
 
 The live take starts the dance itself (the same command as `make dance-watch`, at normal pace, with
-`--no-hold-final` and your `leak-terms.txt` when it exists) and shows its `watch` window through a read-only nested
+your `leak-terms.txt` when it exists) and shows its `watch` window through a read-only nested
 attach, so nothing in it needs a keypress. Needs `vhs` and `tmux`, the Keychain keys for both CLIs (over SSH unlock the
 login keychain first: `security unlock-keychain`), and no `sn-watch` link left over. How it works:
 
 - TourKit kills the server on its agents socket at start and at stop, so that socket is TourKit's own and never
   `sn-watch`: the dance's tmux server and its teardown are never touched.
-- Cards are timed off `status.json` (`title` phase, a new id). The dance's runner is stopped (SIGSTOP) while a card or
-  a caption is up, in its title, result and done phases only (no model is working then), and continued after.
-- Captions are pinned on text the harness or the tools print, with the scene's status row as the fallback, and the
-  sandbox's logs back them (`t.must`). The READY boot ping is shown as a boot check, never as a feature.
+- Cards are timed off `status.json` (`title` phase, a new id). The dance's runner is stopped (SIGSTOP) while a card or a
+  caption is up: on a scene's title and result, where no model is working, and for a couple of seconds in the running
+  phase while a note caption plays (the install, the typed yes, the uninstall). Its own timeouts keep counting while it
+  is stopped, and its screen guard does not scan then: text that appears and scrolls away during a stop is filmed
+  unscanned (the guard still scans the rest of the run, and the held final table).
+- The film runs the dance WITHOUT `--no-hold-final`: the dance holds its final table (window, sandbox and status file stay)
+  while the film captions it, then the film ends it with SIGTERM, which in that hold is the runner's own clean quit and
+  teardown (exit 0). A nonzero exit is reported as failed scenes.
+- Captions are pinned on text the harness or the tools print (the status note, the merge ask, the guard's refusal, the
+  timeline lines), with the scene's status row as the fallback. The scene's PASS and the sandbox's logs back them
+  (`t.must`), not the pinned text itself.
 - A model working (the CLIs' `esc to interrupt` line) plays at 4x with a badge; so do the install and uninstall
   scripts after a first look. Typed lines, answers and results stay at 1x.
-- `python3 tests/test_dance_film.py` (in `make test`) keeps the storyboard's chapter titles equal to `dance.py`'s.
+- A take writes its work files to `tests/live/out/` (ignored by git); pass `--out DIR` to put them elsewhere.
+- `python3 tests/test_dance_film.py` (in `make test`) keeps the storyboard's chapter titles equal to `dance.py`'s and runs
+  `tests/dance_film_flow_test.ts` (node 23+; skipped with a printed line otherwise): the film's live logic against a
+  scripted status file, with the runner held at the final table.
 
 #### Status file
 
