@@ -10,8 +10,8 @@ let bad = 0;
 const check = (name: string, ok: unknown, detail = "") => { console.log(`${ok ? "ok   " : "FAIL "}${name}${ok ? "" : ": " + detail}`); if (!ok) bad++; };
 
 const scenes: Scene[] = [
-  { id: "a", title: "Model scene", sub: "x", speed: 4, caps: [{ text: "cap a1" }, { text: "cap a2" }] },
-  { id: "b", title: "Script scene", sub: "x", script: { lead: 0.2, speed: 4 }, note: { match: /the b note/, text: "note b" }, caps: [{ text: "cap b" }], files: ["b.txt"] },
+  { id: "a", title: "Model scene", sub: "x", speed: 6, caps: [{ text: "cap a1" }, { text: "cap a2" }] },
+  { id: "b", title: "Script scene", sub: "x", script: { lead: 0.2, speed: 8 }, note: { match: /the b note/, text: "note b" }, caps: [{ text: "cap b" }], files: ["b.txt"] },
 ];
 
 // ---- the scripted runner
@@ -26,9 +26,7 @@ async function runner() {
     await tick(60);                       // wakes up late: `running` is written some time after SIGCONT
     st = { ...st, phase: "running" };
     if (sc.note) { st = { ...st, note: "the b note" }; await tick(150); st = { ...st, note: "" }; }
-    busyOn = !sc.script;
     await tick(sc.script ? 700 : 3600);   // a model working long enough to be sped up
-    busyOn = false;
     st = { ...st, phase: "result", result: "PASS" };
     await tick(120);
   }
@@ -41,7 +39,6 @@ async function runner() {
   states.push("runner exits");
   st = null; exited = true; code = 0;    // the teardown: the status file goes with the sandbox
 }
-let busyOn = false;
 const states: string[] = [];
 
 const io: IO = {
@@ -58,6 +55,7 @@ const io: IO = {
 
 const events: string[] = [];
 const problems: string[] = [];
+const speeds: number[] = [];
 let fastSpans = 0, noteWhileFrozen = false, finalSaid = false, finalWhileHeld = false;
 const ui: UI = {
   real: true,
@@ -68,8 +66,7 @@ const ui: UI = {
     events.push("cap:" + text);
     if (text === FINAL_CAPTION) { finalSaid = true; finalWhileHeld = !exited && st?.phase === "done"; }
   },
-  fast: async (_s, fn) => { fastSpans++; return fn(); },
-  busy: () => busyOn,
+  fast: async (sp, fn) => { fastSpans++; speeds.push(sp); return fn(); },
   must: (ok, what) => { if (!ok) problems.push(what); },
 };
 
@@ -80,7 +77,9 @@ const how = await endDance(io, { exited: () => exited, code: () => code, kill: (
 await p;
 
 check("no problems recorded", problems.length === 0, problems.join("; "));
-check("B1: the model scene played at 4x while the model worked", fastSpans >= 2, `spans ${fastSpans}`);
+check("the model scene plays at 6x from the start, with no first look and no busy test", speeds[0] === 6, speeds.join());
+check("the script scene plays its dead stretch at 8x after the note caption", speeds.includes(8), speeds.join());
+check("the model scene is one span (a model scene with no note is never split)", speeds.filter((x) => x === 6).length === 1, speeds.join());
 check("B1: the script scene's note was captioned, with the runner stopped", events.includes("note:note b") && noteWhileFrozen);
 check("B1: the runner was never stopped in a running phase except for a note", !states.includes("frozen while running without a note"), states.join());
 check("scene order: card, then captions at the result", events.join("|") === [
@@ -144,7 +143,7 @@ function fakeRunner(o: { exitsOnTerm: boolean }) {
 
 // ---- N3 and N2: a missed note is recorded; the first look runs from the end of the note caption
 {
-  const sc: Scene = { id: "n", title: "T", sub: "x", script: { lead: 0.3, speed: 4 }, note: { match: /the n note/, text: "n" }, caps: [] };
+  const sc: Scene = { id: "n", title: "T", sub: "x", script: { lead: 0.3, speed: 8 }, note: { match: /the n note/, text: "n" }, caps: [] };
   for (const withNote of [false, true]) {
     let phase = "running", note = "";
     const log: string[] = [], probs: string[] = [];
@@ -163,5 +162,18 @@ function fakeRunner(o: { exitsOnTerm: boolean }) {
     }
     void log; void t0;
   }
+}
+
+// ---- a model scene with a note (the typed yes): 6x, a 1x caption when the note shows, then 6x again
+{
+  const sc: Scene = { id: "m", title: "T", sub: "x", speed: 6, note: { match: /user types: yes/, text: "yes" }, caps: [] };
+  let phase = "running", note = "";
+  const sp: number[] = [], ev: string[] = [];
+  const io3: IO = { status: () => ({ id: "m", phase, note }), freeze: () => {}, sleep, until: async (ok, ms) => { const e = Date.now() + ms; while (!ok()) { if (Date.now() > e) return false; await sleep(10); } return true; }, logFilled: () => true };
+  const ui3: UI = { ...ui, sayNote: async () => { ev.push("note"); }, fast: async (x, fn) => { sp.push(x); ev.push("fast"); return fn(); }, must: () => {} };
+  setTimeout(() => { note = "user types: yes"; }, 300);
+  setTimeout(() => { phase = "result"; }, 900);
+  await runPhase(io3, ui3, sc);
+  check("model scene with a note: 6x, then the note captioned at 1x, then 6x again", ev.join() === "fast,note,fast" && sp.every((x) => x === 6), ev.join());
 }
 process.exit(bad ? 1 : 0);

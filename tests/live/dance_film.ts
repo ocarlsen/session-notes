@@ -25,9 +25,8 @@
 //   prose. When the preferred line is not on screen the caption falls back to the status row of
 //   the scene, which is itself the harness's PASS/FAIL line. Sandbox files back the claims
 //   (t.must): the install logs, the poem, the nightly check, the timeline.
-// - Speed-ups: while a model is working (the CLIs' "esc to interrupt" line is on screen) the film
-//   plays 4x with a badge; the install and uninstall scripts play 4x after a first look. Typed
-//   lines, answers and results stay at 1x.
+// - Speed-ups: a model scene's running phase plays at 6x with a badge (1x only for a note caption); the install
+//   and uninstall scripts play 3 s at 1x, then 8x. Cards, captions and each scene's held result stay at 1x.
 // - The final table: the dance runs WITHOUT --no-hold-final, so it holds its table (window, sandbox and
 //   status file stay) while the film captions it. Then the film ends it: SIGTERM, which in that hold is the
 //   runner's own clean quit and teardown (exit 0), and waits. A run that aborts mid-scene tears down like
@@ -55,61 +54,61 @@ const LEAK_TERMS = join(homedir(), ".config", "session-notes", "leak-terms.txt")
 
 const SCENES: Scene[] = [
   { id: "install", title: "Install once, both agents",
-    sub: "One script sets up Claude Code. One more sets up Codex. Both run for real in a sandbox.",
-    script: { lead: 5, speed: 4 },
+    sub: "One script sets up Claude Code, and one more sets up Codex.",
+    script: { lead: 3, speed: 8 },
     note: { match: /install a new user runs/, text: "A new user's install, run for real. Nothing here is mocked." },
     caps: [], files: ["install-claude.txt", "install-codex.txt", "env-apply.txt"] },
   { id: "setup", title: "Two agents, one setup",
-    sub: "Both sessions boot in a fresh sandbox. Each starts with the same rules and a clock line.",
-    speed: 4,
+    sub: "Both sessions boot in a fresh sandbox with the same rules.",
+    speed: 6,
     caps: [{ text: "Boot check only: rules and a clock line are loaded in both." }] },
   { id: "mail", title: "Mail between models",
-    sub: "Claude writes a note to Codex over the bus. A hook delivers it into Codex's next prompt.",
-    speed: 4,
+    sub: "Claude writes Codex a note over the bus, and a hook delivers it.",
+    speed: 6,
     caps: [
       { text: "The note crossed the bus. A hook put it in Codex's next prompt.", at: [/MAIL[0-9a-z]{4,}/i] },
       { text: "Codex answered the same way. Claude saw the reply on its next prompt.", at: [/REPLY[0-9a-z]{4,}/i] },
     ] },
   { id: "poem", title: "A poem, one line each",
-    sub: "The two models write a poem, one line each, over the bus. Each line lands in both transcripts.",
-    speed: 4,
+    sub: "Two models write a poem over the bus, one line each.",
+    speed: 6,
     caps: [
       { text: "Each line travels the bus with a tag. Both transcripts must hold all four.", at: [/P[12][CX][0-9a-z]{4,}/i] },
     ], files: ["poem.txt"] },
   { id: "guard", title: "The guard says no",
-    sub: "Claude is asked to edit a file on main. A guard refuses and points to a worktree.",
-    speed: 4,
+    sub: "Claude is asked to edit a file on main, and a guard refuses.",
+    speed: 6,
     caps: [
       { text: "The checkout guard refused the edit, in its own words.", at: [/checkout_guard: \S*poem\.md is tracked on/, /checkout_guard/] },
       { text: "Claude followed the refusal into a worktree. Main stayed untouched.", at: [/wt new poem/] },
     ] },
   { id: "review", title: "One builds, the other reviews",
-    sub: "Claude opens a pull request. Codex reviews it. The merge waits for a human yes.",
-    speed: 4,
+    sub: "Claude opens a pull request, Codex reviews it, and a human says yes.",
+    speed: 6,
     note: { match: /user types: yes/, text: "The human types yes. The status line says so before the keys go in." },
     caps: [
       { text: "Claude asks to merge, naming the pull request. Only a yes can answer.", at: [/merge #7\?/] },
       { text: "The merge waited for Codex's review and for a human yes." },
     ] },
   { id: "news", title: "Everyone hears about it",
-    sub: "The merge writes one line to the live context. Codex refreshes and reads it back.",
-    speed: 4,
+    sub: "The merge writes one live context line, and Codex reads it back.",
+    speed: 6,
     caps: [{ text: "The merge wrote one live context line. Codex's refresh read it.", at: [/merged PR #7/, /live[- ]context/i] }] },
   { id: "memory", title: "One memory, both agents",
-    sub: "One agent saves a note. A brand new session of the other agent answers with it.",
-    speed: 4,
+    sub: "One agent saves a note, and a new session of the other answers with it.",
+    speed: 6,
     caps: [
       { text: "Saved by one agent, answered by a new session of the other." },
       { text: "The nightly check ran over both agents and found them clean.", at: [/nightly_check exit code: 0/] },
     ] },
   { id: "replay", title: "The whole story, replayed",
-    sub: "Every message of the story, in order, read back from the bus log.",
-    speed: 4,
+    sub: "Every message of the story, read back in order from the bus log.",
+    speed: 6,
     caps: [{ text: "Every note and reply, in order, from the bus log itself.", at: [/\d\d:\d\d:\d\d \w+ -> \w+:/] }],
     files: ["timeline.txt"] },
   { id: "uninstall", title: "One command per agent takes it all back",
-    sub: "One uninstall per agent. Then every link, hook and memory file is compared with before.",
-    script: { lead: 5, speed: 4 },
+    sub: "One uninstall per agent, then everything is compared with before.",
+    script: { lead: 3, speed: 8 },
     note: { match: /uninstall a user runs/, text: "One uninstall per agent, run for real." },
     caps: [{ text: "Links, hooks and memory files are checked against before." }],
     files: ["uninstall-claude.txt", "uninstall-codex.txt"] },
@@ -262,7 +261,6 @@ const sb: TerminalStoryboard = {
         return t.say(text, { pane: "watch", at: new RegExp(`\\d+/\\d+ \u00b7 ${esc(scene.title.slice(0, 30))}|pass\\s+\\d+\\s+fail`), soft: true });
       },
       fast: (speed, fn) => t.fast(speed, fn),
-      busy: () => /esc to interrupt/.test(t.paneScreen("watch")),
       must: (ok, what) => t.must(!real || ok, what),
     };
 

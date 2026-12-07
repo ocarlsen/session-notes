@@ -1048,8 +1048,11 @@ login keychain first: `security unlock-keychain`), and no `sn-watch` link left o
 - Captions are pinned on text the harness or the tools print (the status note, the merge ask, the guard's refusal, the
   timeline lines), with the scene's status row as the fallback. The scene's PASS and the sandbox's logs back them
   (`t.must`), not the pinned text itself.
-- A model working (the CLIs' `esc to interrupt` line) plays at 4x with a badge; so do the install and uninstall
-  scripts after a first look. Typed lines, answers and results stay at 1x.
+- Speed: a model scene's whole running phase plays at 6x with a badge, and drops to 1x only for a note caption (the
+  typed yes). A model's turns last a few seconds, so a "model is busy" rule almost never fired; answers and results stay
+  readable because each scene's captions play at 1x on its held result. The install and uninstall scripts play 3 s at 1x
+  from the end of their note caption, then the rest, mostly nearly blank panes, at 8x. Cards carry one sentence each,
+  so the whole line shows in the first beat.
 - A take writes its work files to `tests/live/out/` (ignored by git); pass `--out DIR` to put them elsewhere.
 - `python3 tests/test_dance_film.py` (in `make test`) keeps the storyboard's chapter titles equal to `dance.py`'s and runs
   `tests/dance_film_flow_test.ts` (node 23.6+; skipped with a printed line otherwise): the film's live logic against a

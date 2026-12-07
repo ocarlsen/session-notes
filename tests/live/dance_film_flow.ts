@@ -2,7 +2,7 @@
 // it films, so tests/dance_film_flow_test.ts can drive it against a scripted status.json sequence.
 //
 // Everything it touches comes in through two small objects: `io` (the dance's status file, the runner's
-// SIGSTOP/SIGCONT, waiting) and `ui` (cards, captions, the 4x spans, the screen). tests/live/dance_film.ts
+// SIGSTOP/SIGCONT, waiting) and `ui` (cards, captions, the fast spans, the screen). tests/live/dance_film.ts
 // binds them to the real dance and to TourKit.
 
 export type Scene = {
@@ -11,9 +11,10 @@ export type Scene = {
   title: string;
   /** The card's line under the title: what the scene demonstrates. At most 22 words. */
   sub: string;
-  /** A script scene (install, uninstall): after `lead` seconds at 1x the rest plays at `speed`. */
+  /** A script scene (install, uninstall): after `lead` seconds at 1x (from the end of its note caption) the rest, mostly
+   *  nearly blank panes, plays at `speed`. */
   script?: { lead: number; speed: number };
-  /** Model scenes: speed while a model is working. */
+  /** Model scenes: the whole running phase plays at `speed`, except around a note caption. */
   speed?: number;
   /** A line the status note shows mid-scene, captioned when it appears (the runner is stopped briefly meanwhile). */
   note?: { match: RegExp; text: string };
@@ -44,13 +45,11 @@ export type UI = {
   pin(text: string, scene: Scene, at?: RegExp[], to?: RegExp): Promise<void>;
   /** Plays what fn waits for at `speed` times, badged. */
   fast<T>(speed: number, fn: () => Promise<T>): Promise<T>;
-  /** True while a model is working on screen. */
-  busy(): boolean;
   must(ok: unknown, what: string): void;
 };
 
 export const REALDIRS = "Isolation: the real home stays untouched";
-export const REALDIRS_SUB = "Last, the real home folders are compared with before the run. Nothing changed.";
+export const REALDIRS_SUB = "Last, the real home folders are compared with before the run.";
 export const FINAL_CAPTION = "Every scene passed on both agents. This is the harness's own table.";
 
 /** One scene: its title card (the runner held on the title), the running phase, then the result captions. */
@@ -73,11 +72,11 @@ export async function playScene(io: IO, ui: UI, sc: Scene) {
   io.freeze(false);
 }
 
-/** The running phase of a scene: 1x to read, 4x while it works, a caption on its note. */
+/** The running phase of a scene: at speed from the start, 1x only for a caption on its note. */
 export async function runPhase(io: IO, ui: UI, sc: Scene) {
   let began = Date.now();  // a script scene's first look at 1x is measured from the end of its note caption
   const running = () => { const s = io.status(); return !!s && s.id === sc.id && s.phase === "running"; };
-  let noted = !sc.note, busySince = 0;
+  let noted = !sc.note;
   const fresh = () => !noted && sc.note!.match.test(io.status()?.note ?? "");
   while (running()) {
     if (fresh()) {  // the runner holds its note a couple of seconds before it acts: stop it while the caption plays
@@ -94,11 +93,9 @@ export async function runPhase(io: IO, ui: UI, sc: Scene) {
       } else await io.sleep(250);
       continue;
     }
-    if (ui.busy()) busySince ||= Date.now(); else busySince = 0;
-    if (busySince && Date.now() - busySince > 2500) {
-      await ui.fast(sc.speed ?? 4, () => io.until(() => !running() || !ui.busy() || fresh(), 900000, 400));
-      busySince = 0;
-    } else await io.sleep(300);
+    // A model scene plays at speed from the start, and stops only for a note caption (TourKit forbids a caption
+    // inside a fast span, so the span ends when the note shows up).
+    await ui.fast(sc.speed ?? 6, () => io.until(() => !running() || fresh(), 900000, 400));
   }
   ui.must(noted, `${sc.id}: its note never appeared on the status row (dance.py's wording changed?), so it was not captioned`);
 }
