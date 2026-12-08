@@ -112,6 +112,7 @@ ENTER_DELAY_SLOW = 0.8
 SETTLE = 0.3
 SUBMITTED = "submitted"
 NOT_SUBMITTED = "not-submitted"
+UNVERIFIED = "unverified"  # typed and Entered, but the harness is unknown: no read-back
 
 
 # Numeric tmux session names first in numeric order, then named sessions
@@ -280,10 +281,60 @@ def harness_of(pane_id):
     return ""
 
 
+# Rows that may sit below a composer: its closing rule, blank rows, and a status/footer line
+# or two. A transcript row that merely looks like a composer has the rest of the conversation
+# (or an overlay) below it, so it fails this and is never read as the box.
+FOOTER_ROWS_MAX = 2
+
+
+def _is_rule(row):
+    return row.strip().startswith("─")
+
+
+def _claude_box(screen):
+    """Claude's composer, proven by its own signature (a rule directly above the prompt
+    row, a rule closing it, at most FOOTER_ROWS_MAX rows after): the text in it, squashed.
+    None when no such block is on screen."""
+    for i in range(len(screen) - 1, 0, -1):
+        row = screen[i].replace("\xa0", " ").strip()
+        if not row.startswith(session_peers.PROMPT):
+            continue
+        if not _is_rule(screen[i - 1]):
+            return None
+        parts = [row[len(session_peers.PROMPT):]]
+        for j in range(i + 1, len(screen)):
+            if _is_rule(screen[j]):
+                after = [r for r in screen[j + 1:] if r.strip() and not _is_rule(r)]
+                return squash("".join(parts)) if len(after) <= FOOTER_ROWS_MAX else None
+            parts.append(screen[j])
+        return None  # no closing rule: not the composer
+    return None
+
+
+def _codex_box(plain):
+    """Codex's composer: the last "›" block, proven by what follows it (its closing blank
+    or rule row, then only blank/rule rows and at most FOOTER_ROWS_MAX footer rows). A
+    submitted message in the transcript is drawn the same way but has more conversation
+    below it. None when no such block is on screen."""
+    for i in range(len(plain) - 1, -1, -1):
+        row = plain[i].replace("\xa0", " ").strip()
+        if not row.startswith("›"):
+            continue
+        parts = [row[1:]]
+        j = i + 1
+        while j < len(plain) and plain[j].strip() and not _is_rule(plain[j]):
+            parts.append(plain[j])
+            j += 1
+        after = [r for r in plain[j:] if r.strip() and not _is_rule(r)]
+        return squash("".join(parts)) if len(after) <= FOOTER_ROWS_MAX else None
+    return None
+
+
 def box_text(pane_id, harness):
     """The text in the pane's input box with all whitespace removed: "" for an empty
     box (a placeholder or ghost suggestion is empty), None when the screen cannot be
-    read or the harness has no screen test. Read-only."""
+    read, the harness has no screen test, or the composer is not positively identified
+    on screen (fail closed: nothing is pressed for None). Read-only."""
     pane = {"pane_id": pane_id, "harness": harness}
     if harness == "claude":
         screen = session_peers.peek(pane)
@@ -291,16 +342,7 @@ def box_text(pane_id, harness):
             return None
         if input_box_empty(screen):
             return ""
-        for i in range(len(screen) - 1, -1, -1):
-            row = screen[i].replace("\xa0", " ").strip()
-            if row.startswith(session_peers.PROMPT):
-                parts = [row[len(session_peers.PROMPT):]]
-                for nxt in screen[i + 1:]:
-                    if nxt.strip().startswith("─"):
-                        break
-                    parts.append(nxt)
-                return squash("".join(parts))
-        return None
+        return _claude_box(screen)
     h = getattr(session_peers, "HARNESSES", {}).get(harness)
     if h is None:
         return None
@@ -310,16 +352,7 @@ def box_text(pane_id, harness):
     if h["empty_box"](raw):
         return ""
     plain = ["".join(c for c, _ in session_peers._styled_chars(l)) for l in raw]
-    for i in range(len(plain) - 1, -1, -1):
-        row = plain[i].replace("\xa0", " ").strip()
-        if row.startswith("›"):
-            parts = [row[1:]]
-            for nxt in plain[i + 1:]:
-                if not nxt.strip() or nxt.strip().startswith("─"):
-                    break
-                parts.append(nxt)
-            return squash("".join(parts))
-    return None
+    return _codex_box(plain)
 
 
 def _press(pane_id):
@@ -346,7 +379,11 @@ def send(pane_id, payload, clear=False, harness=None):
     """Type payload into pane_id and press Enter. Literal mode so no character
     is interpreted as a tmux key name. Returns SUBMITTED, or NOT_SUBMITTED when the
     line was still in the input box after one retried Enter (a harness that read the
-    first Enter as a newline). Panes of unknown harness are not read back."""
+    first Enter as a newline), or UNVERIFIED for a pane of unknown harness (no read-back
+    possible). The read-back compares the box to the typed line exactly (spacing aside):
+    a harness that draws the line differently (a collapsed paste placeholder, a ghost
+    marker) reads as "left the box" and is reported SUBMITTED, so SUBMITTED means "not
+    seen stuck", not "proven delivered"."""
     harness = harness_of(pane_id) if harness is None else harness
     if clear:
         subprocess.run(["tmux", "send-keys", "-t", pane_id, "C-u"], check=True)
@@ -354,12 +391,13 @@ def send(pane_id, payload, clear=False, harness=None):
     time.sleep(enter_delay(harness))
     _press(pane_id)
     if not harness:
-        return SUBMITTED
+        return UNVERIFIED
     time.sleep(SETTLE)
     if not _still_typed(pane_id, harness, payload):
         return SUBMITTED
     log_note(pane_id, payload, "enter did not submit; pressing Enter once more")
-    time.sleep(enter_delay(harness))
+    # No second delay: the read-back above already waited SETTLE after the Enter, and the
+    # paste-burst window (~120 ms) closed long before that.
     _press(pane_id)
     time.sleep(SETTLE)
     return NOT_SUBMITTED if _still_typed(pane_id, harness, payload) else SUBMITTED
@@ -765,14 +803,38 @@ def selftest():
     assert len(enters()) == 1 and enters()[0][1] >= 0.8, events
     assert scenario("codex", swallow=1) == SUBMITTED, events
     assert len(enters()) == 2 and len(notes) == 1 and "once more" in notes[0], (events, notes)
-    assert enters()[1][1] - enters()[0][1] >= 0.8, "the retry waits the same delay"
+    assert enters()[1][1] - enters()[0][1] >= SETTLE, "the retry comes after the read-back wait"
+    assert enters()[1][1] - enters()[0][1] < ENTER_DELAY_SLOW, "no second delay before the retry"
     assert scenario("codex", swallow=2) == NOT_SUBMITTED, events
     assert len(enters()) == 2, "exactly one retry, never a third Enter"
     assert scenario("claude", swallow=1) == SUBMITTED and len(enters()) == 2, events
     assert scenario("codex", box="a draft of mine ", swallow=5) == SUBMITTED, events
     assert len(enters()) == 1 and not notes, "a box holding the user's text is never pressed again"
-    assert scenario("codex", listed=False) == SUBMITTED and first_sleep() == ENTER_DELAY_SLOW, events
+    assert scenario("codex", listed=False) == UNVERIFIED and first_sleep() == ENTER_DELAY_SLOW, events
     assert len(enters()) == 1, "an unknown harness is typed once, not read back"
+
+    # box_text fails closed: a transcript row that looks like a box is never the composer.
+    nudge = "[bus-nudge] hello there"
+    cx_hist = ["\x1b[1m›\x1b[0m " + nudge, "", "• reply one", "• reply two", cx_foot]
+    cx_comp = ["• reply", "", "\x1b[1m›\x1b[0m " + nudge, "", cx_foot]
+    cl_hist = [rule.replace("─", "x"), "❯ " + nudge, "reply one", "reply two", "reply three", "reply four"]
+    cl_comp = ["reply", rule, "❯ " + nudge, rule, "  /path"]
+    real_peek_raw, real_peek = session_peers.peek_raw, session_peers.peek
+    try:
+        session_peers.peek_raw = lambda pane: cx_hist
+        assert box_text("%1", "codex") is None, "codex transcript row with no composer is not the box"
+        session_peers.peek_raw = lambda pane: cx_comp
+        assert box_text("%1", "codex") == squash(nudge), "codex composer is read"
+        session_peers.peek = lambda pane: cl_hist
+        assert box_text("%1", "claude") is None, "claude transcript row with no rules is not the box"
+        session_peers.peek = lambda pane: [rule, "❯ " + nudge, "reply a", "reply b", "reply c", "reply d"]
+        assert box_text("%1", "claude") is None, "claude prompt row with no closing rule is not the box"
+        session_peers.peek = lambda pane: ["old", "❯ " + nudge, rule, "reply a", "reply b"]
+        assert box_text("%1", "claude") is None, "claude prompt row with no rule above is not the box"
+        session_peers.peek = lambda pane: cl_comp
+        assert box_text("%1", "claude") == squash(nudge), "claude composer is read"
+    finally:
+        session_peers.peek_raw, session_peers.peek = real_peek_raw, real_peek
 
     print("bcast selftest: OK")
 
@@ -851,7 +913,10 @@ def main():
         except (subprocess.CalledProcessError, OSError) as exc:
             failed.append((p, exc))
 
-    log(payload, sent, os.environ.get("TMUX_PANE", "?"))
+    sender = os.environ.get("TMUX_PANE", "?")
+    log(payload, [p for p in sent if p not in notsub], sender)
+    if notsub:
+        log(payload, notsub, sender, note="not submitted")
     print("bcast: delivered to %d/%d" % (len(sent) - len(notsub), len(picked)))
     for p in notsub:
         print("%s -- NOT SUBMITTED: the line is still in the input box after a retried Enter"
