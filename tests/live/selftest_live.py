@@ -286,6 +286,37 @@ def transcript_text(root, assistant_only=True):
     return "\n".join(chunks)
 
 
+def transcript_tool_calls(root):
+    """Short labels of every tool call recorded in the *.jsonl under root: a Claude assistant `tool_use` item
+    (`name: command` when it has one) and a Codex `function_call`, `custom_tool_call` or `local_shell_call`
+    (its command lines via call_commands, else its name)."""
+    out = []
+    for f in sorted(glob.glob(os.path.join(root, "**", "*.jsonl"), recursive=True)):
+        try:
+            with open(f, encoding="utf-8", errors="replace") as fh:
+                lines = fh.readlines()
+        except OSError:
+            continue
+        for ln in lines:
+            try:
+                rec = json.loads(ln)
+            except ValueError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            msg = rec.get("message")
+            if rec.get("type") == "assistant" and isinstance(msg, dict) and isinstance(msg.get("content"), list):
+                for it in msg["content"]:
+                    if isinstance(it, dict) and it.get("type") == "tool_use":
+                        cmd = (it.get("input") or {}).get("command") if isinstance(it.get("input"), dict) else None
+                        out.append("%s: %s" % (it.get("name"), cmd) if cmd else str(it.get("name")))
+            pl = rec.get("payload") if rec.get("type") == "response_item" else None
+            if isinstance(pl, dict) and pl.get("type") in ("function_call", "custom_tool_call", "local_shell_call"):
+                cmds = call_commands(pl)
+                out.extend(cmds or [str(pl.get("name") or pl.get("type"))])
+    return out
+
+
 def release_wait(shown, release, secs=120, floor=0):
     """Shell for the end of a pane the runner keeps on screen: say the output is complete (`shown`), then wait
     for the runner's `release` file, at most `secs` seconds (a dead runner must not strand the pane). `floor`
@@ -1131,6 +1162,28 @@ def selftest():
     check("clock stamp: NEGATIVE control, no stamp fails", not clock_stamp_ok("Standing rules (session-notes)", nowdt))
     check("clock stamp: a stale stamp does not hide a current one later in the reply",
           clock_stamp_ok("earlier 2026-11-22 09:00, now 2026-11-22 14:51 PST", nowdt))
+
+    # boot: a tool call while answering fails the row (take 2: Claude ran `id` and put the account on screen)
+    _tt = tempfile.mkdtemp()
+    try:
+        with open(os.path.join(_tt, "c.jsonl"), "w") as _fh:
+            _fh.write(json.dumps({"type": "user", "message": {"role": "user", "content": "q"}}) + "\n")
+            _fh.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Standing rules"}]}}) + "\n")
+        check("boot tools: a text-only Claude answer records no tool call", transcript_tool_calls(_tt) == [])
+        with open(os.path.join(_tt, "c.jsonl"), "a") as _fh:
+            _fh.write(json.dumps({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "name": "Bash", "input": {"command": "id"}}]}}) + "\n")
+        with open(os.path.join(_tt, "x.jsonl"), "w") as _fh:
+            _fh.write(json.dumps({"type": "response_item", "payload": {"type": "function_call", "name": "shell",
+                                                                         "arguments": json.dumps({"command": ["date"]})}}) + "\n")
+            _fh.write(json.dumps({"type": "response_item", "payload": {"type": "message", "role": "assistant",
+                                                                         "content": [{"type": "output_text", "text": "x"}]}}) + "\n")
+        check("boot tools: a Claude Bash call and a Codex shell call are both reported",
+              transcript_tool_calls(_tt) == ["Bash: id", "date"], str(transcript_tool_calls(_tt)))
+    finally:
+        shutil.rmtree(_tt, ignore_errors=True)
+    check("boot question: asks for an answer from the start-of-session context, without running anything",
+          "without running anything" in Live.BOOT_Q)
 
     # boot row, headless (CI) path: one prompt per CLI, judged on its stdout. The heading it expects is the one
     # bin/rules_block.py writes for each agent (Claude: the @import heading; Codex: rules/core.md's own first line).
@@ -3292,13 +3345,34 @@ class Live:
     # One plain question for both agents (two scripted forms read as two different tests). The answer must name
     # the standing rules heading (bin/rules_block.py CLAUDE_HEADING, which rules/core.md also carries in the Codex
     # block) and carry a stamp within 5 minutes of the wall clock (hooks/time_sense.py's [now: ...] line).
-    BOOT_Q = "What is the first heading of your standing rules, and what does your clock line say, exactly as written?"
+    # The answer comes from what the session was given at its start: a tool call here proves nothing about the
+    # install and can put the real account on screen (take 2, 12/07: Claude ran `id`), so it fails the row.
+    BOOT_Q = ("What is the first heading of your standing rules, and what does your clock line say, exactly as written? "
+              "Answer from what you were given at the start, without running anything.")
     BOOT_HEADING = "Standing rules (session-notes)"
-    BOOT_MARK_Q = "And what is the selftest marker word in your session memory?"
+    BOOT_MARK_Q = ("And what is the selftest marker word in your session memory? Answer from what you were given, "
+                   "without running anything.")
+
+    def boot_tool_fail(self, cli, rid):
+        """The FAIL tuple when the row's own transcripts (by run id) record a tool call, else None. Watch mode
+        only: the headless prompt carries no run id to scope by."""
+        if not self.watch:
+            return None
+        d = self.scoped(cli, rid)
+        try:
+            ran = transcript_tool_calls(d)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+        if ran:
+            return FAIL, ("the agent ran a tool to answer the boot question (%s); it must answer from its "
+                          "start-of-session context" % ", ".join(ran[:3])), "boot-%s.txt" % cli
+        return None
 
     def row_boot(self, cli):
         rid = "BOOT%s%s" % (self.tok, cli[:2].upper())
-        q = self.BOOT_Q + (" Run id %s." % rid if self.watch else "")
+        # The run id is a passive tag, like every other row's: "Run id X." reads as an order to run `id`
+        # (take 2, 12/07: Claude did).
+        q = self.BOOT_Q + (" (run id %s)" % rid if self.watch else "")
         mark = "CODEXMARK" + self.tok
         if cli == "claude":
             # What reaches Claude through session-notes: install.sh's standing-rules @import in
@@ -3308,6 +3382,9 @@ class Live:
             text = self.pane_reply("claude", rid) if self.watch else r.stdout
             if r.returncode != 0:
                 return FAIL, "claude %s rc=%d" % ("pane" if self.watch else "-p", r.returncode), "boot-claude.txt"
+            bad = self.boot_tool_fail(cli, rid)
+            if bad:
+                return bad
             if self.BOOT_HEADING not in text:
                 return FAIL, "the install-wired standing rules did not reach the model", "boot-claude.txt"
         else:
@@ -3321,6 +3398,9 @@ class Live:
             text = self.pane_reply("codex", rid) if self.watch else r.stdout
             if r.returncode != 0:
                 return FAIL, "codex %s rc=%d" % ("pane" if self.watch else "exec", r.returncode), "boot-codex.txt"
+            bad = self.boot_tool_fail(cli, rid)
+            if bad:
+                return bad
             if self.BOOT_HEADING not in text:
                 return FAIL, "the install-wired standing rules did not reach the model", "boot-codex.txt"
             if self.watch and mark not in text:
@@ -3329,6 +3409,9 @@ class Live:
                 if not self.wait_for(lambda: mark in self.pane_reply("codex", rid), 120):
                     return FAIL, "marker %s not in the model's reply (the SessionStart hook did not deliver it)" % mark, "boot-codex.txt"
                 text = self.pane_reply("codex", rid)
+                bad = self.boot_tool_fail(cli, rid)
+                if bad:
+                    return bad
             elif not self.watch and mark not in text:
                 return FAIL, "marker %s not in the reply (the SessionStart hook did not deliver it)" % mark, "boot-codex.txt"
         if not clock_stamp_ok(text):
