@@ -607,14 +607,15 @@ A late write is caught after it lands; the pointer that causes one is caught bef
 is migrated, `boot_budget.py check` also reports any line in a tool, skill or boot file that still
 names one of its old per-agent stores. The match is the old path's last three components
 (`projects/<slug>/memory` for Claude, `session-notes/projects/<slug>` for Codex), ending at a path
-boundary so a sibling scope whose slug extends it (`app` / `app-infra`) is not flagged. Any spelling
+boundary so a sibling scope whose slug extends it (`app` / `app-infra`) or a suffixed copy
+(`memory.bak`) is not flagged; a path that ends a sentence (`.../memory.`) still is. Any spelling
 that keeps those three components matches: absolute, `~/`, and `$HOME/` when they sit below home
 (not `$CODEX_HOME/...`, and not a path built from separate segments). It scans the agent homes'
 `bin`, `skills`, `hooks`, `commands` and `agents` folders, each scope root's `bin`, `.claude/skills`
 and `.claude/commands` (and one folder deeper, for a checkout kept inside its scope folder), and, in
 Claude's mode only, the boot set of every opted-in scope, its @imported `RESUME.md` and `MEMORY.md`
 included: a session follows those, so a history line there that names an old path is flagged too
-(reword it without the path). `AGENTS.md` and unmigrated scopes' boot files are not scanned.
+(reword it without the path). `AGENTS.md` and the boot files of scopes not opted in are not scanned.
 Symlinked folders are not followed. `.git`, `.folded`, `.backups`, `state`, `__pycache__` and
 `node_modules` are skipped, as are binary files and files over 2 MB. The finding (`SHARED STORE
 <scope>` or `GLOBAL STORE`) names the first 5 `file:line` hits and the shared store to point them at.
