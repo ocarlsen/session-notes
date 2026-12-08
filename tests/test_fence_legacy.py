@@ -614,6 +614,29 @@ def test_old_store_path(tmp):
     rc, out, err = other.run(BB, "--agent", "claude", "check")
     check("old store path: an UNMIGRATED scope's old path is not a finding (it is still the live store)",
           "still name the old store" not in out, (rc, out, err))
+    # round-2 nits: a sentence-final full stop matches, a .bak suffix does not; `state` folders and
+    # files over the cap are skipped; a scope root with glob metacharacters is still scanned; more
+    # than 5 hits print a (+N more) count
+    probe = os.path.join(b.project, "bin", "probe.md")
+    w(probe, "Read the notes in %s.\n" % b.pold_claude)
+    rc, out, err = b.run(BB, "--agent", "claude", "check")
+    check("old store path: a path ending a sentence is a finding", disp(b, probe) + ":1" in out, (rc, out, err))
+    w(probe, "copy at %s.bak\n" % b.pold_claude)
+    w(os.path.join(b.project, "bin", "state", "seen.txt"), "%s\n" % b.pold_claude)
+    with open(os.path.join(b.project, "bin", "huge.txt"), "w") as fh:
+        fh.write("%s\n" % b.pold_claude + "x" * 2_000_001)
+    rc, out, err = b.run(BB, "--agent", "claude", "check")
+    check("old store path: a .bak suffix, a state folder and a file over 2 MB are silent",
+          "still name the old store" not in out, (rc, out, err))
+    os.remove(os.path.join(b.project, "bin", "huge.txt"))
+    odd = os.path.join(b.home, "odd[1]")
+    with open(b.cfg, "a") as fh:
+        fh.write('\n[[scopes]]\nname = "odd"\nroot = "%s"\n' % odd)
+    many = os.path.join(odd, "bin", "many.py")
+    w(many, "".join("p%d = '%s'\n" % (i, b.pold_claude) for i in range(7)))
+    rc, out, err = b.run(BB, "--agent", "claude", "check")
+    check("old store path: a scope root with glob metacharacters is scanned, and 7 hits print 5 plus (+2 more)",
+          disp(b, many) + ":1" in out and "7 line(s)" in out and "(+2 more)" in out, (rc, out, err))
     check("everything written sits under the sandbox", b.under(tg.snap(b.home).keys()))
 
 

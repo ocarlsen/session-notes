@@ -527,7 +527,9 @@ def _old_store_needles(cfg):
         for old in shared_store.legacy_stores(cfg, scope).values():
             parts = os.path.normpath(old).split(os.sep)
             if len(parts) >= 3:
-                needle = re.compile(re.escape("/".join(parts[-3:])) + r"(?![A-Za-z0-9_.-])")
+                # not followed by a slug character, or by a dot that starts a suffix (`.bak`): a
+                # sentence-final full stop still matches (slugs never contain dots)
+                needle = re.compile(re.escape("/".join(parts[-3:])) + r"(?![A-Za-z0-9_-]|\.[A-Za-z0-9])")
                 out[needle] = (label, old, scope["store"])
     return out
 
