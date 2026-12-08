@@ -801,7 +801,7 @@ canary says so the moment they do not.
 Then, inside tmux with a couple of Claude Code sessions open:
 
 ```sh
-python3 bin/session_peers.py                # roster: session, pane, idle/working, cwd
+python3 bin/session_peers.py                # roster of Claude Code and Codex sessions: session, pane, idle/working, cwd (--all adds plain panes)
 python3 bin/session_peers.py --peek worker  # visible screen of the worker session
 python3 bin/session_peers.py --tree         # who launched whom, children indented under parents
 python3 bin/session_peers.py --me           # this session's parent and whether it is still live

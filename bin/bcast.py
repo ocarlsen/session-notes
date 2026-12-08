@@ -63,8 +63,11 @@ HONEST LIMITS
     (`bcast /refresh`) goes to Claude panes only: Codex rejects an unknown
     one and leaves it typed in the box.
   - Delivery is a keystroke, not a protocol: nothing here can confirm the
-    receiving session ACTED on the line; it confirms the keystrokes were
-    sent.
+    receiving session ACTED on the line. It does read the input box back
+    after Enter: a Codex pane waits 0.8 s before Enter (Codex reads an
+    earlier Enter as a newline inside a paste), and a line still in the box
+    gets one more Enter. If it is still there, the run reports NOT SUBMITTED
+    and exits 1.
   - Before typing, bcast peeks each target pane's visible screen ONCE and
     skips it unless that screen ends in Claude Code's EMPTY input box (a rule
     line, a bare prompt glyph or one with only a ghost suggestion, a rule
@@ -99,6 +102,16 @@ LOG_MAX = 500
 # Pause between the literal text and the Enter that submits it. Claude Code's
 # input box can drop a Return that arrives in the same event burst as the text.
 ENTER_DELAY = 0.15
+# Codex's TUI (paste_burst.rs, 0.170 to 0.174) reads an Enter within ~120 ms of a burst
+# of typed characters as a newline inside a paste, so on a busy machine 0.15 s loses the
+# race and the line sits unsent. 0.8 s is the pause the live suite's own typist uses and
+# has proven on Codex. Any pane that is not Claude Code (or whose harness is unknown)
+# waits this long.
+ENTER_DELAY_SLOW = 0.8
+# Time the TUI gets to redraw after an Enter before the input box is read back.
+SETTLE = 0.3
+SUBMITTED = "submitted"
+NOT_SUBMITTED = "not-submitted"
 
 
 # Numeric tmux session names first in numeric order, then named sessions
@@ -247,17 +260,117 @@ def compose(text, no_prefix=False, marker=None):
     return "%s %s" % (marker or prefix(), text)
 
 
-def send(pane_id, payload, clear=False):
-    """Type payload into pane_id and press Enter. Literal mode so no character
-    is interpreted as a tmux key name."""
-    if clear:
-        subprocess.run(["tmux", "send-keys", "-t", pane_id, "C-u"], check=True)
-    subprocess.run(["tmux", "send-keys", "-t", pane_id, "-l", "--", payload], check=True)
-    time.sleep(ENTER_DELAY)
+def squash(text):
+    """Text with every whitespace character removed: the input box wraps and indents, so a
+    typed line is compared to what the box shows with all spacing dropped."""
+    return "".join((text or "").split())
+
+
+def enter_delay(harness):
+    return ENTER_DELAY if harness == "claude" else ENTER_DELAY_SLOW
+
+
+def harness_of(pane_id):
+    """The harness of a pane ("claude", a HARNESSES key, or "" when unknown or tmux
+    cannot say), read the way session_peers reads every pane."""
+    panes = session_peers.list_peers() or []
+    for p in panes:
+        if p["pane_id"] == pane_id:
+            return p.get("harness") or ""
+    return ""
+
+
+def box_text(pane_id, harness):
+    """The text in the pane's input box with all whitespace removed: "" for an empty
+    box (a placeholder or ghost suggestion is empty), None when the screen cannot be
+    read or the harness has no screen test. Read-only."""
+    pane = {"pane_id": pane_id, "harness": harness}
+    if harness == "claude":
+        screen = session_peers.peek(pane)
+        if screen is None:
+            return None
+        if input_box_empty(screen):
+            return ""
+        for i in range(len(screen) - 1, -1, -1):
+            row = screen[i].replace("\xa0", " ").strip()
+            if row.startswith(session_peers.PROMPT):
+                parts = [row[len(session_peers.PROMPT):]]
+                for nxt in screen[i + 1:]:
+                    if nxt.strip().startswith("─"):
+                        break
+                    parts.append(nxt)
+                return squash("".join(parts))
+        return None
+    h = getattr(session_peers, "HARNESSES", {}).get(harness)
+    if h is None:
+        return None
+    raw = session_peers.peek_raw(pane)
+    if raw is None:
+        return None
+    if h["empty_box"](raw):
+        return ""
+    plain = ["".join(c for c, _ in session_peers._styled_chars(l)) for l in raw]
+    for i in range(len(plain) - 1, -1, -1):
+        row = plain[i].replace("\xa0", " ").strip()
+        if row.startswith("›"):
+            parts = [row[1:]]
+            for nxt in plain[i + 1:]:
+                if not nxt.strip() or nxt.strip().startswith("─"):
+                    break
+                parts.append(nxt)
+            return squash("".join(parts))
+    return None
+
+
+def _press(pane_id):
     subprocess.run(["tmux", "send-keys", "-t", pane_id, "Enter"], check=True)
 
 
-def log(payload, sent, sender, path=None):
+def _still_typed(pane_id, harness, payload):
+    """True only when the pane's input box holds exactly the line we typed. A box with
+    anything else in it, or one we cannot read, is never called stuck."""
+    return box_text(pane_id, harness) == squash(payload) != ""
+
+
+def press_enter(pane_id, payload, harness=None):
+    """One Enter for a line already sitting in the pane's box, then SUBMITTED or
+    NOT_SUBMITTED by reading the box back. The caller has checked the box holds
+    exactly `payload`."""
+    harness = harness_of(pane_id) if harness is None else harness
+    _press(pane_id)
+    time.sleep(SETTLE)
+    return NOT_SUBMITTED if _still_typed(pane_id, harness, payload) else SUBMITTED
+
+
+def send(pane_id, payload, clear=False, harness=None):
+    """Type payload into pane_id and press Enter. Literal mode so no character
+    is interpreted as a tmux key name. Returns SUBMITTED, or NOT_SUBMITTED when the
+    line was still in the input box after one retried Enter (a harness that read the
+    first Enter as a newline). Panes of unknown harness are not read back."""
+    harness = harness_of(pane_id) if harness is None else harness
+    if clear:
+        subprocess.run(["tmux", "send-keys", "-t", pane_id, "C-u"], check=True)
+    subprocess.run(["tmux", "send-keys", "-t", pane_id, "-l", "--", payload], check=True)
+    time.sleep(enter_delay(harness))
+    _press(pane_id)
+    if not harness:
+        return SUBMITTED
+    time.sleep(SETTLE)
+    if not _still_typed(pane_id, harness, payload):
+        return SUBMITTED
+    log_note(pane_id, payload, "enter did not submit; pressing Enter once more")
+    time.sleep(enter_delay(harness))
+    _press(pane_id)
+    time.sleep(SETTLE)
+    return NOT_SUBMITTED if _still_typed(pane_id, harness, payload) else SUBMITTED
+
+
+def log_note(pane_id, payload, note):
+    log(payload, [{"pane_id": pane_id, "tmux_session": "", "name": ""}],
+        os.environ.get("TMUX_PANE", "?"), note=note)
+
+
+def log(payload, sent, sender, path=None, note=None):
     """Append the audit row. Best effort: a logging failure must not make a
     delivered broadcast look undelivered, but it IS reported."""
     path = path or log_path()
@@ -270,6 +383,8 @@ def log(payload, sent, sender, path=None):
             for p in sent
         ],
     }
+    if note:
+        row["note"] = note
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         lines = []
@@ -578,6 +693,87 @@ def selftest():
     plain = session_peers.parse_pane_line(mk("✳ worker", "%41"))
     assert "✳ worker" in describe(plain) and "msg:" not in describe(plain), describe(plain)
 
+    # send(): Enter timing per harness, a read-back after Enter, one retry, a distinct result.
+    # A fake tmux (subprocess.run) and a fake clock; nothing touches a real server.
+    import types
+    rule = "─" * 40
+    cx_ph = "\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m"
+    cx_foot = "  \x1b[38;2;246;226;183mGPT-6-Luna default\x1b[39m · /tmp"
+    state = {}
+    events = []
+    notes = []
+
+    def fake_run(args, **kw):
+        res = types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        cmd = args[1]
+        if cmd == "list-panes":
+            lines = []
+            for pid, (cmd_name, title) in state.get("panes", {}).items():
+                f = ["s", "0", pid, title, "/tmp", "1", cmd_name, ""]
+                f += [""] * (len(session_peers._FIELDS) - len(f))
+                lines.append(sep.join(f))
+            res.stdout = "\n".join(lines)
+        elif cmd == "send-keys" and "-l" in args:
+            events.append(("type", args[-1]))
+            state["box"] += args[-1]
+        elif cmd == "send-keys":
+            events.append(("enter", state["clock"]))
+            if state["swallow"] > 0:
+                state["swallow"] -= 1  # read as a newline: the text stays in the box
+            else:
+                state["box"] = ""
+        elif cmd == "capture-pane":
+            box = state["box"]
+            if state["kind"] == "claude":
+                res.stdout = "\n".join([rule, "❯ " + box if box else "❯\xa0", rule])
+            else:
+                res.stdout = "\n".join(["", "\x1b[1m›\x1b[0m " + box if box else cx_ph, "", cx_foot])
+        return res
+
+    class FakeTime(object):
+        strftime = staticmethod(time.strftime)
+
+        @staticmethod
+        def sleep(sec):
+            events.append(("sleep", sec))
+            state["clock"] += sec
+
+    def scenario(kind, swallow=0, box="", listed=True):
+        real_run, real_time, real_log = subprocess.run, globals()["time"], globals()["log"]
+        events.clear()
+        notes.clear()
+        cmd_name = "2.1.220" if kind == "claude" else "codex"
+        state.update(kind=kind, swallow=swallow, box=box, clock=0.0,
+                     panes={"%90": (cmd_name, "✳ t" if kind == "claude" else "x")} if listed else {})
+        subprocess.run = fake_run
+        globals()["time"] = FakeTime
+        globals()["log"] = lambda payload, sent, sender, path=None, note=None: notes.append(note)
+        try:
+            return send("%90", "the line to send")
+        finally:
+            subprocess.run, globals()["time"], globals()["log"] = real_run, real_time, real_log
+
+    def first_sleep():
+        return next(e[1] for e in events if e[0] == "sleep")
+
+    def enters():
+        return [e for e in events if e[0] == "enter"]
+
+    assert scenario("claude") == SUBMITTED and first_sleep() == ENTER_DELAY == 0.15, events
+    assert len(enters()) == 1 and not notes, (events, notes)
+    assert scenario("codex") == SUBMITTED and first_sleep() == ENTER_DELAY_SLOW == 0.8, events
+    assert len(enters()) == 1 and enters()[0][1] >= 0.8, events
+    assert scenario("codex", swallow=1) == SUBMITTED, events
+    assert len(enters()) == 2 and len(notes) == 1 and "once more" in notes[0], (events, notes)
+    assert enters()[1][1] - enters()[0][1] >= 0.8, "the retry waits the same delay"
+    assert scenario("codex", swallow=2) == NOT_SUBMITTED, events
+    assert len(enters()) == 2, "exactly one retry, never a third Enter"
+    assert scenario("claude", swallow=1) == SUBMITTED and len(enters()) == 2, events
+    assert scenario("codex", box="a draft of mine ", swallow=5) == SUBMITTED, events
+    assert len(enters()) == 1 and not notes, "a box holding the user's text is never pressed again"
+    assert scenario("codex", listed=False) == SUBMITTED and first_sleep() == ENTER_DELAY_SLOW, events
+    assert len(enters()) == 1, "an unknown harness is typed once, not read back"
+
     print("bcast selftest: OK")
 
 
@@ -645,19 +841,24 @@ def main():
     if args.dry_run:
         return
 
-    sent, failed = [], []
+    sent, failed, notsub = [], [], []
     for p in picked:
         try:
-            send(p["pane_id"], payload, clear=args.clear)
+            if send(p["pane_id"], payload, clear=args.clear,
+                    harness=p.get("harness") or "") == NOT_SUBMITTED:
+                notsub.append(p)
             sent.append(p)
         except (subprocess.CalledProcessError, OSError) as exc:
             failed.append((p, exc))
 
     log(payload, sent, os.environ.get("TMUX_PANE", "?"))
-    print("bcast: delivered to %d/%d" % (len(sent), len(picked)))
+    print("bcast: delivered to %d/%d" % (len(sent) - len(notsub), len(picked)))
+    for p in notsub:
+        print("%s -- NOT SUBMITTED: the line is still in the input box after a retried Enter"
+              % describe(p, "FAIL"), file=sys.stderr)
     for p, exc in failed:
         print("%s -- FAILED: %s" % (describe(p, "FAIL"), exc), file=sys.stderr)
-    if failed:
+    if failed or notsub:
         sys.exit(1)
 
 

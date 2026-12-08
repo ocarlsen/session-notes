@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""session_peers.py -- list the Claude Code sessions running in tmux, and peek at one.
+"""session_peers.py -- list the agent sessions (Claude Code, Codex) running in tmux, and peek at one.
 
 Parallel sessions on one machine cannot see each other. tmux can: every pane
 on the server is one `list-panes` call away. This tool turns that call into a
@@ -50,8 +50,8 @@ LIMITS
     --transcript the session's own record, which can lag the pane by a turn.
 
 USAGE
-  session_peers.py                 roster of Claude sessions
-  session_peers.py --all           every pane, Claude or not
+  session_peers.py                 roster of agent sessions (Claude Code and Codex)
+  session_peers.py --all           every pane, agent or not
   session_peers.py --json          roster as JSON
   session_peers.py --peek NAME     visible screen of one session (NAME is a
                                    %pane-id, a tmux session name, or a
@@ -66,7 +66,7 @@ USAGE
                                    rather than guessed)
   session_peers.py --checks [N]    the last N logged peer checks (who looked at
                                    whom, never what was on screen)
-  session_peers.py --tree          Claude sessions as a parent/child tree
+  session_peers.py --tree          agent sessions as a parent/child tree
                                    (recorded at launch by handoff_session.py)
   session_peers.py --me            this session's parent and whether it is live
   session_peers.py --selftest
@@ -941,10 +941,15 @@ def display_name(p):
     return p["name"] or "(unnamed)"
 
 
+def is_agent_pane(p):
+    """A pane running an agent harness (Claude Code or one in HARNESSES, e.g. Codex)."""
+    return p.get("is_agent", p["is_claude"])
+
+
 def render_table(panes, show_all=False):
-    rows = [p for p in panes if show_all or p["is_claude"]]
+    rows = [p for p in panes if show_all or is_agent_pane(p)]
     if not rows:
-        return "no Claude sessions found in tmux"
+        return "no agent sessions found in tmux"
     out = []
     for p in sorted(rows, key=lambda p: (session_sort_key(p), p["window_index"])):
         cwd = short_path(p["cwd"])
@@ -965,17 +970,17 @@ def render_table(panes, show_all=False):
 # home of the record and of the liveness rule). The list-panes format above is
 # untouched: session creation times come from session_lineage.live_sessions().
 def render_tree(panes, registry, live):
-    """Claude sessions as a parent/child forest: a parent, then its children
+    """Agent sessions (Claude Code and Codex) as a parent/child forest: a parent, then its children
     indented under it. A child whose parent is gone is a root with a note
     saying why. `live` is session_lineage.live_sessions() output (None when
     tmux could not be asked)."""
     import session_lineage
     first = {}
-    for p in sorted((p for p in panes if p["is_claude"]),
+    for p in sorted((p for p in panes if is_agent_pane(p)),
                     key=lambda p: (session_sort_key(p), p["window_index"])):
         first.setdefault(p["tmux_session"], p)
     if not first:
-        return "no Claude sessions found in tmux"
+        return "no agent sessions found in tmux"
     created = {s["name"]: s["created"] for s in (live or [])}
     nodes = [{"name": n, "created": created.get(n, "")} for n in first]
     parents = session_lineage.parents_by_session(registry, panes)
@@ -1318,8 +1323,8 @@ def selftest():
           "parent lead exited (name reused)" in render_tree(tpanes, treg, reused))
     check("tree: tmux unreachable says liveness unknown",
           "parent lead liveness unknown" in render_tree(tpanes, treg, None))
-    check("tree: no Claude sessions is said plainly",
-          render_tree([], {}, []) == "no Claude sessions found in tmux")
+    check("tree: no agent sessions is said plainly",
+          render_tree([], {}, []) == "no agent sessions found in tmux")
 
     check("me: parent and its status from the registry",
           render_me(tpanes, treg, tlive, self_pane="%2", env={}) == "parent: lead (live)")
@@ -1531,13 +1536,31 @@ def selftest():
     chk(find_pane([cxt], "release notes")[0] is None, "codex pane never matched by substring")
     chk(find_pane([cxt], "cxs")[0] is cxt, "codex pane matched by exact session name")
 
+    # Default listing and tree show every agent pane (Claude Code AND Codex); only --all adds
+    # non-agent panes. A Claude session told to look for its Codex peer must see it.
+    cxrow = parse_pane_line(cxline.replace("1824", "xA", 1))
+    clrow = parse_pane_line(working)
+    shrow = parse_pane_line(shell)
+    dflt = render_table([clrow, cxrow, shrow])
+    chk("[codex]" in dflt and "%1873" in dflt, "default listing shows a Codex pane")
+    chk(clrow["pane_id"] in dflt, "default listing still shows the Claude pane")
+    chk(shrow["pane_id"] not in dflt, "default listing hides a plain shell pane")
+    chk(shrow["pane_id"] in render_table([clrow, cxrow, shrow], show_all=True), "--all adds the shell pane")
+    chk(render_table([shrow]) == "no agent sessions found in tmux", "only a shell pane: no agent sessions")
+    cxtree = render_tree([clrow, cxrow, shrow], {}, [{"name": clrow["tmux_session"], "created": "1"},
+                                                   {"name": "xA", "created": "2"}])
+    chk(any(l.lstrip("* ").startswith("xA") for l in cxtree.splitlines()), "tree shows a Codex session")
+    chk(shrow["tmux_session"] not in cxtree.split() or shrow["tmux_session"] == clrow["tmux_session"],
+        "tree does not draw the shell pane")
+
     print("%d failed" % len(fails) if fails else "all ok")
     return 1 if fails else 0
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--all", action="store_true", help="include non-Claude panes")
+    ap.add_argument("--all", action="store_true", help="include panes that run no agent (a shell, an editor); "
+                                                  "Claude Code and Codex panes are always listed")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--peek", metavar="NAME")
     ap.add_argument("--lines", type=int, default=0, help="with --peek: last N lines")
@@ -1552,7 +1575,7 @@ def main():
     ap.add_argument("--checks", nargs="?", const=20, type=int, metavar="N",
                     help="the last N (default 20) logged peer checks, newest first")
     ap.add_argument("--tree", action="store_true",
-                    help="Claude sessions as a parent/child tree (who launched whom)")
+                    help="agent sessions (Claude Code and Codex) as a parent/child tree (who launched whom)")
     ap.add_argument("--me", action="store_true",
                     help="this session's parent and whether it is still live")
     ap.add_argument("--selftest", action="store_true")
@@ -1621,7 +1644,7 @@ def main():
         return 0
     log_invocation(panes, "json" if args.json else "list")
     if args.json:
-        rows = [p for p in panes if args.all or p["is_claude"]]
+        rows = [p for p in panes if args.all or is_agent_pane(p)]
         print(json.dumps(rows, indent=2))
         return 0
     print(render_table(panes, show_all=args.all))

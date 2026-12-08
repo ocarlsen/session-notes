@@ -195,6 +195,80 @@ def acquire_single_instance(path=None, out=None, wait=True):
     return fh
 
 
+def _busy(p):
+    """True when the pane is mid-turn (Claude's title state, or the harness's own busy test)."""
+    h = _harness(p)
+    if h is not None:
+        return bool(h["busy"](session_peers.peek_raw(p) or []))
+    return p["state"] == "working"
+
+
+def _own_texts(name, created):
+    """{squashed text: is_pull} for the two FIXED strings this loop types into `name`."""
+    out = {bcast.squash(NUDGE): False}
+    addr = session_bus.as_address(name, created)
+    if addr is not None:
+        out[bcast.squash(PULL_NUDGE.format(addr=addr))] = True
+    return out
+
+
+def _account(history, stamps, name, created, p, text, hookless, fresh, now, cap):
+    """Bookkeeping for a nudge that was SUBMITTED (never for one still sitting in the box)."""
+    if hookless:
+        # No hook will record the offer, and the puller's sandbox cannot. One offer
+        # per nudge, retiring at HOOKLESS_DELIVERIES, so a pull missed after one
+        # nudge is shown again (labeled [RE-DELIVERY]) after the next.
+        try:
+            cap_n = session_bus.HOOKLESS_DELIVERIES
+            msgs = session_bus.undelivered(name, created=created, deliveries=cap_n)
+            session_bus.record_offer(session_bus.state_key(name, created),
+                                     [m["id"] for m in msgs], cap=cap_n)
+            gone = [m["id"] for m in msgs if m["_offers"] + 1 >= cap_n]
+            if gone:
+                print("%s  %s: retired after its last pull window: %s"
+                      % (time.strftime("%H:%M"), name, " ".join(gone)), flush=True)
+        except Exception as exc:
+            print("%s  FAILED %s: offer ledger after nudge: %s"
+                  % (time.strftime("%H:%M"), name, exc), file=sys.stderr, flush=True)
+    if is_hooked_agent(p) and not hookless:
+        history.setdefault("hooked:" + name, set()).update(fresh)
+    stamps.append(now)
+    bcast.log(text, [p], "bus_nudge")
+    print("%s  nudged %s (%s%s) [%d/%d this hour]"
+          % (time.strftime("%H:%M"), name, p["name"],
+             ", %s pull" % p["harness"] if hookless else "", len(stamps), cap), flush=True)
+
+
+def _press_own_text(history, stamps, name, created, mail, panes, now, cap, capped):
+    """A pane whose input box holds exactly this loop's own NUDGE/PULL text (typed earlier,
+    its Enter read as a newline) gets ONE Enter. Any other box content is the user's and is
+    never touched. Returns True when a pane was handled this tick."""
+    own = _own_texts(name, created)
+    for p in panes:
+        if _busy(p):
+            continue
+        txt = bcast.box_text(p["pane_id"], p.get("harness") or "")
+        if not txt or txt not in own:
+            continue
+        hookless = own[txt]
+        text = (PULL_NUDGE.format(addr=session_bus.as_address(name, created))
+                if hookless else NUDGE)
+        res = bcast.press_enter(p["pane_id"], text, harness=p.get("harness") or "")
+        key = "unsent:%s" % p["pane_id"]
+        if res == bcast.NOT_SUBMITTED:
+            if key not in capped:
+                capped.add(key)
+                print("%s  NOT SUBMITTED %s (%s): this loop's own line is still in the input "
+                      "box after Enter; trying again next tick"
+                      % (time.strftime("%H:%M"), name, p["name"]), flush=True)
+            return True
+        capped.discard(key)
+        fresh = {m.get("id") for m in mail if m.get("_offers", 0) == 0}
+        _account(history, stamps, name, created, p, text, hookless, fresh, now, cap)
+        return True
+    return False
+
+
 def tick(history, capped, dry_run=False, now=None, cap=CAP, errored=None, only=None):
     now = now or time.time()
     errored = errored if errored is not None else set()
@@ -258,6 +332,9 @@ def tick(history, capped, dry_run=False, now=None, cap=CAP, errored=None, only=N
             continue
         # Hooked panes first: in a mixed session the hook's delivery beats the pull.
         ready = sorted((p for p in by_session.get(name, []) if is_ready(p)), key=is_hookless)
+        if not ready and not dry_run and _press_own_text(
+                history, stamps, name, created, mail, by_session.get(name, []), now, cap, capped):
+            continue
         if not ready:
             continue  # busy, mid-dialog, or the user is typing; next tick retries
         p = ready[0]
@@ -298,33 +375,19 @@ def tick(history, capped, dry_run=False, now=None, cap=CAP, errored=None, only=N
                   flush=True)
             continue
         try:
-            bcast.send(p["pane_id"], text)
+            res = bcast.send(p["pane_id"], text)
         except Exception as exc:
             print("%s  FAILED %s: %s" % (time.strftime("%H:%M"), name, exc), file=sys.stderr, flush=True)
             continue
-        if hookless:
-            # No hook will record the offer, and the puller's sandbox cannot. One offer
-            # per nudge, retiring at HOOKLESS_DELIVERIES, so a pull missed after one
-            # nudge is shown again (labeled [RE-DELIVERY]) after the next.
-            try:
-                cap_n = session_bus.HOOKLESS_DELIVERIES
-                msgs = session_bus.undelivered(name, created=created, deliveries=cap_n)
-                session_bus.record_offer(session_bus.state_key(name, created),
-                                         [m["id"] for m in msgs], cap=cap_n)
-                gone = [m["id"] for m in msgs if m["_offers"] + 1 >= cap_n]
-                if gone:
-                    print("%s  %s: retired after its last pull window: %s"
-                          % (time.strftime("%H:%M"), name, " ".join(gone)), flush=True)
-            except Exception as exc:
-                print("%s  FAILED %s: offer ledger after nudge: %s"
-                      % (time.strftime("%H:%M"), name, exc), file=sys.stderr, flush=True)
-        if is_hooked_agent(p) and not hookless:
-            history.setdefault(hk_key, set()).update(fresh)
-        stamps.append(now)
-        bcast.log(text, [p], "bus_nudge")
-        print("%s  nudged %s (%s%s) [%d/%d this hour]"
-              % (time.strftime("%H:%M"), name, p["name"],
-                 ", %s pull" % p["harness"] if hookless else "", len(stamps), cap), flush=True)
+        if res == bcast.NOT_SUBMITTED:
+            # Typed but never submitted: not a nudge. No cap stamp, no offer, no escalation
+            # state. The next tick finds the loop's own line in the box and presses Enter.
+            bcast.log(text, [p], "bus_nudge", note="not submitted")
+            print("%s  NOT SUBMITTED %s (%s): the line is still in the input box after a "
+                  "retried Enter; not counted as a nudge" % (time.strftime("%H:%M"), name, p["name"]),
+                  flush=True)
+            continue
+        _account(history, stamps, name, created, p, text, hookless, fresh, now, cap)
 
 
 def selftest():
@@ -540,6 +603,90 @@ def selftest():
         (session_peers.list_peers, session_bus.live_sessions, session_bus.undelivered,
          session_bus.delivery_errors, session_bus.record_offer, session_bus.as_address,
          bcast.send, bcast.log, session_peers.ready_for_input, session_peers.peek_raw) = sv
+
+    # --- a typed line whose Enter did not submit: reported, never counted, and the loop's OWN
+    # text (only that) gets one Enter on the next tick ---
+    import contextlib
+    import io
+    sv2 = (session_peers.list_peers, session_bus.live_sessions, session_bus.undelivered,
+           session_bus.delivery_errors, bcast.send, bcast.log, bcast._press, session_peers.peek)
+    rule = "─" * 40
+    box = {"text": ""}
+    presses, sends, stuck_after = [], [], {"n": 0}
+    cl = {"is_claude": True, "is_agent": True, "harness": "claude", "is_self": False,
+          "tmux_session": "alpha", "state": "idle", "name": "alpha:0", "pane_id": "%1"}
+    session_peers.list_peers = lambda: [dict(cl)]
+    session_bus.live_sessions = lambda: {"alpha": 1}
+    session_bus.undelivered = lambda n, created=None, deliveries=None: [{"id": "m", "_offers": 0}]
+    session_bus.delivery_errors = lambda n, panes=None: []
+    session_peers.peek = lambda p: [rule, "❯ " + box["text"] if box["text"] else "❯\xa0", rule]
+
+    def fake_press(pid):
+        presses.append(pid)
+        if stuck_after["n"] <= 0:
+            box["text"] = ""
+        stuck_after["n"] -= 1
+    bcast._press = fake_press
+    bcast.log = lambda *a, **k: None
+    saved_settle = bcast.SETTLE
+    bcast.SETTLE = 0
+
+    def run_tick(cap=CAP):
+        h = {}
+        o = io.StringIO()
+        with contextlib.redirect_stdout(o):
+            tick(h, set(), cap=cap)
+        return h, o.getvalue()
+    try:
+        bcast.send = lambda pid, text: (sends.append(text), bcast.NOT_SUBMITTED)[1]
+        box["text"] = ""
+        h, out = run_tick()
+        check("a send reported not submitted is logged as such, not as nudged",
+              "NOT SUBMITTED alpha" in out and "nudged" not in out)
+        check("a not-submitted nudge leaves no cap stamp", not h.get("alpha"))
+        bcast.send = lambda pid, text: (sends.append(text), bcast.SUBMITTED)[1]
+        del sends[:]
+        h, out = run_tick()
+        check("positive control: a submitted send is counted as nudged",
+              "nudged alpha" in out and h["alpha"] and len(sends) == 1)
+
+        del presses[:], sends[:]
+        box["text"] = NUDGE
+        stuck_after["n"] = 0
+        h, out = run_tick()
+        check("the loop's own NUDGE in the box gets exactly one Enter",
+              presses == ["%1"] and sends == [])
+        check("...and is counted as one nudge once it submits",
+              "nudged alpha" in out and len(h["alpha"]) == 1)
+
+        del presses[:], sends[:]
+        box["text"] = "half a thought of mine"
+        h, out = run_tick()
+        check("the user's own text in the box is never pressed or typed over",
+              presses == [] and sends == [] and "nudged" not in out)
+        box["text"] = NUDGE + " and also this from me"
+        h, out = run_tick()
+        check("the loop's text with the user's addition is the user's: untouched",
+              presses == [] and sends == [])
+        box["text"] = "[bus-nudge] a different bus line"
+        h, out = run_tick()
+        check("a near-miss of the loop's text is untouched", presses == [] and sends == [])
+
+        box["text"] = NUDGE
+        stuck_after["n"] = 5
+        h, out = run_tick()
+        check("an Enter that still does not submit is reported, not counted",
+              presses == ["%1"] and "NOT SUBMITTED alpha" in out and not h.get("alpha"))
+
+        del presses[:]
+        box["text"] = NUDGE
+        stuck_after["n"] = 0
+        h, out = run_tick(cap=0)
+        check("a capped session gets no Enter either (cap accounting honest)", presses == [])
+    finally:
+        bcast.SETTLE = saved_settle
+        (session_peers.list_peers, session_bus.live_sessions, session_bus.undelivered,
+         session_bus.delivery_errors, bcast.send, bcast.log, bcast._press, session_peers.peek) = sv2
 
     # --- tmux unreachable: said once per outage, and the recovery is said too ---
     import io
