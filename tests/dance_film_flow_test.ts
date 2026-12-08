@@ -3,7 +3,7 @@
 // then `done` HELD until the film ends it. Run: node tests/dance_film_flow_test.ts (no TourKit, no models).
 // The runner honours SIGSTOP/SIGCONT/SIGTERM like the real one: stopped it makes no progress and ignores
 // SIGTERM, and it writes `running` only some time after it wakes from its title hold.
-import { dividerCol, endDance, FINAL_CAPTION, guardSignals, halfCols, makeEnder, makeUi, once, playFinish, playScene, runPhase, REALDIRS, type IO, type Say, type Scene, type Side, type UI } from "./live/dance_film_flow.ts";
+import { dividerCol, endDance, FINAL_CAPTION, guardSignals, halfCols, makeEnder, makeUi, once, playFinish, playScene, rowsIn, runPhase, REALDIRS, withScan, type IO, type Say, type Scene, type Side, type UI } from "./live/dance_film_flow.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 let bad = 0;
@@ -155,7 +155,7 @@ function fakeRunner(o: { exitsOnTerm: boolean }) {
     setTimeout(() => { phase = "result"; }, 1500);
     await runPhase(io2, ui2, sc);
     if (withNote) {
-      check("N2: the 4x span starts a full lead after the note caption ended", fastAt - noteEnd >= 280, `${fastAt - noteEnd} ms`);
+      check("N2: the 8x span starts a full lead after the note caption ended", fastAt - noteEnd >= 280, `${fastAt - noteEnd} ms`);
       check("N3: a seen note records no problem", probs.length === 0, probs.join());
     } else {
       check("N3: a note that never appears is recorded", probs.some((p) => /note never appeared/.test(p)), probs.join());
@@ -178,10 +178,10 @@ function fakeRunner(o: { exitsOnTerm: boolean }) {
 }
 
 // ---- captions that fire when their subject shows (says): a scripted scene whose screen gains lines at set times
-type Rig = { events: string[]; problems: string[]; frozenAtSay: boolean[]; fastAtSay: boolean[]; spans: number; frozenAtEnd: boolean };
+type Rig = { events: string[]; problems: string[]; frozenAtSay: boolean[]; fastAtSay: boolean[]; phaseAtSay: string[]; spans: number; frozenAtEnd: boolean };
 async function rigScene(says: Say[], shows: Record<string, number>, runMs: number, extra: Partial<Scene> = {}): Promise<Rig> {
   const sc: Scene = { id: "t", title: "Trig scene", sub: "x", speed: 6, says, caps: [], ...extra };
-  const r: Rig = { events: [], problems: [], frozenAtSay: [], fastAtSay: [], spans: 0, frozenAtEnd: false };
+  const r: Rig = { events: [], problems: [], frozenAtSay: [], fastAtSay: [], phaseAtSay: [], spans: 0, frozenAtEnd: false };
   let phase = "title", frozen2 = false, inFast = false, t0 = 0;
   const tick2 = async (ms: number) => { const end = Date.now() + ms; while (Date.now() < end || frozen2) await sleep(5); };
   const run = (async () => {
@@ -201,7 +201,7 @@ async function rigScene(says: Say[], shows: Record<string, number>, runMs: numbe
     real: true, chapter: async () => {}, showPanes: async () => {}, sayNote: async () => {},
     pin: async () => {},
     shows: (at, side) => { const k = key(at, side); return k in shows && phase !== "title" && (shows[k]! < 0 ? phase === "result" : Date.now() - t0 >= shows[k]!); },
-    sayAt: async (x) => { r.events.push(x.text); r.frozenAtSay.push(frozen2); r.fastAtSay.push(inFast); await sleep(30); },
+    sayAt: async (x) => { r.events.push(x.text); r.frozenAtSay.push(frozen2); r.fastAtSay.push(inFast); r.phaseAtSay.push(phase); await sleep(30); },
     fast: async (_s, fn) => { r.spans++; inFast = true; try { return await fn(); } finally { inFast = false; } },
     must: (ok, what) => { if (!ok) r.problems.push(what); },
   };
@@ -229,6 +229,8 @@ const sayB: Say = { text: "say B", side: "codex", at: /prompt B/ };
   const r = await rigScene([{ ...sayA, optional: true }, sayB], { "codex:prompt B": 200 }, 800);
   check("says: an optional caption never seen is no failure and does not block the next one",
     r.problems.length === 0 && r.events.join() === "say B" && r.fastAtSay[0] === false, `${r.problems} ${r.events}`);
+  check("says: F3: the optional skip lets the next caption fire while the scene is still running, not only on the held result",
+    r.phaseAtSay[0] === "running" && r.spans >= 2, `${r.phaseAtSay} ${r.spans}`);
 }
 {
   const r = await rigScene([sayA], { "claude:prompt A": -1 }, 400);   // -1: on screen only once the result phase is reached
@@ -238,6 +240,57 @@ const sayB: Say = { text: "say B", side: "codex", at: /prompt B/ };
 {
   const r = await rigScene([sayA], { "codex:prompt A": 100 }, 400);
   check("says: a target on the other side does not count (the side is part of the target)", r.problems.length === 1 && r.events.length === 0, `${r.events} ${r.problems}`);
+}
+
+// ---- F4: the screen guard scans during a caption, and a hit ends it
+{
+  const mk = (hits: string[][]) => { let n = 0; const calls: number[] = []; const scan = async () => { calls.push(Date.now()); return hits[Math.min(n++, hits.length - 1)]!; }; return { scan, calls }; };
+  const base = { ...io, scan: undefined } as IO;
+  let ended = false;
+  const clean = mk([[]]);
+  await withScan({ ...base, scan: clean.scan }, async () => { await sleep(350); ended = true; }, 100);
+  check("F4: a caption of 350 ms is scanned about every 100 ms while it plays, and once more at its end", ended && clean.calls.length >= 4, String(clean.calls.length));
+  const mid = mk([[], [], ["claude:username"]]);
+  let finished = false, err = "";
+  try { await withScan({ ...base, scan: mid.scan }, async () => { await sleep(2000); finished = true; }, 50); } catch (e: any) { err = String(e.message); }
+  check("F4: a hit during the caption ends it at once with an error that names the class and not the text", !finished && /screen guard/.test(err) && /username/.test(err), err);
+  const endHit = mk([["codex:leak term"]]);  // the 5 s interval never fires: the first scan is the end-of-caption one
+  err = "";
+  try { await withScan({ ...base, scan: endHit.scan }, async () => { await sleep(10); }, 5000); } catch (e: any) { err = String(e.message); }
+  check("F4: a hit found only by the scan at the end of the caption is an error too", /leak term/.test(err), err);
+  let ran = false;
+  await withScan(base, async () => { ran = true; });
+  check("F4: with no scan (a test, --check) the caption just runs", ran);
+}
+// the whole scene: every caption (mid-scene say, and result caption) is scanned, and a hit stops the scene
+{
+  let scans = 0;
+  const sc: Scene = { id: "t", title: "Trig scene", sub: "x", speed: 6, says: [{ text: "say A", side: "claude", at: /prompt A/ }], caps: [{ text: "cap" }] };
+  let phase = "title", t0 = 0;
+  const run = (async () => { await sleep(40); phase = "running"; t0 = Date.now(); await sleep(500); phase = "result"; await sleep(40); })();
+  const io4: IO = { status: () => ({ id: sc.id, title: sc.title, phase, result: "PASS" }), freeze: () => {}, sleep,
+    until: async (ok, ms, every = 20) => { const e = Date.now() + ms; while (!ok()) { if (Date.now() > e) return false; await sleep(Math.min(every, 20)); } return true; },
+    logFilled: () => true, scan: async () => { scans++; return []; } };
+  const ui4: UI = { real: true, chapter: async () => {}, showPanes: async () => {}, sayNote: async () => {}, pin: async () => { await sleep(30); },
+    shows: (at) => phase === "running" && Date.now() - t0 > 100 && /prompt A/.test(String(at)),
+    sayAt: async () => { await sleep(30); }, fast: async (_s, fn) => fn(), must: () => {} };
+  await playScene(io4, ui4, sc);
+  await run;
+  check("F4: playScene scans around the mid-scene caption and the result caption (at least the end-of-caption pass of each)", scans >= 2, String(scans));
+}
+
+// ---- a caption told apart from an identical earlier line by what sits above it (the second uninstall's count)
+{
+  const screen = ["status", "$ sh install.sh --uninstall --all", "Removed 12 of 12 items; left 0.", "$ sh install.sh --uninstall --codex"].join("\n");
+  const cmd2 = /\$ sh install\.sh --uninstall --codex/, count = /Removed \d+ of \d+ item/;
+  let scr = screen;
+  const fakeT: any = { paneScreen: () => scr, shows: (at: RegExp) => scr.split("\n").some((r) => at.test(r)), say: async () => {}, must: () => {}, chapter: async () => {}, showPanes: async () => {}, fast: async (_s: number, fn: any) => fn() };
+  const u = makeUi(fakeT, true);
+  check("after: the first count line, above the second command, is not the target", u.shows!(count, "status", cmd2) === false);
+  check("after: with no `after` line on screen there is no target", u.shows!(count, "status", /nowhere/) === false);
+  scr = screen + "\nRemoved 30 of 30 items; left 0.";
+  check("after: the count below the second command is the target", u.shows!(count, "status", cmd2) === true);
+  check("after: rowsIn limits rows to cell columns", JSON.stringify(rowsIn("abcdef\nxy", [1, 3])) === JSON.stringify(["bc", "y"]));
 }
 
 // ---- the halves: where the divider is, and what the film's UI hands TourKit

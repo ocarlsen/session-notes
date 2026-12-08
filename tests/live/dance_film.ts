@@ -16,9 +16,12 @@
 //   by TourKit, and its own teardown (which removes the link and the sandbox) runs untouched.
 // - Chapter cards are timed off status.json (phase `title`, a new id). The dance is stopped
 //   (SIGSTOP of the runner process only) while a card or a caption is on screen, so a card never
-//   hides the start of a scene and a caption never sits on a moving screen, then continued.
-//   It is stopped on a scene's title and result, where no model is working, and for the 1x of every caption.
-//   Its own timeouts keep counting while it is stopped, and its screen guard does not scan then.
+//   hides the start of a scene. Only the runner stops: the two agents keep working, so the screen
+//   behind a mid-scene caption keeps moving (a framed line can scroll under its balloon).
+//   It is stopped on a scene's title and result, and for the 1x of every caption. Its own timeouts keep
+//   counting while it is stopped, and its screen guard cannot scan then, so the film runs the same scan
+//   itself (`selftest_live.py --scan-watch`, once a second and again at the end of each caption); a hit
+//   clears the panes (as the runner's does) and stops the film with an error that names the classes.
 // - Captions name their side (claude, codex, status). The film finds the divider column on the watch screen, limits
 //   each caption's search and frame to its half and takes the newest matching line (never old scrollback, never a row
 //   across both halves). Each scene lists its captions in order (`says`); while it plays at speed the film polls, and
@@ -33,7 +36,7 @@
 //   status file stay) while the film captions it. Then the film ends it: SIGTERM, which in that hold is the
 //   runner's own clean quit and teardown (exit 0), and waits. A run that aborts mid-scene tears down like
 //   any abort.
-// - The flow (cards, 4x spans, captions, the end) lives in dance_film_flow.ts and is driven against a
+// - The flow (cards, 6x and 8x spans, captions, the end) lives in dance_film_flow.ts and is driven against a
 //   scripted status file by tests/dance_film_flow_test.ts, so no live take is needed to test it.
 //
 // Needs the same as `make dance-watch`: Keychain keys for both CLIs, tmux, vhs, and no `sn-watch`
@@ -160,7 +163,7 @@ const SCENES: Scene[] = [
     says: [
       { side: "claude", at: /\$ sh install\.sh --uninstall --all/, text: "The first uninstall takes Claude Code's setup back out." },
       { side: "claude", at: /\$ sh install\.sh --uninstall --codex/, text: "The second takes the Codex setup out the same way." },
-      { side: "claude", at: /Removed \d+ of \d+ item/, text: "Each uninstall lists every item it removes, then counts them." },
+      { side: "claude", at: /Removed \d+ of \d+ item/, after: /\$ sh install\.sh --uninstall --codex/, text: "Each uninstall lists every item it removes, then counts them." },
     ],
     caps: [{ text: "Links, hooks and memory files are checked against before." }],
     files: ["uninstall-claude.txt", "uninstall-codex.txt"] },
@@ -194,8 +197,28 @@ const rawIo: IO = {
   status, freeze: rawFreeze, sleep, until,
   logFilled: (name) => { const f = join(logs(), name); return existsSync(f) && readFileSync(f, "utf8").trim() !== ""; },
 };
+/** One pass of the screen guard over the dance's watch window (selftest_live.py --scan-watch): the hit lines
+ *  (`<pane>:<classes>`), [] when clean. When the window cannot be read (the dance is ending) it says so once and
+ *  reports clean: the runner's own guard is running again by then. */
+let scanSaid = false;
+const scan = (): Promise<string[]> => new Promise((resolve) => {
+  const args = [join(REPO, "tests/live/selftest_live.py"), "--scan-watch"];
+  if (existsSync(LEAK_TERMS)) args.push("--leak-terms", LEAK_TERMS);
+  const p = spawn("python3", args, { cwd: REPO, stdio: ["ignore", "pipe", "pipe"] });
+  let out = "", err = "";
+  p.stdout!.on("data", (b) => { out += b; });
+  p.stderr!.on("data", (b) => { err += b; });
+  p.on("error", () => resolve([]));
+  p.on("close", (code) => {
+    if (code === 1) resolve(out.split("\n").filter(Boolean));
+    else {
+      if (code !== 0 && !scanSaid) { scanSaid = true; console.log(`dance: the film's screen scan could not read the watch window (rc ${code}): ${err.trim().slice(0, 200)}`); }
+      resolve([]);
+    }
+  });
+});
 const io: IO = {
-  status, freeze, sleep, until,
+  status, freeze, sleep, until, scan: CHECK ? undefined : scan,
   logFilled: (name) => { const f = join(logs(), name); return existsSync(f) && readFileSync(f, "utf8").trim() !== ""; },
 };
 
@@ -307,7 +330,7 @@ const sb: TerminalStoryboard = {
       for (const sc of SCENES) {
         console.log(`  ${sc.id}`);
         if (sc.note) console.log(`    status | status line ${sc.note.match} | ${sc.note.text}`);
-        for (const c of sc.says ?? []) console.log(`    ${c.side} | ${c.at}${c.optional ? " (optional)" : ""} | ${c.text}`);
+        for (const c of sc.says ?? []) console.log(`    ${c.side} | ${c.at}${c.after ? ` below ${c.after}` : ""}${c.optional ? " (optional)" : ""} | ${c.text}`);
         for (const c of sc.caps) console.log(`    ${c.side ?? "status"} | at the result: ${(c.at ?? [statusRow(sc)]).join(" or ")} | ${c.text}`);
       }
       console.log(`  done\n    status | at the final table | ${FINAL_CAPTION}`);

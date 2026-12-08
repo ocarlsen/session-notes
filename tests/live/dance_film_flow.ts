@@ -15,6 +15,9 @@ export type Say = {
   /** The line it is about, searched on its side only; the newest match wins (old scrollback never does). */
   at: RegExp;
   to?: RegExp;
+  /** Only a match of `at` BELOW the newest line matching `after` counts (a repeated line, such as the second of two
+   *  identical-looking count lines, is told apart from the first by what sits above it). No `after` line, no target. */
+  after?: RegExp;
   /** Which side of the framed lines the balloon sits on, when the default would cover something that matters. */
   place?: "above" | "below" | "left" | "right";
   /** A beat that only some runs have (a fix round after CHANGES): never seen is not a failure, and it never blocks the next one. */
@@ -53,6 +56,9 @@ export type IO = {
   until(ok: () => boolean, ms: number, every?: number): Promise<boolean>;
   /** True when a sandbox log file exists and is not empty. */
   logFilled(name: string): boolean;
+  /** The screen guard's scan of the watch screen, run by the film while the runner is stopped (its own guard cannot
+   *  scan then): the classes of what it found, [] when clean. A hit has already cleared the panes. Absent in tests. */
+  scan?(): Promise<string[]>;
 };
 
 export type UI = {
@@ -65,7 +71,7 @@ export type UI = {
    *  status row). When none of them is on screen it records a failure; it never falls back to another row. */
   pin(text: string, scene: Scene, at?: RegExp[], to?: RegExp, side?: Side, place?: Say["place"]): Promise<void>;
   /** True when `at` is on screen right now, on that side (no problem recorded). */
-  shows?(at: RegExp, side: Side): boolean;
+  shows?(at: RegExp, side: Side, after?: RegExp): boolean;
   /** The caption of a Say, on its side, framed on its target. */
   sayAt?(say: Say, scene: Scene): Promise<void>;
   /** Plays what fn waits for at `speed` times, badged. */
@@ -109,6 +115,19 @@ export function halfCols(side: Side, screen: string): [number, number] | undefin
   return side === "claude" ? [0, d] : [d + 1, 1000];
 }
 
+/** The rows of a screen limited to the cell columns [from, to) (all of each row when `cols` is undefined). */
+export function rowsIn(screen: string, cols: [number, number] | undefined): string[] {
+  return screen.split("\n").map((line) => {
+    if (!cols) return line;
+    let cell = 0, out = "";
+    for (const ch of line) {
+      if (cell >= cols[0] && cell < cols[1]) out += ch;
+      cell += cellsOf(ch);
+    }
+    return out;
+  });
+}
+
 export const REALDIRS = "Isolation: the real home stays untouched";
 export const REALDIRS_SUB = "Last, the real home folders are compared with before the run.";
 export const FINAL_CAPTION = "Every scene passed on both agents. This is the harness's own table.";
@@ -131,7 +150,15 @@ export function makeUi(t: any, real: boolean): UI {
     chapter: (title, sub) => t.chapter(title, sub),
     showPanes: () => t.showPanes(),
     sayNote: (text, match) => t.say(text, { pane: "watch", at: real ? match : CHECK_STATUS, soft: true }),
-    shows: (at, side) => { const c = colsOf(side); return c !== null && t.shows(at, "watch", where(c)); },
+    shows: (at, side, after) => {
+      const c = colsOf(side);
+      if (c === null) return false;
+      if (!after) return t.shows(at, "watch", where(c));
+      const rows = rowsIn(t.paneScreen("watch"), c);
+      let from = -1;
+      rows.forEach((r, i) => { if (after.test(r)) from = i; });
+      return from >= 0 && rows.slice(from + 1).some((r) => at.test(r));
+    },
     sayAt: async (s) => {
       const c = colsOf(s.side);
       if (c === null) { t.must(false, `caption "${s.text}": the divider between the two halves is not on screen`); return; }
@@ -152,6 +179,37 @@ export function makeUi(t: any, real: boolean): UI {
   };
 }
 
+/** Runs one caption (`fn`) with the screen guard scanning the watch screen once a second while it plays, and once more
+ *  when it ends. The runner is stopped for a caption, so its own guard does not look then, while the two agents keep
+ *  printing: this is the same scan, run by the film (`io.scan`; none in a test or in --check, then `fn` runs alone).
+ *  A hit ends the caption at once with an error that names the classes (never the text); the scan has cleared the panes. */
+export async function withScan<T>(io: IO, fn: () => Promise<T>, everyMs = 1000): Promise<T> {
+  if (!io.scan) return fn();
+  let over = false;
+  let trip!: (e: Error) => void;
+  const hit = new Promise<never>((_, rej) => { trip = rej; });
+  hit.catch(() => {});
+  const look = async () => {
+    const found = await io.scan!();
+    if (found.length && !over) trip(new Error(`screen guard: the watch screen showed ${found.join(", ")} while a caption was on screen; the panes were cleared`));
+    return found;
+  };
+  const timer = setInterval(() => { look().catch(() => {}); }, everyMs);
+  try {
+    const run = fn();
+    run.catch(() => {});
+    const out = await Promise.race([run, hit]);
+    over = true;
+    clearInterval(timer);
+    const last = await io.scan!();
+    if (last.length) throw new Error(`screen guard: the watch screen showed ${last.join(", ")} at the end of a caption; the panes were cleared`);
+    return out;
+  } finally {
+    over = true;
+    clearInterval(timer);
+  }
+}
+
 /** One scene: its title card (the runner held on the title), the running phase, then the result captions. */
 export async function playScene(io: IO, ui: UI, sc: Scene) {
   const here = () => { const s = io.status(); return !!s && s.id === sc.id ? s : null; };
@@ -169,10 +227,10 @@ export async function playScene(io: IO, ui: UI, sc: Scene) {
   ui.must(io.status()?.result === "PASS", `${sc.id}: the scene did not PASS (${io.status()?.result})`);
   for (const f of sc.files ?? []) ui.must(io.logFilled(f), `${sc.id}: ${f} is missing or empty`);
   for (const s of left) {  // a caption whose subject only showed as the scene ended: it still gets its turn, on the held screen
-    if (ui.shows!(s.at, s.side)) await ui.sayAt!(s, sc);
+    if (ui.shows!(s.at, s.side, s.after)) await withScan(io, () => ui.sayAt!(s, sc));
     else if (!s.optional) ui.must(false, `${sc.id}: the caption "${s.text}" never found its target ${s.at} on the ${s.side} side`);
   }
-  for (const c of sc.caps) await ui.pin(c.text, sc, c.at, c.to, c.side, c.place);
+  for (const c of sc.caps) await withScan(io, () => ui.pin(c.text, sc, c.at, c.to, c.side, c.place));
   io.freeze(false);
 }
 
@@ -189,7 +247,7 @@ export async function runPhase(io: IO, ui: UI, sc: Scene): Promise<Say[]> {
    *  there is skipped over, a required one in front blocks the rest (they fire in their listed order). */
   const due = () => {
     for (let i = 0; i < pending.length; i++) {
-      if (ui.shows!(pending[i]!.at, pending[i]!.side)) return i;
+      if (ui.shows!(pending[i]!.at, pending[i]!.side, pending[i]!.after)) return i;
       if (!pending[i]!.optional) return -1;
     }
     return -1;
@@ -198,7 +256,7 @@ export async function runPhase(io: IO, ui: UI, sc: Scene): Promise<Say[]> {
   while (running()) {
     if (fresh()) {  // the runner holds its note a couple of seconds before it acts: stop it while the caption plays
       io.freeze(true);
-      await ui.sayNote(sc.note!.text, sc.note!.match);
+      await withScan(io, () => ui.sayNote(sc.note!.text, sc.note!.match));
       noted = true;
       io.freeze(false);
       began = Date.now();
@@ -207,7 +265,7 @@ export async function runPhase(io: IO, ui: UI, sc: Scene): Promise<Say[]> {
     const k = due();
     if (k >= 0) {  // its subject is on screen now: stop the runner, say it at 1x, go on
       io.freeze(true);
-      await ui.sayAt!(pending[k]!, sc);
+      await withScan(io, () => ui.sayAt!(pending[k]!, sc));
       pending.splice(0, k + 1);
       io.freeze(false);
       began = Date.now();
@@ -242,7 +300,7 @@ export async function playFinish(io: IO, ui: UI) {
   const s = io.status();
   ui.must(s && s.fail === 0, `the run finished with ${s?.fail} failed scenes`);
   await ui.showPanes();
-  await ui.pin(FINAL_CAPTION, { id: "done", title: "Finished", sub: "", caps: [] }, [/pass\s+\d+\s+fail\s+0/], undefined, "status");
+  await withScan(io, () => ui.pin(FINAL_CAPTION, { id: "done", title: "Finished", sub: "", caps: [] }, [/pass\s+\d+\s+fail\s+0/], undefined, "status"));
 }
 
 /** The end of the run, whatever state the dance is in: continue it (a stopped process ignores SIGTERM), ask it to

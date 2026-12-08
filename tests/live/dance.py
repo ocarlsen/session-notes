@@ -52,6 +52,8 @@ def load_hook():
 
 PASS, FAIL = sl.PASS, sl.FAIL
 release_wait = sl.release_wait
+PANE_FLOOR = 4  # seconds, not scaled by --pace: the least a shown pane stays up after its output (the old `sleep 4`)
+REPLAY_FLOOR = 10  # the replay pane's old `cat; sleep 6` plus the old trailing `sleep 4`
 GATE_HOLD = 1.5  # seconds at pace 1: a gated install step shows its command line this long before it runs
 
 # Per-scene step tables (feature id, table title, scope). The ids are scene names; `realdirs`
@@ -496,6 +498,7 @@ class Dance(sl.Live):
         self.launch(self.CLAUDE_PANE, self.claude_pane_argv("Reply with only the word READY", self.CLAUDE_PANE), cwd=self.proj)
         self.launch(self.CODEX_PANE, self.codex_pane_argv("Reply with only the word READY"), cwd=self.proj)
         self.default_focus()
+        self.panes_up = True
         for n in (self.CLAUDE_PANE, self.CODEX_PANE):
             self.wait_idle(n, 150)
 
@@ -504,13 +507,32 @@ class Dance(sl.Live):
     # costs nothing.
     CLEAN_SCENES = ("mail", "poem", "guard", "review", "news", "memory")
 
+    panes_up = False  # set by launch_panes once both agent panes are launched; a failed setup leaves it False
+
     def clean_panes(self):
-        """Clears both agent panes before a scene: waits for each to be idle, sends the TUI's own clear key
-        (Ctrl+L) and drops tmux's scrollback for the pane."""
+        """Clears both agent panes before a scene: a pane that is idle gets the TUI's own clear key (Ctrl+L) and
+        loses its tmux scrollback at once (no settle nap, so an idle pane costs well under a second); one that
+        never goes idle in 60 s is left alone and the run log says so (the checks read transcripts, never the
+        screen, so an uncleared pane is no failure). Nothing happens when the panes were never launched."""
+        if not self.panes_up:
+            return
         for n in (self.CLAUDE_PANE, self.CODEX_PANE):
-            self.wait_idle(n, 60)
-            self.tmux("send-keys", "-t", "=%s:" % n, "C-l")
-            self.tmux("clear-history", "-t", "=%s:" % n)
+            try:
+                if not self.wait_idle(n, 60, settle=0):
+                    self.clean_note("pane %s never went idle within 60 s: not cleared" % n)
+                    continue
+                self.tmux("send-keys", "-t", "=%s:" % n, "C-l")
+                self.tmux("clear-history", "-t", "=%s:" % n)
+            except (subprocess.TimeoutExpired, OSError) as exc:  # a tmux call that hangs is no scene failure either
+                self.clean_note("pane %s could not be cleared (%s)" % (n, type(exc).__name__))
+
+    def clean_note(self, text):
+        """One line in the run log (stderr, which the film keeps) and in the sandbox's clean-panes.txt."""
+        print("dance: " + text, file=sys.stderr)
+        try:
+            self.log("clean-panes.txt", text + "\n")
+        except OSError:
+            pass
 
     # -- orchestration --------------------------------------------------------------------------
     def need_both(self):
@@ -555,7 +577,8 @@ class Dance(sl.Live):
                                                " ".join(shlex.quote(x) for x in argv))
                             for i, (log, argv) in enumerate(cmds))
         if gated:
-            return head + steps + "\n" + release_wait(os.path.join(rcdir, "done"), os.path.join(rcdir, "release")) + "\n"
+            return head + steps + "\n" + release_wait(os.path.join(rcdir, "done"), os.path.join(rcdir, "release"),
+                                                       floor=PANE_FLOOR) + "\n"
         return head + steps + "\nsleep 4\n"
 
     def drive_script(self, name, rcdir, n, timeout):
@@ -563,16 +586,18 @@ class Dance(sl.Live):
         is on screen, then, once the script is done, hold the finished output and release the pane. Ends when the
         pane's session is gone (or `timeout`); returns whether it went."""
         gone = lambda: self.tmux("has-session", "-t", "=" + name).returncode != 0
+        end = time.time() + timeout  # one deadline for the whole script, so the caller's message names the real bound
+        left = lambda: max(0.0, end - time.time())
         for i in range(n):
             shown, go = os.path.join(rcdir, "%d.shown" % i), os.path.join(rcdir, "%d.go" % i)
-            if not self.wait_for(lambda: os.path.exists(shown) or os.path.exists(os.path.join(rcdir, "done")) or gone(), timeout, 0.25):
+            if not self.wait_for(lambda: os.path.exists(shown) or os.path.exists(os.path.join(rcdir, "done")) or gone(), left(), 0.25):
                 return False
             if not os.path.exists(shown):
                 break  # an earlier step failed: the script went straight to its end
             self.hold(GATE_HOLD)
             with open(go, "w"):
                 pass
-        if not self.wait_for(lambda: os.path.exists(os.path.join(rcdir, "done")) or gone(), timeout, 0.25):
+        if not self.wait_for(lambda: os.path.exists(os.path.join(rcdir, "done")) or gone(), left(), 0.25):
             return False
         self.hold(sl.RESULT_HOLD)
         with open(os.path.join(rcdir, "release"), "w"):
@@ -635,8 +660,8 @@ class Dance(sl.Live):
 
     # -- scene 1 --------------------------------------------------------------------------------
     def scene_setup(self):
-        """Both CLIs boot in the fresh sandbox: row_boot's checks (rules block for Claude, the
-        SessionStart marker for Codex, and a clock line within 5 minutes in both)."""
+        """Both CLIs boot in the fresh sandbox: row_boot's checks (the standing rules heading in each agent's answer,
+        the SessionStart marker in Codex's own text, and a clock line within 5 minutes in both)."""
         bad = []
         for cli in ("claude", "codex"):
             st, detail, ev = self.row_boot(cli)
@@ -926,7 +951,7 @@ class Dance(sl.Live):
             fh.write("\n".join(lines) + "\n")
         if len(lines) < 6:
             return FAIL, "the bus log holds %d messages, not the 6 or more the story sent" % len(lines), "timeline.txt"
-        self.show_command("claude", "replay", "cat %s" % shlex.quote(tl), timeout=90, hold=6.0)
+        self.show_command("claude", "replay", "cat %s" % shlex.quote(tl), timeout=90, hold=6.0, floor=REPLAY_FLOOR)
         return PASS, "the bus log replayed as a %d line timeline" % len(lines), "timeline.txt"
 
     # -- scene 9 --------------------------------------------------------------------------------
@@ -1303,18 +1328,57 @@ def offline_checks(check):
         d.results.clear()
         d.panes_of = {}
         # a model scene starts on a clean screen: both agent panes get Ctrl+L and lose their scrollback
-        sent, idle = [], []
+        sent, idle, notes = [], [], []
         d.tmux = lambda *a, **k: sent.append(a)
-        saved_idle, d.wait_idle = d.wait_idle, (lambda n, timeout=90: idle.append(n))
+        d.clean_note = notes.append
+        saved_idle, d.wait_idle = d.wait_idle, (lambda n, timeout=90, settle=3: (idle.append((n, timeout, settle)), True)[1])
+        d.panes_up = True
         d.clean_panes()
-        d.wait_idle = saved_idle
         want = []
         for n in (d.CLAUDE_PANE, d.CODEX_PANE):
             want += [("send-keys", "-t", "=%s:" % n, "C-l"), ("clear-history", "-t", "=%s:" % n)]
-        check("dance: clean_panes clears both agent panes after each is idle",
-              sent == want and idle == [d.CLAUDE_PANE, d.CODEX_PANE], "%s %s" % (sent, idle))
-        check("dance: every model scene after setup starts clean, the shell scenes do not",
-              d.CLEAN_SCENES == ("mail", "poem", "guard", "review", "news", "memory"), str(d.CLEAN_SCENES))
+        check("dance: clean_panes clears both agent panes after each is idle, with no settle nap",
+              sent == want and [i[0] for i in idle] == [d.CLAUDE_PANE, d.CODEX_PANE] and all(i[2] == 0 for i in idle),
+              "%s %s" % (sent, idle))
+        # a pane that never goes idle is left alone and reported; the other is still cleared
+        sent.clear()
+        d.wait_idle = lambda n, timeout=90, settle=3: n != d.CLAUDE_PANE
+        d.clean_panes()
+        check("dance: a pane that never goes idle is not cleared, and the run log says so (no failure)",
+              sent == want[2:] and len(notes) == 1 and d.CLAUDE_PANE in notes[0] and "not cleared" in notes[0], "%s %s" % (sent, notes))
+        # panes never launched (a failed setup): no waiting, no keys
+        sent.clear()
+        waited = []
+        d.wait_idle = lambda *a, **k: waited.append(a)
+        d.panes_up = False
+        d.clean_panes()
+        check("dance: with the panes never launched, clean_panes waits for nothing and sends nothing", not sent and not waited, "%s %s" % (sent, waited))
+        # an idle pane costs well under a second (the real wait_idle, no nap before its first look)
+        d.wait_idle = saved_idle
+        saved_ids = d.idle
+        d.idle = lambda n: True
+        d.panes_up = True
+        t0 = time.time()
+        d.clean_panes()
+        check("dance: clean_panes on idle panes costs under a second each", time.time() - t0 < 1.0, "%.2fs" % (time.time() - t0))
+        d.idle = saved_ids
+        # the call site: run_steps cleans before exactly the model scenes after setup, and no other
+        order = []
+        d.need_both = lambda: None
+        d.prepare = lambda: None
+        d.clean_panes = lambda: order.append("clean")
+        d.do = lambda fid, cli, fn: (order.append(fid), fn())
+        for fid in ("install", "setup", "mail", "poem", "guard", "review", "news", "memory", "replay", "uninstall"):
+            setattr(d, "scene_" + fid, lambda: None)
+        d.results.clear()
+        d.run_steps()
+        cleaned = [order[i + 1] for i, x in enumerate(order[:-1]) if x == "clean"]
+        check("dance: run_steps cleans the panes before exactly mail, poem, guard, review, news and memory",
+              cleaned == ["mail", "poem", "guard", "review", "news", "memory"] and order.count("clean") == 6 and order[0] == "install",
+              str(order))
+        for attr in ["need_both", "prepare", "clean_panes", "do", "clean_note"] + ["scene_" + f for f in (
+                "install", "setup", "mail", "poem", "guard", "review", "news", "memory", "replay", "uninstall")]:
+            delattr(d, attr)  # back to the class's own methods for the checks below
         # B1: the bus log and the nightly record are read where the tools write them (dot directories)
         bus_path, lc_path = d.state_paths()
         if not (bus_path.startswith(d.home + os.sep) and lc_path.startswith(d.home + os.sep)):
@@ -1721,8 +1785,13 @@ def memory_offline_checks(check, ns):
         check("dance boot: both agents get the same plain question, with no scripted form",
               len(qs) == 2 and qs[0] == qs[1] == sl.Live.BOOT_Q and not any(w in q for _c, q in prompts for w in ("RULES=", "MARK=", "exactly one line")),
               str(prompts))
-        check("dance boot: a natural answer with the heading and a current stamp passes both; the Codex marker in the "
-              "session needs no follow-up", st_c == PASS and st_x == PASS and not sent, str((st_c, st_x, sent)))
+        check("dance boot: a natural answer with the heading and a current stamp passes both; a Codex marker only in the "
+              "raw rollout is not enough, so the plain follow-up is asked and its answer decides",
+              st_c == PASS and st_x == PASS and [t for _n, t in sent] == [sl.Live.BOOT_MARK_Q], str((st_c, st_x, sent)))
+        prompts, sent = boot_rig({"claude": ok, "codex": ok}, {"claude": ok, "codex": ok + " " + mark})
+        m.send = lambda n, t: sent.append((n, t))   # the agent never says the word, though the rollout carries it
+        check("dance boot: NEGATIVE control, a marker only in the raw rollout (never in the model's own text) FAILs Codex",
+              m.row_boot("codex")[0] == FAIL and [t for _n, t in sent] == [sl.Live.BOOT_MARK_Q], str(sent))
         prompts, sent = boot_rig({"claude": ok, "codex": ok}, {"claude": ok, "codex": ok})
         st_x = m.row_boot("codex")[0]
         check("dance boot: a Codex transcript without the marker gets one plain follow-up, and its answer decides",

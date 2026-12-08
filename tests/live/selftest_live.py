@@ -286,11 +286,16 @@ def transcript_text(root, assistant_only=True):
     return "\n".join(chunks)
 
 
-def release_wait(shown, release, secs=120):
+def release_wait(shown, release, secs=120, floor=0):
     """Shell for the end of a pane the runner keeps on screen: say the output is complete (`shown`), then wait
-    for the runner's `release` file, at most `secs` seconds (a dead runner must not strand the pane)."""
-    return ("touch %s; w=0; while [ ! -e %s ] && [ $w -lt %d ]; do sleep 0.25; w=$((w+1)); done"
-            % (shlex.quote(shown), shlex.quote(release), secs * 4))
+    for the runner's `release` file, at most `secs` seconds (a dead runner must not strand the pane). `floor`
+    (seconds, not scaled by --pace) is the least time the output stays on screen after `shown`, whatever the
+    runner's own hold (a `--pace 0` rehearsal releases at once)."""
+    sh = ("touch %s; s=$(date +%%s); w=0; while [ ! -e %s ] && [ $w -lt %d ]; do sleep 0.25; w=$((w+1)); done"
+          % (shlex.quote(shown), shlex.quote(release), secs * 4))
+    if floor:
+        sh += "; d=$(( %d - $(date +%%s) + s )); if [ $d -gt 0 ]; then sleep $d; fi" % floor
+    return sh
 
 
 def clock_ok(text, now=None, slack_min=5):
@@ -1126,6 +1131,39 @@ def selftest():
     check("clock stamp: NEGATIVE control, no stamp fails", not clock_stamp_ok("Standing rules (session-notes)", nowdt))
     check("clock stamp: a stale stamp does not hide a current one later in the reply",
           clock_stamp_ok("earlier 2026-11-22 09:00, now 2026-11-22 14:51 PST", nowdt))
+
+    # boot row, headless (CI) path: one prompt per CLI, judged on its stdout. The heading it expects is the one
+    # bin/rules_block.py writes for each agent (Claude: the @import heading; Codex: rules/core.md's own first line).
+    import importlib.util as _ilu
+    _spec = _ilu.spec_from_file_location("_sn_rules_block", os.path.join(os.path.dirname(HERE), "..", "bin", "rules_block.py"))
+    _rb = _ilu.module_from_spec(_spec)
+    _spec.loader.exec_module(_rb)
+    with open(os.path.join(os.path.dirname(HERE), "..", "rules", "core.md"), encoding="utf-8") as _fh:
+        _core_first = _fh.readline().strip()
+    check("boot heading: the Claude import heading and the Codex block (core.md's first line) both carry it",
+          Live.BOOT_HEADING in _rb.CLAUDE_HEADING and _core_first == "# " + Live.BOOT_HEADING
+          and "\n\n---\n\n" + _core_first in _rb.render(os.path.join(os.path.dirname(HERE), "..")),
+          "%r %r" % (_rb.CLAUDE_HEADING, _core_first))
+    hl = Live(argparse.Namespace(only=None, feature=None, keep=False, selftest=False))
+    try:
+        _stamp = time.strftime("%Y-%m-%d %H:%M PST")
+        _good = "%s, and my clock line says [now: Mon %s]" % (Live.BOOT_HEADING, _stamp)
+        _asked = []
+        _out = {"v": ""}
+        hl.turn = lambda cli, prompt, *a, **k: (_asked.append((cli, prompt)), subprocess.CompletedProcess([], 0, _out["v"], ""))[1]
+        _out["v"] = _good
+        _c = hl.row_boot("claude")[0]
+        _out["v"] = _good + " The marker is CODEXMARK" + hl.tok
+        _x = hl.row_boot("codex")[0]
+        check("boot headless: Claude passes on the heading and a stamp; Codex is asked the marker in the same prompt and passes on it",
+              _c == PASS and _x == PASS and _asked[0][1] == Live.BOOT_Q and _asked[1][1] == Live.BOOT_Q + " " + Live.BOOT_MARK_Q, str(_asked))
+        _out["v"] = _good
+        check("boot headless: NEGATIVE control, a Codex reply without the marker FAILs", hl.row_boot("codex")[0] == FAIL)
+        _out["v"] = "My first heading is Overview, [now: Mon %s] CODEXMARK%s" % (_stamp, hl.tok)
+        check("boot headless: NEGATIVE control, a reply without the standing rules heading FAILs both",
+              hl.row_boot("claude")[0] == FAIL and hl.row_boot("codex")[0] == FAIL)
+    finally:
+        shutil.rmtree(hl.root, ignore_errors=True)
 
     # reflect (codex): only an executed commit CALL paired with its release output counts
     def rollout(d, name, *items):
@@ -2312,6 +2350,26 @@ def selftest():
                 check("guard through a real pane: NEGATIVE control, a home path and user name crossing column 89 trip",
                       FAKE_HOME not in plain and "zedname" not in plain and bool(msg) and "home" in msg and "username" in msg,
                       "plain capture split: %s; msg=%s" % (FAKE_HOME not in plain, msg))
+                # the film's own pass (--scan-watch): the same scan over the window while the runner is stopped
+                terms = os.path.join(d, "terms.txt")
+                with open(terms, "w") as fh:
+                    fh.write("SECRETTERM\n")
+                sockp = os.path.join(live.sock_dir, SOCKET_LABEL)
+                show("hello there")
+                out_c, out_h = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out_c):
+                    rc_clean = scan_watch_main(terms, socket_path=sockp)
+                show("SECRETTERM here")
+                with contextlib.redirect_stdout(out_h):
+                    rc_hit = scan_watch_main(terms, socket_path=sockp)
+                blank2 = all(not live.tmux("capture-pane", "-p", "-t", pid).stdout.strip() for pid in live.panes_of.values())
+                with contextlib.redirect_stderr(io.StringIO()):
+                    rc_gone = scan_watch_main(terms, socket_path=os.path.join(d, "no-such-socket"))
+                check("scan-watch: NEGATIVE control, clean text exits 0 and prints nothing", rc_clean == 0 and out_c.getvalue() == "", out_c.getvalue())
+                check("scan-watch: a planted leak term exits 1, names the pane and class (not the text), and clears the panes",
+                      rc_hit == 1 and out_h.getvalue().strip() == "claude:leak term" and "SECRETTERM" not in out_h.getvalue() and blank2,
+                      "%s %r %s" % (rc_hit, out_h.getvalue(), blank2))
+                check("scan-watch: no window to read exits 2, it never reads as clean", rc_gone == 2, str(rc_gone))
             finally:
                 live.teardown(False)
                 try:
@@ -2712,8 +2770,9 @@ class Live:
         tail = "\n".join([ln for ln in s.splitlines() if ln.strip()][-8:])
         return "❯" in tail or "›" in tail
 
-    def wait_idle(self, name, timeout=90):
-        self.nap(3)
+    def wait_idle(self, name, timeout=90, settle=3):
+        if settle:  # after a send the TUI needs a moment to start working before "idle" means anything
+            self.nap(settle)
         return self.wait_for(lambda: self.idle(name), timeout)
 
     # -- watch mode -------------------------------------------------------------------------
@@ -3236,9 +3295,10 @@ class Live:
                 return FAIL, "the install-wired standing rules did not reach the model", "boot-claude.txt"
         else:
             # Codex's block is the snippet and then rules/core.md, so its standing rules open with the same heading.
-            # The SessionStart marker is a second, hidden check: the hook's context lands in the rollout when the
-            # transcript carries it; when it does not, one plain follow-up asks for the word (CI mode has no
-            # follow-up, so its one prompt asks in the same plain words).
+            # The SessionStart marker is a second, hidden check, and it must reach the MODEL: only the assistant's own
+            # text counts (a hook record in the raw rollout does not prove the model saw it). When the first answer
+            # does not carry it, one plain follow-up asks for the word (CI mode has no follow-up, so its one prompt
+            # asks in the same plain words).
             r = self.turn("codex", q + ("" if self.watch else " " + self.BOOT_MARK_Q), "boot-codex.txt", 240, "bootX",
                           until=lambda: clock_stamp_ok(self.pane_reply("codex", rid)))
             text = self.pane_reply("codex", rid) if self.watch else r.stdout
@@ -3246,11 +3306,11 @@ class Live:
                 return FAIL, "codex %s rc=%d" % ("pane" if self.watch else "exec", r.returncode), "boot-codex.txt"
             if self.BOOT_HEADING not in text:
                 return FAIL, "the install-wired standing rules did not reach the model", "boot-codex.txt"
-            if self.watch and mark not in self.pane_reply("codex", rid, assistant_only=False):
+            if self.watch and mark not in text:
                 self.wait_idle("bootX", 60)
                 self.send("bootX", self.BOOT_MARK_Q)
                 if not self.wait_for(lambda: mark in self.pane_reply("codex", rid), 120):
-                    return FAIL, "marker %s not in the session or its reply (the SessionStart hook did not deliver it)" % mark, "boot-codex.txt"
+                    return FAIL, "marker %s not in the model's reply (the SessionStart hook did not deliver it)" % mark, "boot-codex.txt"
                 text = self.pane_reply("codex", rid)
             elif not self.watch and mark not in text:
                 return FAIL, "marker %s not in the reply (the SessionStart hook did not deliver it)" % mark, "boot-codex.txt"
@@ -4200,11 +4260,12 @@ class Live:
             r.returncode, (r.stderr or r.stdout).strip()[-160:])
         return self._env_applied or None
 
-    def show_command(self, cli, name, shell_cmd, timeout=60, hold=None):
+    def show_command(self, cli, name, shell_cmd, timeout=60, hold=None, floor=4):
         """Run a shell command in its own pane (visible in watch mode) until it ends. The command
         writes its own output file; the caller reads that. With `hold` (seconds at pace 1) the pane stays
         until the runner has held that long after the output and then releases it, instead of a fixed
-        sleep: a film that stops the runner for a caption keeps the pane on screen meanwhile. A pane
+        sleep: a film that stops the runner for a caption keeps the pane on screen meanwhile. `floor`
+        seconds (not scaled by --pace; the old fixed sleep) is the least the output stays up. A pane
         nobody releases ends on its own after two minutes."""
         if hold is None:
             self.launch_eph(name, ["sh", "-c", "%s; sleep 4" % shell_cmd])
@@ -4217,7 +4278,7 @@ class Live:
                 os.remove(flag + suffix)
             except OSError:
                 pass
-        self.launch_eph(name, ["sh", "-c", "%s; %s" % (shell_cmd, release_wait(flag + ".shown", flag + ".release"))])
+        self.launch_eph(name, ["sh", "-c", "%s; %s" % (shell_cmd, release_wait(flag + ".shown", flag + ".release", floor=floor))])
         self.focus(cli, name)
         if self.wait_for(lambda: os.path.exists(flag + ".shown"), timeout, 0.5):
             self.hold(hold)
@@ -4582,6 +4643,43 @@ def load_scenario(name):
     raise ValueError("unknown scenario %r" % name)
 
 
+def scan_watch_main(leak_terms=None, tmux_bin=None, socket_path=None):
+    """`--scan-watch`: one pass of the screen guard over a running `sn-watch` window, for the film, which stops the
+    dance (and so its own guard) while a caption is on screen. The same needles and the same scan as Live.guard; a hit
+    clears every pane the way trip_guard does. Prints one `<pane>:<class,class>` line per hit pane (classes only,
+    never the matched text). Exit 0 clean, 1 a hit, 2 the window could not be read."""
+    spec = load_leak_spec(leak_terms) if leak_terms else ([], [], [])
+    homes, names = real_identity()
+    needles = screen_needles([os.path.expanduser("~")] + homes, names, host_names(), spec[0], spec[2], spec[1])
+    env = {k: v for k, v in os.environ.items() if k != "TMUX"}
+    tm = tmux_bin or shutil.which("tmux") or "tmux"
+
+    def run(*args):
+        return subprocess.run([tm] + (["-S", socket_path] if socket_path else ["-L", SOCKET_LABEL]) + list(args), env=env, capture_output=True, text=True, timeout=20)
+    try:
+        r = run("list-panes", "-t", "=watch:", "-F", "#{pane_id} #{pane_title}")
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        print("scan-watch: tmux did not answer (%s)" % type(exc).__name__, file=sys.stderr)
+        return 2
+    panes = [ln.split(" ", 1) for ln in r.stdout.splitlines() if ln.strip()]
+    if r.returncode != 0 or not panes:
+        print("scan-watch: no `watch` window on the %s server" % SOCKET_LABEL, file=sys.stderr)
+        return 2
+    found = []
+    for pid, title in [(p[0], p[1] if len(p) > 1 else "") for p in panes]:
+        cap = run("capture-pane", "-p", "-J", "-t", pid)
+        hits = screen_hits(cap.stdout if cap.returncode == 0 else "", needles)
+        if hits:
+            found.append("%s:%s" % (title or pid, ",".join(hits)))
+    if found:
+        for pid in [p[0] for p in panes]:
+            run("respawn-pane", "-k", "-t", pid, "--", "sh", "-c", "exec sleep 86400")
+            run("clear-history", "-t", pid)
+        print("\n".join(found))
+        return 1
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description="Live selftest: real Claude Code and Codex sessions in a sandbox")
     ap.add_argument("--only", choices=("claude", "codex"))
@@ -4600,7 +4698,10 @@ def main():
     ap.add_argument("--scenario", choices=("dance",),
                     help="watch mode: run a scripted scenario instead of the proof suite (dance: Claude and Codex work together)")
     ap.add_argument("--status-pane", nargs=2, metavar=("STATUS", "FIFO"), help=argparse.SUPPRESS)
+    ap.add_argument("--scan-watch", action="store_true", help=argparse.SUPPRESS)  # the film's guard pass (scan_watch_main)
     a = ap.parse_args()
+    if a.scan_watch:
+        return scan_watch_main(a.leak_terms)
     if a.status_pane:
         status_pane_main(*a.status_pane)
         return 0

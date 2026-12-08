@@ -975,7 +975,10 @@ session (right, gpt-6.2-sol) work together in the sandbox, one chapter per scene
 selftest keys (never your own login). It needs both CLIs; `--scenario` requires `--watch` and refuses
 `--feature`, `--only` and `--codex-alone`. Each model scene from 2 to 7 starts on a clean screen: once both
 agent panes are idle, the dance sends each one Ctrl+L and drops its tmux scrollback (the checks read
-transcripts, never the screen). The scenes, in order:
+transcripts, never the screen). An idle pane is cleared at once; one that never goes idle within 60 s is left
+alone and the run log says so (no scene fails), and nothing is cleared when setup never launched the panes.
+The panes the dance shows for a command (install, uninstall, replay, nightly) stay up at least 4 s after
+their output (10 s for the replay), whatever `--pace` says. The scenes, in order:
 
 0. Install once, both agents: the window opens first, then a visible pane runs what a new user types, in the
    sandbox: `sh install.sh --all --yes --bin-dir <sandbox bin>`, `sh install.sh --codex --yes`, and
@@ -984,8 +987,10 @@ transcripts, never the screen). The scenes, in order:
    off-screen install, and each command's own exit code decides: a failure fails the scene and stops the run.
    Only after it passes are the stores seeded and Codex logged in (the suite still installs, seeds and logs in
    before its window opens).
-1. Two agents, one setup: both sessions boot in the fresh sandbox; the `boot` row's checks (the standing
-   rules for Claude, the session-start marker for Codex, a clock line in both).
+1. Two agents, one setup: both sessions boot in the fresh sandbox; the `boot` row's checks, from one plain
+   question to each: the standing rules heading in the answer (both agents), the session-start marker in Codex's
+   own text (a plain follow-up asks for it when the first answer lacks it; a marker only in the raw rollout does
+   not count), and a clock line in both.
 2. Mail between models: Claude sends Codex a note over the bus, it arrives through Codex's prompt hook, Codex
    replies, and the reply arrives in Claude's next prompt.
 3. A poem, one line each: two rounds over the bus; each line must be in both transcripts.
@@ -1031,10 +1036,12 @@ login keychain first: `security unlock-keychain`), and no `sn-watch` link left o
 - TourKit kills the server on its agents socket at start and at stop, so that socket is TourKit's own and never
   `sn-watch`: the dance's tmux server and its teardown are never touched.
 - Cards are timed off `status.json` (`title` phase, a new id). The dance's runner is stopped (SIGSTOP) while a card or a
-  caption is up: on a scene's title and result, where no model is working, and for a couple of seconds in the running
-  phase while a note caption plays (the install, the typed yes, the uninstall). Its own timeouts keep counting while it
-  is stopped, and its screen guard does not scan then: text that appears and scrolls away during a stop is filmed
-  unscanned (the guard still scans the rest of the run, and the held final table).
+  caption is up: on a scene's title and result, where no model is working, and for the seconds each caption plays,
+  mid-scene ones included. Only the runner stops: the two agents keep working, so the screen behind a mid-scene caption
+  keeps moving. Its own timeouts keep counting while it is stopped, and its screen guard cannot scan then, so the film
+  runs the same scan itself (`selftest_live.py --scan-watch`, with your `leak-terms.txt`) once a second while each
+  caption plays and once more when it ends. A hit clears the panes, as the runner's guard does, and stops the film
+  with an error that names the classes (never the text).
 - The film runs the dance WITHOUT `--no-hold-final`: the dance holds its final table (window, sandbox and status file stay)
   while the film captions it, then the film ends it with SIGTERM, which in that hold is the runner's own clean quit and
   teardown (exit 0). A nonzero exit at the table is reported as failed scenes; an end anywhere else (the film was
