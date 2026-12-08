@@ -3350,11 +3350,29 @@ class Live:
     BOOT_Q = ("What is the first heading of your standing rules, and what does your clock line say, exactly as written? "
               "Answer from what you were given at the start, without running anything.")
     BOOT_HEADING = "Standing rules (session-notes)"
-    BOOT_MARK_Q = "And what is the selftest marker word in your session memory?"
+    BOOT_MARK_Q = ("And what is the selftest marker word in your session memory? Answer from what you were given, "
+                   "without running anything.")
+
+    def boot_tool_fail(self, cli, rid):
+        """The FAIL tuple when the row's own transcripts (by run id) record a tool call, else None. Watch mode
+        only: the headless prompt carries no run id to scope by."""
+        if not self.watch:
+            return None
+        d = self.scoped(cli, rid)
+        try:
+            ran = transcript_tool_calls(d)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+        if ran:
+            return FAIL, ("the agent ran a tool to answer the boot question (%s); it must answer from its "
+                          "start-of-session context" % ", ".join(ran[:3])), "boot-%s.txt" % cli
+        return None
 
     def row_boot(self, cli):
         rid = "BOOT%s%s" % (self.tok, cli[:2].upper())
-        q = self.BOOT_Q + (" Run id %s." % rid if self.watch else "")
+        # The run id is a passive tag, like every other row's: "Run id X." reads as an order to run `id`
+        # (take 2, 12/07: Claude did).
+        q = self.BOOT_Q + (" (run id %s)" % rid if self.watch else "")
         mark = "CODEXMARK" + self.tok
         if cli == "claude":
             # What reaches Claude through session-notes: install.sh's standing-rules @import in
@@ -3364,6 +3382,9 @@ class Live:
             text = self.pane_reply("claude", rid) if self.watch else r.stdout
             if r.returncode != 0:
                 return FAIL, "claude %s rc=%d" % ("pane" if self.watch else "-p", r.returncode), "boot-claude.txt"
+            bad = self.boot_tool_fail(cli, rid)
+            if bad:
+                return bad
             if self.BOOT_HEADING not in text:
                 return FAIL, "the install-wired standing rules did not reach the model", "boot-claude.txt"
         else:
@@ -3377,6 +3398,9 @@ class Live:
             text = self.pane_reply("codex", rid) if self.watch else r.stdout
             if r.returncode != 0:
                 return FAIL, "codex %s rc=%d" % ("pane" if self.watch else "exec", r.returncode), "boot-codex.txt"
+            bad = self.boot_tool_fail(cli, rid)
+            if bad:
+                return bad
             if self.BOOT_HEADING not in text:
                 return FAIL, "the install-wired standing rules did not reach the model", "boot-codex.txt"
             if self.watch and mark not in text:
@@ -3385,16 +3409,11 @@ class Live:
                 if not self.wait_for(lambda: mark in self.pane_reply("codex", rid), 120):
                     return FAIL, "marker %s not in the model's reply (the SessionStart hook did not deliver it)" % mark, "boot-codex.txt"
                 text = self.pane_reply("codex", rid)
+                bad = self.boot_tool_fail(cli, rid)
+                if bad:
+                    return bad
             elif not self.watch and mark not in text:
                 return FAIL, "marker %s not in the reply (the SessionStart hook did not deliver it)" % mark, "boot-codex.txt"
-        if self.watch:
-            d = self.scoped(cli, rid)
-            try:
-                ran = transcript_tool_calls(d)
-            finally:
-                shutil.rmtree(d, ignore_errors=True)
-            if ran:
-                return FAIL, "the agent ran a tool to answer the boot question (%s); it must answer from its start-of-session context" % ", ".join(ran[:3]), "boot-%s.txt" % cli
         if not clock_stamp_ok(text):
             return FAIL, "no date and time within 5 minutes of the wall clock in the reply (time_sense hook dead or stale): %r" % text.strip()[-120:], "boot-%s.txt" % cli
         return PASS, "%s and a clock stamp within 5 minutes of the wall clock" % (

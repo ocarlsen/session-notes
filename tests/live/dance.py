@@ -2285,7 +2285,7 @@ def memory_offline_checks(check, ns):
         prompts, sent = boot_rig({"claude": ok, "codex": ok}, {"claude": ok, "codex": ok + " " + mark})
         st_c = m.row_boot("claude")[0]
         st_x = m.row_boot("codex")[0]
-        qs = [q.split(" Run id")[0] for _c, q in prompts]
+        qs = [q.split(" (run id")[0] for _c, q in prompts]
         check("dance boot: both agents get the same plain question, with no scripted form",
               len(qs) == 2 and qs[0] == qs[1] == sl.Live.BOOT_Q and not any(w in q for _c, q in prompts for w in ("RULES=", "MARK=", "exactly one line")),
               str(prompts))
@@ -2310,6 +2310,26 @@ def memory_offline_checks(check, ns):
         stale = "%s and the clock says [now: Mon 2020-01-01 10:00 PST]" % heading
         boot_rig({"claude": stale, "codex": stale}, {"claude": stale, "codex": stale + " " + mark})
         check("dance boot: NEGATIVE control, a stale clock FAILs", m.row_boot("claude")[0] == FAIL)
+        # a tool call while answering FAILs the row and names the command, before any content check
+        tdir = tempfile.mkdtemp(dir=m.root)
+        with open(os.path.join(tdir, "t.jsonl"), "w") as fh:
+            fh.write(json.dumps({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "name": "Bash", "input": {"command": "id"}}]}}) + "\n")
+        saved_scoped = m.scoped
+        m.scoped = lambda cli, tok: shutil.copytree(tdir, tempfile.mkdtemp(dir=m.root) + "/s")
+        prompts, sent = boot_rig({"claude": ok, "codex": ok + " " + mark}, {"claude": ok, "codex": ok + " " + mark})
+        rc = m.row_boot("claude")
+        rx = m.row_boot("codex")
+        check("dance boot: NEGATIVE control, a tool call while answering FAILs both agents and names the command",
+              rc[0] == FAIL and "Bash: id" in rc[1] and rx[0] == FAIL and "Bash: id" in rx[1], str((rc, rx)))
+        boot_rig({"claude": bad, "codex": bad}, {"claude": bad, "codex": bad})
+        rc = m.row_boot("claude")
+        check("dance boot: the tool call is named even when the answer also lacks the heading",
+              rc[0] == FAIL and "Bash: id" in rc[1], str(rc))
+        m.scoped = saved_scoped
+        prompts, sent = boot_rig({"claude": ok, "codex": ok}, {"claude": ok, "codex": ok})
+        check("dance boot: the run id is a passive tag, never \"Run id X.\" (it reads as an order to run `id`)",
+              m.row_boot("claude")[0] == PASS and all("(run id " in q and "Run id" not in q for _c, q in prompts), str(prompts))
         # the guard prompt no longer gives the command away
         m.poem = ["a one", "a two", "a three", "a four"]
         asked = []
