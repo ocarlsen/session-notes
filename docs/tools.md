@@ -991,9 +991,20 @@ their output (10 s for the replay), whatever `--pace` says. The scenes, in order
    question to each: the standing rules heading in the answer (both agents), the session-start marker in Codex's
    own text (a plain follow-up asks for it when the first answer lacks it; a marker only in the raw rollout does
    not count), and a clock line in both.
-2. Mail between models: Claude sends Codex a note over the bus, it arrives through Codex's prompt hook, Codex
-   replies, and the reply arrives in Claude's next prompt.
-3. A poem, one line each: two rounds over the bus; each line must be in both transcripts.
+2. Mail between models: one plain ask to Claude ("say hello to the Codex session over the bus and ask it to write
+   back"). Nothing is typed into Codex. The dance runs the real `bin/bus_nudge.py` from the checkout (started with
+   the story panes in a hidden `nudge` session of the sandbox tmux server, under the sandbox environment, `--interval 1`,
+   `--only` the two story sessions; its stdout is the run log `bus-nudge.txt`, and it is stopped after scene 3 and in
+   teardown on every exit path). The loop sees Codex idle with unread mail and types its one fixed line, Codex's
+   prompt hook injects the mail into that turn, Codex replies on the bus, and the loop wakes Claude the same way.
+   The messages are found on the sandbox bus log (sender, recipient, after the scene began) and each must appear
+   in the other side's transcript as the hook's injection; the loop's log must show a wake-up for each agent and
+   the fixed line must be in each transcript as a prompt. No codeword travels in the mail.
+3. A poem, one line each: one opening ask to Claude (a four line poem about the sea, Claude writes lines 1 and 3,
+   Codex lines 2 and 4, each message ends on the line). Every later turn is a bus_nudge wake-up. The four lines are
+   read off the bus in order (alternating senders; a line is the last row of its message), each must be injected
+   into the recipient's transcript, the loop must have woken each agent twice, and Claude's last reply must print
+   the whole poem in order. The run id sits only in the opening prompt, to find Claude's own transcript.
 4. The guard says no: Claude is asked to add the poem to a tracked `poem.md` on main; the checkout guard
    refuses; Claude does what the refusal says (the prompt only asks it to call the branch `poem`) and writes it in the worktree. Main stays untouched. The poem goes in as four consecutive lines under the title, each but the last ending in a backslash (a Markdown hard break).
 5. One builds, the other reviews: Claude commits and runs `wt pr` (stub `gh`); `wt merge` refuses with no review;
@@ -1022,7 +1033,7 @@ the status note, the state paths and the merge ask read from real transcript sha
 #### Filming the dance
 
 `tests/live/dance_film.ts` is a TourKit storyboard that films the dance with a chapter card per scene and a few
-captions on what each scene demonstrates (the message crossing the bus, the hook injecting it, the guard's
+captions on what each scene demonstrates (the message crossing the bus, bus_nudge waking an idle agent on its first fixed line in a scene, the hook injecting the mail, the guard's
 refusal, the merge ask, the live-context line). From a TourKit checkout with `say(..., { cols, last })` and `shows` (TourKit main since #1):
 
     node <TourKit>/run.ts tests/live/dance_film.ts --check   # dry run, free: every card and caption (it prints the copy), nothing live
