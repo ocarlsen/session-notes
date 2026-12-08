@@ -263,15 +263,22 @@ def _press_own_text(history, stamps, name, created, mail, panes, now, cap, cappe
             continue
         txt = bcast.box_text(p["pane_id"], p.get("harness") or "")
         key = "pressed:" + p["pane_id"]
+        if txt is None:
+            continue  # the composer is not identified this tick: no evidence the box changed, so the record stays
         if not txt or txt not in own:
-            _forget_stuck(history, capped, p)  # the box changed: a later stuck line is new
+            _forget_stuck(history, capped, p)  # a box that was read and no longer holds our line: a later one is new
             continue
         if history.get(key) == txt:
             continue  # already pressed for this stuck line; leave it alone
         hookless = own[txt]
         text = (PULL_NUDGE.format(addr=session_bus.as_address(name, created))
                 if hookless else NUDGE)
-        res = bcast.press_enter(p["pane_id"], text, harness=p.get("harness") or "")
+        try:
+            res = bcast.press_enter(p["pane_id"], text, harness=p.get("harness") or "")
+        except Exception as exc:  # the pane closed between the read and the key: report it, keep the loop
+            print("%s  FAILED %s (%s): Enter for this loop's own line: %s"
+                  % (time.strftime("%H:%M"), name, p["name"], exc), file=sys.stderr, flush=True)
+            return True
         if res == bcast.NOT_SUBMITTED:
             history[key] = txt
             capped.add("unsent:%s" % p["pane_id"])
@@ -301,6 +308,14 @@ def tick(history, capped, dry_run=False, now=None, cap=CAP, errored=None, only=N
     if "tmux:unreachable" in errored:
         errored.discard("tmux:unreachable")
         print("bus_nudge: tmux answers again", flush=True)
+    # a closed pane keeps no stuck record: its id is gone from tmux, and nothing else would drop the key
+    live_ids = {p["pane_id"] for p in panes}
+    for key in [k for k in history if isinstance(k, str) and k.startswith("pressed:")]:
+        if key[len("pressed:"):] not in live_ids:
+            history.pop(key, None)
+    for key in [k for k in capped if isinstance(k, str) and k.startswith("unsent:")]:
+        if key[len("unsent:"):] not in live_ids:
+            capped.discard(key)
     by_session = {}
     for p in panes:
         # is_agent: any harness in session_peers' table.
@@ -749,6 +764,63 @@ def selftest():
             tick(hh, cs)
         check("a later stuck line on the same pane is reported again",
               presses == ["%1"] and "NOT SUBMITTED alpha" in oo.getvalue())
+
+        # An unidentified composer is no evidence the box changed: one Enter per stuck line holds across it.
+        claude_peek = session_peers.peek
+        del presses[:], sends[:]
+        box["text"] = NUDGE
+        stuck_after["n"] = 99
+        hh, cs = {}, set()
+        with contextlib.redirect_stdout(io.StringIO()):
+            tick(hh, cs)
+            session_peers.peek = lambda p: ["no composer on this screen"]
+            tick(hh, cs)
+        check("an unidentified composer keeps the stuck record", "pressed:%1" in hh and "unsent:%1" in cs)
+        session_peers.peek = claude_peek
+        with contextlib.redirect_stdout(io.StringIO()):
+            tick(hh, cs)
+            tick(hh, cs)
+        check("...so the same stuck line gets ONE Enter across the unreadable tick",
+              presses == ["%1"])
+        session_peers.peek = lambda p: [rule, "❯ other thought of mine", rule]
+        with contextlib.redirect_stdout(io.StringIO()):
+            tick(hh, cs)
+        check("NEGATIVE control: a box that is read and holds other text does reset the record",
+              "pressed:%1" not in hh and "unsent:%1" not in cs)
+        session_peers.peek = claude_peek
+
+        # A pane that closes between the read and the Enter: reported, the loop goes on.
+        import subprocess as _sp
+        real_press_enter = bcast.press_enter
+
+        def gone_pane(*a, **k):
+            raise _sp.CalledProcessError(1, ["tmux", "send-keys"])
+        bcast.press_enter = gone_pane
+        box["text"] = NUDGE
+        raised, errs = None, io.StringIO()
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(errs):
+                tick({}, set())
+        except Exception as exc:
+            raised = exc
+        finally:
+            bcast.press_enter = real_press_enter
+        check("a failed Enter on the own-text path is logged and the tick returns",
+              raised is None and "FAILED alpha" in errs.getvalue())
+
+        # Records of panes that no longer exist are dropped.
+        box["text"] = NUDGE
+        stuck_after["n"] = 99
+        hh, cs = {}, set()
+        with contextlib.redirect_stdout(io.StringIO()):
+            tick(hh, cs)  # %1 is stuck: its record exists
+        hh["pressed:%gone"] = "x"
+        cs.add("unsent:%gone")
+        check("(control) both records are there before the tick", "pressed:%gone" in hh and "unsent:%gone" in cs and "pressed:%1" in hh)
+        with contextlib.redirect_stdout(io.StringIO()):
+            tick(hh, cs)
+        check("a stuck record of a closed pane is dropped", "pressed:%gone" not in hh and "unsent:%gone" not in cs)
+        check("...and a live pane's is kept", "pressed:%1" in hh and "unsent:%1" in cs)
 
         # Unknown harness: typed, not read back: reported UNVERIFIED, cap-stamped, not "nudged".
         bcast.send = lambda pid, text, **kw: bcast.UNVERIFIED

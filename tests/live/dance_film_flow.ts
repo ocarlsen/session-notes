@@ -321,6 +321,21 @@ export async function playFinish(io: IO, ui: UI) {
   await withScan(io, () => ui.pin(FINAL_CAPTION, { id: "done", title: "Finished", sub: "", caps: [] }, [/pass\s+\d+\s+fail\s+0/], undefined, "status"));
 }
 
+const hitReported = new WeakMap<object, Set<string>>();
+/** The runner's screen guard blanks a hit and goes on, so the film cannot see it in the frames: it reads the status file
+ *  (`guard_scenes`, the scene ids a hit landed in) and records a problem naming each scene once, so a take with a hit is
+ *  known to need a retake or a cut. Frames are never edited out. */
+export function checkGuardHits(io: IO, ui: UI, only?: string) {
+  const seen = hitReported.get(io) ?? new Set<string>();
+  hitReported.set(io, seen);
+  const scenes: string[] = io.status()?.guard_scenes ?? [];
+  for (const id of new Set(scenes)) {
+    if ((only && id !== only) || seen.has(id)) continue;
+    seen.add(id);
+    ui.must(false, `${id}: a screen-guard hit landed in this scene (guard hit: retake this scene): the take needs a retake or a cut`);
+  }
+}
+
 /** A card of the stage film: a kept scene the viewer plays (tests/live/dance_stage_film.ts). */
 export type StageCard = { id: string; title: string; sub: string };
 
@@ -338,6 +353,7 @@ export async function playStageScene(io: IO, ui: UI, sc: StageCard, wait: <T>(fn
   await ui.showPanes();
   io.freeze(false);
   ui.must(await io.until(() => !!here() && here().phase === "result", 7200000, 200), `${sc.id}: the scene never ended (no second Enter?)`);
+  checkGuardHits(io, ui, sc.id);
 }
 
 /** After the last stage scene: the isolation card, then the final table (the runner holds it until q or the film's
@@ -353,7 +369,8 @@ export async function playStageEnd(io: IO, ui: UI) {
   ui.must(await io.until(() => io.status()?.phase === "done", 300000), "the stage never reached its final table");
   await io.sleep(600);  // the table is zoomed just after the status is written
   const s = io.status();
-  ui.must(s && s.fail === 0, `the stage finished with ${s?.fail} failed rows (the install or the isolation check)`);
+  ui.must(s && s.fail === 0, `the stage finished with ${s?.fail} failed rows (the install, the uninstall or the isolation check)`);
+  checkGuardHits(io, ui);
   await ui.showPanes();
 }
 

@@ -3,7 +3,7 @@
 // each card and again when the scene is done. No TourKit, no models. Run: node tests/dance_stage_film_flow_test.ts
 // The runner honours SIGSTOP/SIGCONT like the real one: stopped, it reads no key and writes no phase, so an Enter
 // pressed during a card waits until the card is over.
-import { playStageEnd, playStageScene, REALDIRS, type IO, type StageCard, type UI } from "./live/dance_film_flow.ts";
+import { checkGuardHits, playStageEnd, playStageScene, REALDIRS, type IO, type StageCard, type UI } from "./live/dance_film_flow.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 let bad = 0;
@@ -107,5 +107,28 @@ check("the table is reached, and nothing says a scene passed", final && st.phase
   st = { id: "done", title: "Finished", phase: "done", fail: 1, pass: 1 };
   await playStageEnd(io, ui);
   check("NEGATIVE: a stage that ends with a failed row (install or isolation) is a recorded problem", problems.some((p) => p.includes("1 failed")), problems.join("; "));
+}
+{
+  // a guard hit the runner recorded reaches the film as a problem naming the scene, once
+  problems.length = 0; frozen = false;
+  const io3: IO = { ...io };  // its own report set
+  st = { id: "poem", title: "A poem, one line each", phase: "result", result: "DONE", fail: 0, guard_hits: 1, guard_scenes: ["poem"] };
+  checkGuardHits(io3, ui, "poem");
+  checkGuardHits(io3, ui);
+  check("a guard hit in a scene is a recorded problem naming the scene, reported once",
+    problems.length === 1 && problems[0]!.startsWith("poem:") && problems[0]!.includes("retake"), problems.join("; "));
+  problems.length = 0;
+  st = { ...st, id: "done", phase: "done", guard_scenes: ["poem", "install"] };
+  checkGuardHits(io3, ui);
+  check("a later hit in another scene is reported at the end, the first not again",
+    problems.length === 1 && problems[0]!.startsWith("install:"), problems.join("; "));
+  problems.length = 0;
+  st = { id: "done", title: "Finished", phase: "done", fail: 0, pass: 2 };
+  checkGuardHits({ ...io }, ui);
+  check("NEGATIVE: a stage with no hit records nothing", problems.length === 0, problems.join("; "));
+  problems.length = 0; frozen = false;
+  st = { id: "done", title: "Finished", phase: "done", fail: 0, pass: 2, guard_hits: 1, guard_scenes: ["guard"] };
+  await playStageEnd({ ...io }, ui);
+  check("playStageEnd reports a hit left in the status file", problems.some((p) => p.startsWith("guard:")), problems.join("; "));
 }
 process.exit(bad ? 1 : 0);
