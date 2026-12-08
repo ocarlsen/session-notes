@@ -993,13 +993,15 @@ their output (10 s for the replay), whatever `--pace` says. The scenes, in order
    not count), and a clock line in both.
 2. Mail between models: one plain ask to Claude ("say hello to the Codex session over the bus and ask it to write
    back"). Nothing is typed into Codex. The dance runs the real `bin/bus_nudge.py` from the checkout (started with
-   the story panes in a hidden `nudge` session of the sandbox tmux server, under the sandbox environment, `--interval 1`,
+   the story panes in a hidden `nudge` session of the sandbox tmux server, under the sandbox environment, `--interval 2`,
    `--only` the two story sessions; its stdout is the run log `bus-nudge.txt`, and it is stopped after scene 3 and in
    teardown on every exit path). The loop sees Codex idle with unread mail and types its one fixed line, Codex's
    prompt hook injects the mail into that turn, Codex replies on the bus, and the loop wakes Claude the same way.
    The messages are found on the sandbox bus log (sender, recipient, after the scene began) and each must appear
    in the other side's transcript as the hook's injection; the loop's log must show a wake-up for each agent and
-   the fixed line must be in each transcript as a prompt. No codeword travels in the mail.
+   the fixed line must be in each transcript as a prompt. No codeword travels in the mail. The scene fails if the loop
+   fell back to its pull (`inbox --nudged`: the mail then arrives as a command's output, not by the hook) for either agent,
+   and only the hook's own record shapes count as an injection (Claude `hook_additional_context`, Codex `developer` message).
 3. A poem, one line each: one opening ask to Claude (a four line poem about the sea, Claude writes lines 1 and 3,
    Codex lines 2 and 4, each message ends on the line). Every later turn is a bus_nudge wake-up. The four lines are
    read off the bus in order (alternating senders; a line is the last row of its message), each must be injected
