@@ -1173,6 +1173,14 @@ per scene (the uninstall's included, at speed with its captions) when you press 
 while you type (no caption is matched against typed text; add captions to the storyboard after the take, against what was said), the isolation
 card and the final table, then its end card. It runs no screen scan of its own (the dance film's scan blanks every pane, the status pane
 that takes your keys included): the runner's own guard is what watches. A film ends the runner with SIGTERM at the held table, which is its clean quit.
+
+The live window is at 1x except for its still stretches, so a slow typist does not make the film drag. A stretch is still when the watch
+screen has not changed for 3 s (a running turn's spinner, timer and token count do not count as change). A still stretch is the AGENTS' time
+when the runner's status file says `agents_busy` is true (an agent shows the "esc to interrupt" hint, or bus mail for either agent is not yet
+handed over, so bus_nudge will wake it) or unknown (`null`): it plays at 6x with the TourKit badge. It is the VIEWER's time when `agents_busy`
+is false (both agents at their prompts, nothing arriving): TourKit cuts it from the film, all but its last half second, with no badge. Typing
+and answers change the screen, so they are 1x again at once. The cut hides only time that is the viewer's, never the agents'. Constants:
+`STAGE_IDLE` in `tests/live/dance_film_flow.ts` (3 s still, 6x); the runner's look is `STAGE_BUSY_EVERY` in `dance.py` (1 s).
 `python3 tests/test_dance_stage_film.py` (in `make test`) keeps it in step with the stage, and runs `tests/dance_stage_film_flow_test.ts` (node 23.6+).
 
 #### Status file
@@ -1191,6 +1199,8 @@ finished; `result` is PASS, FAIL or SKIP), `done` (the final table, in `table`, 
 `aborted` (screen guard, `q`, Ctrl-C or any other abort; `note` says why; once written the file is
 final). A scenario can also set `note` on a running step: a line for the viewer, shown on the status
 pane's last row (the dance writes `user types: yes` before it types the human's yes, and clears it after).
+A stage also writes `agents_busy` while the viewer types a scene: `true` (an agent is mid-turn or has bus mail waiting), `false` (both agents
+idle at their prompts, nothing coming) or `null` (unknown, or no scene running); the film reads it to cut the viewer's still time (see the stage film).
 `id` is the feature id and `cli` is `claude`,
 `codex` or `both`; `claude` and `codex` are `idle`, `working`, `pass`, `fail` or `skip`; `step` is 0
 during setup and `total` counts every step including the last one (`realdirs`). Chapter titles
