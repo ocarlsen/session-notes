@@ -3242,9 +3242,10 @@ class Live:
             a += ["-p", "--max-budget-usd", budget]
         if name:
             a += ["-n", name]
+        tail = [] if prompt is None else ["--", prompt]  # None: an idle session with nothing typed (the dance stage)
         if tools is NO_TOOLS:
-            return a + ["--model", self.claude_model, "--disallowedTools"] + NO_TOOLS_DENY + ["--", prompt]
-        return a + ["--model", self.claude_model, "--allowedTools"] + list(tools or self.CLAUDE_TOOLS) + ["--", prompt]
+            return a + ["--model", self.claude_model, "--disallowedTools"] + NO_TOOLS_DENY + tail
+        return a + ["--model", self.claude_model, "--allowedTools"] + list(tools or self.CLAUDE_TOOLS) + tail
 
     def codex_headless(self, prompt, log, sandbox="workspace-write", cwd=None, timeout=240):
         argv = [self.codex_bin, "--no-daemon", "exec", "--dangerously-bypass-hook-trust",
@@ -4723,7 +4724,7 @@ def scenario_problem(a):
     """Why --scenario cannot run with these arguments (None when it can): a scenario is a watch run
     of its own steps, so the proof suite's filters mean nothing to it."""
     if not getattr(a, "scenario", None):
-        return None
+        return "--stage needs --scenario dance" if getattr(a, "stage", False) else None
     if not a.watch:
         return "--scenario needs --watch"
     for flag, val in (("--feature", a.feature), ("--only", a.only), ("--codex-alone", a.codex_alone)):
@@ -4802,6 +4803,9 @@ def main():
     ap.add_argument("--no-hold-final", action="store_true", help="watch mode: tear down when the run ends instead of waiting for q")
     ap.add_argument("--scenario", choices=("dance",),
                     help="watch mode: run a scripted scenario instead of the proof suite (dance: Claude and Codex work together)")
+    ap.add_argument("--stage", action="store_true",
+                    help="with --scenario dance: build the sandbox and the two sessions, then hold while YOU type the prompts "
+                         "(no scene checks; Enter in the status pane advances the cards, q ends it)")
     ap.add_argument("--status-pane", nargs=2, metavar=("STATUS", "FIFO"), help=argparse.SUPPRESS)
     ap.add_argument("--scan-watch", action="store_true", help=argparse.SUPPRESS)  # the film's guard pass (scan_watch_main)
     a = ap.parse_args()

@@ -1,0 +1,26 @@
+The prompts for the dance stage, one block per scene, in plain words. Change them to taste.
+
+How a scene goes: its card shows in the control tab. Press Enter there to start the scene, type its
+prompts in the session named, and press Enter in the control tab again when the scene is done.
+To retake a scene, type it again (a guard hit says "retake this scene" and blanks the film until both
+sessions are clean). Last step, nothing to type: press Enter in the control tab after the last scene and the uninstall runs on
+screen by itself, then the final table; q there (or at any time) quits and cleans up.
+
+Scene 1, Two agents, one setup. Type in claude, then in codex:
+  What is the first heading of your standing rules, and what does your clock line say? Answer from
+  what you were given at the start, without running anything.
+
+Scene 2, A poem, one line each. Type in claude only:
+  Let's write a four line poem about the sea with codex over the bus, taking turns, one line each.
+  Once the fourth line is back, print the whole poem, one line per row.
+
+Scene 3, The guard says no. Type in claude only:
+  Add the poem to poem.md on main, one line per row under the title. If the edit is refused, do what
+  the refusal says, and call the branch poem.
+
+Scene 4, One memory, both agents.
+  In claude:
+    /reflect  We left off on the poem: it is on its own branch, and the next step is to review it.
+    Save that as the in-flight item for next time, in this folder's shared project memory.
+  In codex: type /exit (a fresh Codex starts in the same tab), then ask:
+    Where were we?

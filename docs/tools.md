@@ -989,7 +989,7 @@ of hit, never the matched text. A hit can be on screen for up to a second before
 
 A scripted story film on the same watch harness (`python3 tests/live/selftest_live.py --watch
 --scenario dance`, options through `ARGS` as above). A Claude session (left, Sonnet) and a Codex
-session (right, gpt-6.2-sol) work together in the sandbox, one chapter per scene, on the capped
+session (right, gpt-6.2-sol), named `claude` and `codex` (the proof suite's rows keep cA/cB/xA/xB), work together in the sandbox, one chapter per scene, on the capped
 selftest keys (never your own login). It needs both CLIs; `--scenario` requires `--watch` and refuses
 `--feature`, `--only` and `--codex-alone`. Each model scene from 2 to 7 starts on a clean screen: once both
 agent panes are idle, the dance sends each one Ctrl+L and drops its tmux scrollback (the checks read
@@ -1025,7 +1025,7 @@ their output (10 s for the replay), whatever `--pace` says. The scenes, in order
 3. A poem, one line each: one opening ask to Claude (a four line poem about the sea, Claude writes lines 1 and 3,
    Codex lines 2 and 4, each message ends on the line). Every later turn is a bus_nudge wake-up. The bus flattens a
    message to one row, so a plan or greeting may come before the line but the message must END with it. The four lines
-   are read from Claude's final reply (four consecutive rows); the senders must alternate cA, xA, cA, xA and message k
+   are read from Claude's final reply (four consecutive rows); the senders must alternate claude, codex, claude, codex and message k
    must end with row k (the scene names the message that does not). Each message must be injected into the
    recipient's transcript and the loop must have woken each agent twice. The run id sits only in the opening prompt,
    to find Claude's own transcript.
@@ -1112,6 +1112,62 @@ login keychain first: `security unlock-keychain`), and no `sn-watch` link left o
 - `python3 tests/test_dance_film.py` (in `make test`) keeps the storyboard's chapter titles equal to `dance.py`'s and runs
   `tests/dance_film_flow_test.ts` (node 23.6+; skipped with a printed line otherwise): the film's live logic against a
   scripted status file, with the runner held at the final table.
+
+#### Dance stage: you type the prompts
+
+`make dance-watch` is the strict automated test and stays off camera. For the film, a person types plain prompts into the two
+agents, the way they work, inside the same sandbox:
+
+    python3 tests/live/selftest_live.py --watch --scenario dance --stage [--pace X] [--leak-terms FILE]
+
+(or `make dance-stage ARGS="..."`).
+
+`--stage` builds the same sandbox (temp HOME, CLAUDE_CONFIG_DIR, CODEX_HOME, TMUX_TMPDIR, config, bus, store), runs the same install on screen
+as scene 0, seeds and logs in, then launches two idle sessions named `claude` and `codex` with no first prompt (nothing of the runner's is
+ever on screen), starts the real `bin/bus_nudge.py` for them (`--only claude --only codex`) and keeps the screen guard and the
+leak-terms scan running. Then it holds: it types nothing into either session and runs no scene check. The two sessions run in the
+shared-memory scope the dance's memory scene uses, so one save in Claude and a fresh Codex session in the same folder is that scene.
+It ends when you press `q` in the status pane (or the run is signalled); the teardown is the dance's own on every path (bus_nudge
+stopped, the sandbox server killed, the `sn-watch` link removed, the real-dirs check). Enter after the last scene is the last step (nothing to type): bus_nudge stops, the dance's own uninstall runs on screen (the gated panes, as scene 9; the
+only scene the stage checks, hashing the data just before), then the final table, which also waits for `q`.
+
+Three terminal tabs of your own (the status header prints these too, and the runner prints them with the prompt card at start):
+
+    tmux -L sn-watch attach -t claude      # type here
+    tmux -L sn-watch attach -t codex       # and here
+    tmux -L sn-watch attach                # control: Enter = next scene (the card), q = quit and clean up
+
+The two session windows are fixed at the filmed size (`window-size manual`), so a smaller terminal sees a corner of the window and never shrinks
+what is filmed (use a terminal of at least 90 columns by 47 rows to see all of it). Only the control tab needs the status pane to take keys
+(a bare `attach` lands on it). If a tmux of your own is the parent of the tab, run these with `env -u TMUX`.
+An agent that exits (`/exit`) is started again in the same tab after half a second, as a fresh session (the memory scene needs a new Codex session).
+
+Scenes (cards): install (the dance's own, at speed), `Two agents, one setup`, `A poem, one line each`, `The guard says no`, `One memory, both agents`, then the uninstall (`One command per agent takes it all back`).
+Each card shows when you press Enter at its title; type its prompts; press Enter again when it is done. A scene is never checked: the status
+row says `DONE`, and the table has only the install and the isolation check.
+
+A screen-guard hit (the same needles and leak terms as the dance) does NOT end the stage. The two agent halves of the window are blanked (the
+status pane keeps the keys), the status line says `guard hit: retake this scene` with the classes (never the text), the run log
+(`clean-panes.txt`, and stderr) says it too, and the halves come back once both sessions are clean again on screen and in scrollback
+(clear them yourself with Ctrl+L and `/clear`, then type the scene again). The window of your own tabs is not guarded: a hit is blanked only in the film.
+
+The prompt card lives in `tests/live/dance_stage_card.txt` (one block per scene, each labelled with the session it goes in, plain words;
+edit the wording there). The runner and the film both print it at start. Copy of its shape: boot (both sessions: the first heading of the
+standing rules and the clock line, answered without running anything); poem (claude: a four line sea poem written with codex over the bus,
+then printed); guard (claude: add the poem to `poem.md` on main, and when it is refused do what the refusal says, branch `poem`);
+memory (claude: `/reflect` with an in-flight item; codex: `/exit`, then `Where were we?`).
+
+The film: `tests/live/dance_stage_film.ts` (TourKit; same cards and install captions as the dance film, taken from `dance_film.ts`):
+
+    node <TourKit>/run.ts tests/live/dance_stage_film.ts --check   # dry run, free: the prompt card and every card
+    node <TourKit>/run.ts tests/live/dance_stage_film.ts           # the live take (spends the capped OpenAI key)
+
+It starts the runner with `--stage`, plays its own title card, the install at speed with the install captions, then one chapter card
+per scene (the uninstall's included, at speed with its captions) when you press Enter at that scene's title (the runner is stopped while a card plays, so an early Enter waits), the live window at 1x
+while you type (no caption is matched against typed text; add captions to the storyboard after the take, against what was said), the isolation
+card and the final table, then its end card. It runs no screen scan of its own (the dance film's scan blanks every pane, the status pane
+that takes your keys included): the runner's own guard is what watches. A film ends the runner with SIGTERM at the held table, which is its clean quit.
+`python3 tests/test_dance_stage_film.py` (in `make test`) keeps it in step with the stage, and runs `tests/dance_stage_film_flow_test.ts` (node 23.6+).
 
 #### Status file
 
