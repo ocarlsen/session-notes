@@ -1144,12 +1144,18 @@ An agent that exits (`/exit`) is started again in the same tab after half a seco
 
 Scenes (cards): install (the dance's own, at speed), `Two agents, one setup`, `A poem, one line each`, `The guard says no`, `One memory, both agents`, then the uninstall (`One command per agent takes it all back`).
 Each card shows when you press Enter at its title; type its prompts; press Enter again when it is done. A scene is never checked: the status
-row says `DONE`, and the table has only the install and the isolation check.
+row says `DONE`, and the table has only the install, the uninstall and the isolation check.
 
 A screen-guard hit (the same needles and leak terms as the dance) does NOT end the stage. The two agent halves of the window are blanked (the
 status pane keeps the keys), the status line says `guard hit: retake this scene` with the classes (never the text), the run log
 (`clean-panes.txt`, and stderr) says it too, and the halves come back once both sessions are clean again on screen and in scrollback
 (clear them yourself with Ctrl+L and `/clear`, then type the scene again). The window of your own tabs is not guarded: a hit is blanked only in the film.
+The hit is also written to the status file (`guard_hits`, and `guard_scenes`: the scene ids), and the film reports a problem naming
+each scene, so a take with a hit is known to need a retake or a cut (frames are never edited out). The runner's own re-check clears tmux
+history first, so "clean again" does not depend on how a TUI cleared its screen. Pressing Enter to end while a hit is unresolved waits
+(the status line says why) until both sessions are clean. A hit during the install or the uninstall has no session to clear: it is marked
+and the status line says the take needs a restart. A hit on the status pane trips once and not again until that pane is clean. The stage
+folder's own untracked files (`CLAUDE.md`, `.claude/`) are in its `.git/info/exclude`, so `/reflect` there never offers to commit them.
 
 The prompt card lives in `tests/live/dance_stage_card.txt` (one block per scene, each labelled with the session it goes in, plain words;
 edit the wording there). The runner and the film both print it at start. Copy of its shape: boot (both sessions: the first heading of the

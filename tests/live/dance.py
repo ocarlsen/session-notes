@@ -481,6 +481,8 @@ class Dance(sl.Live):
         self.stage = bool(getattr(a, "stage", False))
         self.stage_hit = None       # the guard classes of a hit the stage is still blanked for
         self.stage_checked = 0.0
+        self.stage_status_hit = None  # the classes the STATUS pane showed (ours, so not blanked again until it is clean)
+        self.stage_hit_scenes = []    # scene ids a hit landed in: the film reads them off the status file
         self.proj = os.path.join(self.root, "proj")
         if self.stage:
             # The stage's agents run in the shared scope seed_shared makes, so one save in Claude and a fresh Codex
@@ -733,6 +735,7 @@ class Dance(sl.Live):
             sl.sh(["git", "fetch", "-q", "origin"], self.proj, env)
             sl.sh(["git", "checkout", "-q", "-B", "main", "origin/main"], self.proj, env)
             sl.sh(["git", "branch", "-q", "--set-upstream-to=origin/main", "main"], self.proj, env)
+            self.stage_exclude(env)
         else:
             sl.sh(["git", "clone", "-q", bare, self.proj], self.root, env)
             self.trust_path(self.proj)
@@ -844,6 +847,23 @@ class Dance(sl.Live):
         return "STAGE  type in: attach -t %s, attach -t %s (tmux -L sn-watch)   Enter: next scene   q: quit" % (
             self.CLAUDE_PANE, self.CODEX_PANE)
 
+    def stage_exclude(self, env):
+        """The scope's own files (CLAUDE.md, .claude/, and whatever else the setup left untracked) are not the viewer's
+        work: keep them out of `git status`, so `/reflect` in the stage folder never offers to commit them."""
+        paths = ["CLAUDE.md", ".claude/"]
+        r = sl.sh(["git", "status", "--porcelain", "--untracked-files=normal"], self.proj, env, check=False)
+        for line in (r.stdout or "").splitlines():
+            if line.startswith("?? ") and line[3:].strip().strip('"') not in paths:
+                paths.append(line[3:].strip().strip('"'))
+        path = os.path.join(self.proj, ".git", "info", "exclude")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a") as fh:
+            fh.write("\n".join(paths) + "\n")
+
+    def sessions_live(self):
+        """True while both agent sessions exist (after the launch, before the uninstall ends them)."""
+        return self.CLAUDE_PANE in self.panes and self.CODEX_PANE in self.panes
+
     def stage_agent(self, name, argv):
         """One idle agent session. Three things beyond launch(): its window keeps the filmed size whatever size a
         terminal attaches with (window-size manual: a smaller client sees a corner, none resizes it); and an agent
@@ -904,11 +924,25 @@ class Dance(sl.Live):
                 self.stage_scene(fid)
             # Advancing past the last scene is the trigger: the loop ends first (as the dance's does after the poem), then
             # the dance's own uninstall runs on screen. It is the only scene the runner checks (it hashes the data just before).
+            self.await_clean()
             self.stop_nudge()
             self.step_mode = False
             self.do("uninstall", "both", self.scene_uninstall)
         except (sl.Quit, KeyboardInterrupt):
             self.quit = True  # q or a signal ends a stage normally; execute() tears down and finishes without the final hold
+
+    def await_clean(self):
+        """The uninstall ends both sessions, so a hit still on one must not be left behind to play it unseen: the end
+        waits here, with the reason on the status line, until the guard has shown the sessions clean again (q still quits)."""
+        waited = False
+        while self.stage_hit and not self.stopping:
+            if not waited:
+                waited = True
+                self.clean_note("the end waits for a clean screen: clear both sessions (%s)" % self.stage_hit)
+            self.write_status(note="THE END WAITS FOR A CLEAN SCREEN (%s): clear both sessions, then Enter." % self.stage_hit)
+            self.nap(1.0)
+        if waited:
+            self.write_status(note=self.stage_note())
 
     def default_focus(self):
         if self.stage_hit:  # blanked after a guard hit: the sessions are not shown again until their screens are clean
@@ -921,6 +955,13 @@ class Dance(sl.Live):
         the viewer clears the sessions' screens and retakes the scene, and they are shown again once clean."""
         if not self.stage:
             return super().trip_guard(name, hits)
+        if name == "status":
+            # The status pane is ours and shows what the runner wrote; blanking the halves cannot clear it. One trip per
+            # showing, then the guard waits for the pane to be clean before it trips on it again (no flapping).
+            if self.stage_status_hit == list(hits):
+                return
+            self.stage_status_hit = list(hits)
+        self.stage_hit_scenes.append(self.cur.get("id") or "?")
         for side in ("claude", "codex"):
             pid = self.panes_of[side]
             self.tmux("respawn-pane", "-k", "-t", pid, "--", "sh", "-c", "exec sleep 86400")
@@ -928,15 +969,26 @@ class Dance(sl.Live):
         for n in (self.CLAUDE_PANE, self.CODEX_PANE):
             self.tmux("clear-history", "-t", "=%s:" % n)
         self.focused = {}
-        self.stage_hit = ", ".join(hits)
+        classes = ", ".join(hits)
         self.stage_checked = time.time()
+        counts = dict(guard_hits=len(self.stage_hit_scenes), guard_scenes=list(self.stage_hit_scenes))
+        if not self.sessions_live():
+            # the install or the uninstall: there are no sessions to clear, so no recovery to wait for; the take is marked
+            self.clean_note("%s (screen guard: the %s pane showed %s during %s; that scene cannot be retaken, so the take needs a cut or a restart)"
+                            % (STAGE_RETAKE, name, classes, self.cur.get("id")))
+            self.write_status(note="%s (%s). THE TAKE NEEDS A RESTART. %s" % (STAGE_RETAKE, classes, self.stage_note()), **counts)
+            return
+        self.stage_hit = classes
         self.clean_note("%s (screen guard: the %s pane showed %s; the agent halves are blank until both sessions are clean)"
                         % (STAGE_RETAKE, name, self.stage_hit))
-        self.write_status(note="%s (%s). %s" % (STAGE_RETAKE, self.stage_hit, self.stage_note()))
+        self.write_status(note="%s (%s). %s" % (STAGE_RETAKE, self.stage_hit, self.stage_note()), **counts)
 
     def stage_clean(self):
         """True when neither agent session shows anything the guard looks for, on screen or in scrollback."""
         for n in (self.CLAUDE_PANE, self.CODEX_PANE):
+            # a TUI's own clear may push the old screen into scrollback: drop the history first, so "clean again" is
+            # about what is on screen now and never depends on how the TUI cleared
+            self.tmux("clear-history", "-t", "=%s:" % n)
             r = self.tmux("capture-pane", "-p", "-J", "-S", "-", "-t", "=%s:" % n)
             if r.returncode == 0 and sl.screen_hits(r.stdout, self.needles):
                 return False
@@ -945,11 +997,17 @@ class Dance(sl.Live):
     def guard(self, throttle=False):
         if self.stage and self.stage_hit and not self.stopping and time.time() - self.stage_checked >= 2.0:
             self.stage_checked = time.time()
-            if self.stage_clean():
+            if not self.sessions_live():
+                pass  # nothing to read: never count a missing session as clean (the uninstall ends them)
+            elif self.stage_clean():
                 self.stage_hit = None
                 self.focused = {}
                 self.default_focus()
                 self.clean_note("the sessions are clean again: shown again")
+        if self.stage and self.stage_status_hit and self.panes_of:
+            r = self.tmux("capture-pane", "-p", "-J", "-t", self.panes_of["status"])
+            if r.returncode == 0 and not sl.screen_hits(r.stdout, self.needles):
+                self.stage_status_hit = None
         super().guard(throttle)
 
     # -- scene 0 --------------------------------------------------------------------------------
@@ -2720,6 +2778,131 @@ def stage_offline_checks(check, ns):
         d2.tmux = lambda *a, **k: subprocess.CompletedProcess(a, 0, "nothing here", "")
         check("stage: stage_clean is true on clean sessions", d2.stage_clean() is True)
         shutil.rmtree(d2.root, ignore_errors=True)
+    finally:
+        shutil.rmtree(d.root, ignore_errors=True)
+
+    # -- follow-ups to the review of the stage: hits reach the film, the end waits, the status pane, history, excludes
+    d, calls, sends, launches, nudged = rig()
+    try:
+        d.panes |= {"claude", "codex"}
+        d.cur["id"] = "poem"
+        quiet(d.trip_guard, "claude", ["username"])
+        st = d.status_log[-1]
+        check("stage: a guard hit is in the status file (count and the scene it landed in), for the film to read",
+              st.get("guard_hits") == 1 and st.get("guard_scenes") == ["poem"], str(st))
+        d.cur["id"] = "guard"
+        quiet(d.trip_guard, "codex", ["home"])
+        check("stage: ...and it persists and grows across later status writes",
+              (d.write_status(note="x"), d.status_log[-1].get("guard_scenes"))[1] == ["poem", "guard"], str(d.status_log[-1]))
+
+        # the end waits for a clean screen
+        d.stage_hit = "username"
+        waits = []
+        def nap_clear(secs):
+            waits.append(d.status_log[-1].get("note"))
+            d.stage_hit = None
+        d.nap = nap_clear
+        quiet(d.await_clean)
+        check("stage: with a hit unresolved the end waits, and the status line says why",
+              len(waits) == 1 and "WAITS FOR A CLEAN SCREEN" in (waits[0] or "") and "username" in waits[0], str(waits))
+        check("stage: ...then the stage note comes back", d.status_log[-1].get("note") == d.stage_note())
+        waits.clear()
+        quiet(d.await_clean)
+        check("stage: NEGATIVE control, with no hit the end does not wait", waits == [])
+        d.stage_hit = "username"
+        d.stopping = True
+        d.nap = lambda secs: waits.append("napped")
+        quiet(d.await_clean)
+        check("stage: NEGATIVE control, a run that is stopping does not wait on a hit", waits == [])
+        d.stopping = False
+        d.stage_hit = None
+    finally:
+        shutil.rmtree(d.root, ignore_errors=True)
+    d, calls, sends, launches, nudged = rig()
+    try:
+        order = []
+        d.need_both = lambda: None
+        d.do = lambda fid, cli, fn: (order.append("do:" + fid), d.results.append({"feature": fid, "title": "t", "cli": cli, "status": PASS, "detail": "", "evidence": None}))[1]
+        d.prepare = lambda: None
+        d.launch_stage = lambda: None
+        d.stage_scene = lambda fid: None
+        d.await_clean = lambda: order.append("await_clean")
+        d.stop_nudge = lambda: order.append("stop_nudge")
+        quiet(d.run_stage)
+        check("stage: the end waits for a clean screen BEFORE the sessions are ended (loop stop and uninstall)",
+              order == ["do:install", "await_clean", "stop_nudge", "do:uninstall"], str(order))
+    finally:
+        shutil.rmtree(d.root, ignore_errors=True)
+    d, calls, sends, launches, nudged = rig()
+    try:
+        # the sessions ended (the uninstall): a missing session is never "clean", the halves are not shown blank-over-uni
+        d.stage_hit = "username"
+        d.stage_checked = 0.0
+        d.panes.discard("claude")
+        d.panes.discard("codex")
+        d.stage_clean = lambda: True
+        shown = []
+        d.focus = lambda cli, name: shown.append((cli, name))
+        quiet(d.guard)
+        check("stage: with the sessions gone the guard does not call the hit resolved or refocus", d.stage_hit == "username" and shown == [], str(shown))
+        # a hit in the install (no sessions yet) cannot be retaken: marked, nothing to wait on
+        d.stage_hit = None
+        d.cur["id"] = "install"
+        quiet(d.trip_guard, "claude", ["username"])
+        check("stage: a hit in the install is marked for the film and has no recovery to wait for",
+              d.stage_hit is None and d.status_log[-1].get("guard_scenes") == ["install"]
+              and "RESTART" in d.status_log[-1]["note"] and STAGE_RETAKE in d.status_log[-1]["note"], str(d.status_log[-1]))
+    finally:
+        shutil.rmtree(d.root, ignore_errors=True)
+
+    # the status pane is ours: one trip per showing
+    d, calls, sends, launches, nudged = rig()
+    try:
+        d.panes |= {"claude", "codex"}
+        d.cur["id"] = "poem"
+        quiet(d.trip_guard, "status", ["username"])
+        n_resp = sum(1 for c in calls if c[0] == "respawn-pane")
+        for _ in range(3):
+            quiet(d.trip_guard, "status", ["username"])
+        check("stage: a hit in the status pane trips once, not on every pass",
+              d.status_log[-1].get("guard_hits") == 1 and sum(1 for c in calls if c[0] == "respawn-pane") == n_resp, str(calls))
+        d.stage_checked = time.time()
+        quiet(d.guard)  # the (faked) status pane is clean now
+        check("stage: ...and the marker clears when the status pane is clean", d.stage_status_hit is None)
+        quiet(d.trip_guard, "status", ["username"])
+        check("stage: a later showing is a new hit", d.status_log[-1].get("guard_hits") == 2)
+    finally:
+        shutil.rmtree(d.root, ignore_errors=True)
+
+    # the re-check clears tmux history itself
+    d, calls, sends, launches, nudged = rig()
+    try:
+        quiet(d.stage_clean)
+        seq = [(c[0], c[-1]) for c in calls if c[0] in ("clear-history", "capture-pane")]
+        check("stage: stage_clean drops each session's tmux history before it reads it",
+              seq == [("clear-history", "=claude:"), ("capture-pane", "=claude:"), ("clear-history", "=codex:"), ("capture-pane", "=codex:")], str(seq))
+    finally:
+        shutil.rmtree(d.root, ignore_errors=True)
+
+    # the stage folder's own files stay out of git status
+    d, calls, sends, launches, nudged = rig()
+    try:
+        env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null")
+        d.proj = os.path.join(d.root, "stagefolder")
+        os.makedirs(os.path.join(d.proj, ".claude"))
+        sl.sh(["git", "init", "-q", "-b", "main", d.proj], d.root, env)
+        for rel in ("CLAUDE.md", os.path.join(".claude", "settings.local.json"), "extra-scope-file.txt"):
+            with open(os.path.join(d.proj, rel), "w") as fh:
+                fh.write("x\n")
+        before = sl.sh(["git", "status", "--porcelain"], d.proj, env).stdout
+        d.stage_exclude(env)
+        after = sl.sh(["git", "status", "--porcelain"], d.proj, env).stdout
+        check("stage: (control) the scope's files are untracked before the exclude", "CLAUDE.md" in before and ".claude" in before, before)
+        check("stage: the exclude keeps CLAUDE.md, .claude/ and any other file the setup left untracked out of git status", after.strip() == "", after)
+        with open(os.path.join(d.proj, "viewer-work.txt"), "w") as fh:
+            fh.write("y\n")
+        check("stage: NEGATIVE control, the viewer's own new file still shows",
+              "viewer-work.txt" in sl.sh(["git", "status", "--porcelain"], d.proj, env).stdout)
     finally:
         shutil.rmtree(d.root, ignore_errors=True)
 
