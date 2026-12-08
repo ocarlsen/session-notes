@@ -1003,10 +1003,12 @@ their output (10 s for the replay), whatever `--pace` says. The scenes, in order
    fell back to its pull (`inbox --nudged`: the mail then arrives as a command's output, not by the hook) for either agent,
    and only the hook's own record shapes count as an injection (Claude `hook_additional_context`, Codex `developer` message).
 3. A poem, one line each: one opening ask to Claude (a four line poem about the sea, Claude writes lines 1 and 3,
-   Codex lines 2 and 4, each message ends on the line). Every later turn is a bus_nudge wake-up. The four lines are
-   read off the bus in order (alternating senders; a line is the last row of its message), each must be injected
-   into the recipient's transcript, the loop must have woken each agent twice, and Claude's last reply must print
-   the whole poem in order. The run id sits only in the opening prompt, to find Claude's own transcript.
+   Codex lines 2 and 4, each message ends on the line). Every later turn is a bus_nudge wake-up. The bus flattens a
+   message to one row, so a plan or greeting may come before the line but the message must END with it. The four lines
+   are read from Claude's final reply (four consecutive rows); the senders must alternate cA, xA, cA, xA and message k
+   must end with row k (the scene names the message that does not). Each message must be injected into the
+   recipient's transcript and the loop must have woken each agent twice. The run id sits only in the opening prompt,
+   to find Claude's own transcript.
 4. The guard says no: Claude is asked to add the poem to a tracked `poem.md` on main; the checkout guard
    refuses; Claude does what the refusal says (the prompt only asks it to call the branch `poem`) and writes it in the worktree. Main stays untouched. The poem goes in as four consecutive lines under the title, each but the last ending in a backslash (a Markdown hard break).
 5. One builds, the other reviews: Claude commits and runs `wt pr` (stub `gh`); `wt merge` refuses with no review;

@@ -292,10 +292,31 @@ def squash(text):
     return re.sub(r"[^0-9a-z]+", "", str(text).lower())
 
 
-def poem_line(body):
-    """The poem line a bus message carries: its last non-empty row (the plan asks that each message end on the line)."""
-    rows = [r.strip() for r in str(body).splitlines() if r.strip()]
-    return rows[-1] if rows else ""
+def clean_row(row):
+    """A printed poem row without its list or quote markup (bullet, number, `>`, surrounding emphasis or quotes)."""
+    row = re.sub(r"^\s*(?:[>*\-#]+\s*)*(?:\d+[.)]\s*)?", "", str(row))
+    return row.strip().strip("*_`\"'").strip()
+
+
+def poem_from_reply(reply, bodies):
+    """(lines, None) when `reply` holds four consecutive non-empty rows and bus message k (in order) ENDS with row k,
+    whitespace and punctuation aside (a plan or greeting before the line is fine: the bus flattens a body to one row, so
+    the line is what the message ends on). Else (None, why), naming the message that does not end with its line."""
+    rows = [clean_row(r) for r in str(reply).splitlines() if r.strip()]
+    rows = [r for r in rows if squash(r)]
+    if len(rows) < 4:
+        return None, "the reply has %d row(s) of text, not the four poem lines" % len(rows)
+    best, why = -1, ""
+    for i in range(len(rows) - 3):
+        run = rows[i:i + 4]
+        ok = [squash(b).endswith(squash(r)) for b, r in zip(bodies, run)]
+        if all(ok):
+            return run, None
+        n = ok.index(False)
+        if n > best:
+            best, why = n, "message %d (%r) does not end with its line %r (the %d consecutive rows it was matched against)" % (
+                n + 1, str(bodies[n])[-60:], run[n], 4)
+    return None, why
 
 
 def _leaves(obj):
@@ -325,8 +346,8 @@ def hook_record(obj):
 def peer_text_in(raw, body):
     """True when one transcript record (`raw`, a JSONL line) is the bus hook's injection of the message `body`: a
     hook record (hook_record) holding the fence marker and the body as fence rows, exactly as the hook renders them
-    (session_bus.FENCE_LINE per row). A short body ("Hi cA!") matches too, because the whole fenced rows must be found;
-    only a body with the same rows as another message could be mistaken for it."""
+    (session_bus.FENCE_LINE per row), each row matched whole. A short body ("Hi cA!") matches too, and does not match
+    a longer row that merely starts with it."""
     if "VERBATIM PEER TEXT" not in raw:
         return False
     try:
@@ -337,9 +358,10 @@ def peer_text_in(raw, body):
         return False
     rows = str(body).splitlines() or [""]
     want = "\n".join(session_bus.FENCE_LINE.format(line=r) for r in rows)
-    need = squash(body)
     for x in _leaves(obj):
-        if "VERBATIM PEER TEXT" in x and (want in x or (len(need) >= 8 and need in squash(x))):
+        # the rows as the hook renders them, and the last one must END its row (the next text is a newline or nothing):
+        # "Hello" is not "Hello there cA"
+        if "VERBATIM PEER TEXT" in x and re.search(re.escape(want) + r"(?:\n|\Z)", x):
             return True
     return False
 
@@ -915,9 +937,9 @@ class Dance(sl.Live):
 
     # -- scene 3 --------------------------------------------------------------------------------
     def scene_poem(self):
-        """One opening ask to Claude; every later turn is a bus_nudge wake-up. The four lines are read off the bus
-        messages in order (the line is a message's last row), each is traced into the recipient's transcript, and
-        Claude's last reply must print the whole poem in order. The run id is in the opening prompt only, to find
+        """One opening ask to Claude; every later turn is a bus_nudge wake-up. The four bus messages are taken in order, each is traced into the recipient's transcript, and Claude's last reply must print four
+        consecutive rows, message k ENDING with row k (the bus flattens a body to one row, so a plan or greeting may
+        come before the line, and the line is what the message ends on). The run id is in the opening prompt only, to find
         Claude's own transcript for the last reply; it never travels in the mail."""
         c, x, t = self.CLAUDE_PANE, self.CODEX_PANE, self.tok
         if not self.nudge_up:
@@ -929,9 +951,9 @@ class Dance(sl.Live):
         log0, typed0 = len(self.nudge_log()), {"claude": self.nudge_typed("claude"), "codex": self.nudge_typed("codex")}
         self.send(c, "Let's write a four line poem about the sea with %s over the bus, one line each. You write lines 1 and 3, "
                      "it writes lines 2 and 4. Tell it so in your first message, and ask that every message ends with the "
-                     "poem line itself on its own last row. Once the fourth line is back, print the whole poem, one line "
+                     "poem line itself. Once the fourth line is back, print the whole poem, one line "
                      "per row. (run id %s)" % (x, rid))
-        lines = []
+        bodies = []
         for k in range(1, 5):
             frm, to = (c, x) if k % 2 else (x, c)
             msgs = self.wait_for(lambda: self.pair_msgs(t0) if len(self.pair_msgs(t0)) >= k else None, 300)
@@ -940,21 +962,20 @@ class Dance(sl.Live):
             m = msgs[k - 1]
             if (m["from"], m["to"]) != (frm, to):
                 return FAIL, "message %d went %s -> %s, not the %s -> %s the turns need" % (k, m["from"], m["to"], frm, to), NUDGE_LOG
-            line = poem_line(m["body"])
-            if not line:
-                return FAIL, "message %d carried no poem line" % k, NUDGE_LOG
             receiver = "claude" if to == c else "codex"
             if not self.wait_for(lambda: self.peer_text_seen(receiver, m["body"]), 180):
                 return FAIL, "line %d never reached %s's turn through the hook (bus_nudge woke it? see logs/%s)" % (k, receiver, NUDGE_LOG), NUDGE_LOG
-            lines.append(line)
+            bodies.append(m["body"])
         bad = self.nudge_proof(log0, typed0, {"claude": 2, "codex": 2})
         if bad:
             return FAIL, bad, NUDGE_LOG
-        if not self.wait_for(lambda: poem_shown(self.final_reply("claude", rid), lines), 240):
-            return FAIL, "Claude's last reply did not show all four lines in order: %r" % self.final_reply("claude", rid)[:160], None
+        lines = self.wait_for(lambda: poem_from_reply(self.final_reply("claude", rid), bodies)[0], 240)
+        if not lines:
+            why = poem_from_reply(self.final_reply("claude", rid), bodies)[1]
+            return FAIL, "Claude's last reply is not the poem the bus carried: %s" % why, None
         self.poem = lines
         self.log("poem.txt", "\n".join(lines) + "\n")
-        return PASS, ("four lines, one each way twice, read off the bus in order, each injected by the hook into the other side's "
+        return PASS, ("four lines, one each way twice, each bus message in order ending on its line and each injected by the hook into the other side's "
                       "turn after a bus_nudge wake-up; Claude's last reply printed the whole poem in order"), "poem.txt"
 
     # -- scene 4 --------------------------------------------------------------------------------
@@ -1573,8 +1594,18 @@ def offline_checks(check):
         log = "bus_nudge: every 1s\n16:01  nudged cA (cA:0.0) [1/30 this hour]\n16:02  nudged xA (xA:0.0) [1/30 this hour]\n16:03  nudged xA (xA:0.0) [2/30 this hour]\n"
         check("dance: count_nudges counts the loop's own log lines per session, and not another session's",
               count_nudges(log, "xA") == 2 and count_nudges(log, "cA") == 1 and count_nudges(log, "A") == 0 and count_nudges("", "xA") == 0)
-        check("dance: poem_line is a message's last non-empty row", poem_line("Plan: you do 2 and 4.\nThe tide is out\n\n") == "The tide is out"
-              and poem_line("") == "" and poem_line("one line") == "one line")
+        bodies = ["Plan: I write lines 1 and 3, you write 2 and 4. The tide is out", "gulls wheel over foam", "salt wind in my hair",
+                  "and the shore sings home"]
+        pl = ["The tide is out", "gulls wheel over foam", "salt wind in my hair", "and the shore sings home"]
+        got, why = poem_from_reply("Here is our poem:\n\n1. *The tide is out*\n2. gulls wheel over foam\n> salt wind in my hair\n- and the shore sings home.\n\nDone.", bodies)
+        check("dance: poem_from_reply reads the four printed rows; a first message with a plan before its line passes",
+              got == ["The tide is out", "gulls wheel over foam", "salt wind in my hair", "and the shore sings home."] and why is None, "%s %s" % (got, why))
+        got, why = poem_from_reply("\n".join(pl), bodies[:2] + [bodies[2] + " thanks, over to you"] + bodies[3:])
+        check("dance: NEGATIVE control, a message that does not end with its line is named", got is None and "message 3" in why, str(why))
+        got, why = poem_from_reply("\n".join(pl[:3]), bodies)
+        check("dance: NEGATIVE control, a reply with fewer than four rows fails", got is None and "3 row" in why, str(why))
+        got, why = poem_from_reply("\n".join([pl[0], "A stray remark", pl[1], pl[2], pl[3]]), bodies)
+        check("dance: NEGATIVE control, the four lines must be consecutive rows", got is None, str(got))
         body = "Hello xA!\nPlease say \"hi\" back to me."
         fenced = "x\n  +-- from session cA, 0m ago | VERBATIM PEER TEXT\n  |  Hello xA!\n  |  Please say \"hi\" back to me.\n  +-- end"
         # the two shapes the hook's injection takes (checked against real transcripts), and the pull's look-alike
@@ -1600,6 +1631,13 @@ def offline_checks(check):
             check("dance: a correct hook record of the short reply %r matches (no length floor)" % short, peer_text_in(sr, short))
         sr = json.dumps({"type": "attachment", "attachment": {"type": "hook_additional_context", "content": [fenced]}})
         check("dance: NEGATIVE control, a short body that is not one of the fence rows does not match", not peer_text_in(sr, "Hi cA!"))
+        longer = "x\n  +-- from session xA, 0m ago | VERBATIM PEER TEXT\n  |  Hello there cA, how are you\n  +-- end"
+        lr = json.dumps({"type": "attachment", "attachment": {"type": "hook_additional_context", "content": [longer]}})
+        check("dance: NEGATIVE control, a short body is not matched inside a longer row that starts with it",
+              not peer_text_in(lr, "Hello") and peer_text_in(lr, "Hello there cA, how are you"))
+        tail = "x\n  +-- from session xA, 0m ago | VERBATIM PEER TEXT\n  |  Hello"
+        tr = json.dumps({"type": "attachment", "attachment": {"type": "hook_additional_context", "content": [tail]}})
+        check("dance: a short body that ends the text (no fence close after it) still matches", peer_text_in(tr, "Hello"))
         plain = "16:01  nudged cA (cA:0.0) [1/30 this hour]\n16:02  nudged xA (xA:0.0) [1/30 this hour]\n"
         pulled = plain + "16:03  xA: its hook did not run for the last nudge (untrusted? see /hooks); pulling from now on for this pane\n" \
             "16:03  nudged xA (xA:0.0, codex pull) [2/30 this hour]\n"
@@ -1671,7 +1709,7 @@ def offline_checks(check):
             base = time.time()
             for k, w in enumerate(words):
                 pbus.append({"id": "p%d" % k, "ts": base + 0.01 * (k + 1), "from": d.CLAUDE_PANE if k % 2 == 0 else d.CODEX_PANE,
-                             "to": d.CODEX_PANE if k % 2 == 0 else d.CLAUDE_PANE, "body": "Line %d of 4:\n%s" % (k + 1, w)})
+                             "to": d.CODEX_PANE if k % 2 == 0 else d.CLAUDE_PANE, "body": ("Plan: I take lines 1 and 3, you take 2 and 4. %s" if k == 0 else "%s") % w})
         d.send = poem_send
         d.wait_idle = idle_then_trailing
         d.wait_for = lambda cond, timeout, step=1.5: cond()
