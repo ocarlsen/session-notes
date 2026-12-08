@@ -54,7 +54,7 @@ notes = re.findall(r"match: /([^/]+)/", src)
 check("film: the three note matches are found", len(notes) == 3, str(notes))
 check("film: dance.py still writes each status note the film waits for",
       all(n in dance_src for n in notes), str([n for n in notes if n not in dance_src]))
-check("film: no sound (a film with sound cannot take the 4x spans)", "sound: false" in src)
+check("film: no sound (a film with sound cannot take the fast spans)", "sound: false" in src)
 check("film: the film never kills the dance's tmux server (its agents socket is not sn-watch)",
       "agentSocket" not in src and 'tmux -L sn-watch attach -r' in src)
 
