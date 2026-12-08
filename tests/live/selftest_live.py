@@ -2370,6 +2370,23 @@ def selftest():
                       rc_hit == 1 and out_h.getvalue().strip() == "claude:leak term" and "SECRETTERM" not in out_h.getvalue() and blank2,
                       "%s %r %s" % (rc_hit, out_h.getvalue(), blank2))
                 check("scan-watch: no window to read exits 2, it never reads as clean", rc_gone == 2, str(rc_gone))
+                # a capture-pane that hangs: exit 2 (never a traceback, never clean)
+                fake_tmux = os.path.join(d, "slow-tmux")
+                with open(fake_tmux, "w") as fh:
+                    fh.write('#!/bin/sh\ncase "$*" in *list-panes*) echo "%1 claude";; *capture-pane*) sleep 30;; esac\n')
+                os.chmod(fake_tmux, 0o755)
+                saved_to, io_hang = subprocess.run, io.StringIO()
+                def short(cmd, **kw):
+                    kw["timeout"] = 1
+                    return saved_to(cmd, **kw)
+                subprocess.run = short
+                try:
+                    with contextlib.redirect_stderr(io_hang):
+                        rc_hang = scan_watch_main(terms, tmux_bin=fake_tmux, socket_path=sockp)
+                finally:
+                    subprocess.run = saved_to
+                check("scan-watch: a capture-pane that times out exits 2 with a message, not a traceback and never clean",
+                      rc_hang == 2 and "did not answer for pane %1" in io_hang.getvalue(), "%s %r" % (rc_hang, io_hang.getvalue()))
             finally:
                 live.teardown(False)
                 try:
@@ -4647,7 +4664,8 @@ def scan_watch_main(leak_terms=None, tmux_bin=None, socket_path=None):
     """`--scan-watch`: one pass of the screen guard over a running `sn-watch` window, for the film, which stops the
     dance (and so its own guard) while a caption is on screen. The same needles and the same scan as Live.guard; a hit
     clears every pane the way trip_guard does. Prints one `<pane>:<class,class>` line per hit pane (classes only,
-    never the matched text). Exit 0 clean, 1 a hit, 2 the window could not be read."""
+    never the matched text). Exit 0 clean, 1 a hit (with those lines on stdout: the film requires them), 2 the
+    window or a pane could not be read (a timeout included)."""
     spec = load_leak_spec(leak_terms) if leak_terms else ([], [], [])
     homes, names = real_identity()
     needles = screen_needles([os.path.expanduser("~")] + homes, names, host_names(), spec[0], spec[2], spec[1])
@@ -4667,7 +4685,11 @@ def scan_watch_main(leak_terms=None, tmux_bin=None, socket_path=None):
         return 2
     found = []
     for pid, title in [(p[0], p[1] if len(p) > 1 else "") for p in panes]:
-        cap = run("capture-pane", "-p", "-J", "-t", pid)
+        try:
+            cap = run("capture-pane", "-p", "-J", "-t", pid)
+        except (subprocess.TimeoutExpired, OSError) as exc:  # a pane that cannot be read is not a clean pane
+            print("scan-watch: tmux did not answer for pane %s (%s)" % (pid, type(exc).__name__), file=sys.stderr)
+            return 2
         hits = screen_hits(cap.stdout if cap.returncode == 0 else "", needles)
         if hits:
             found.append("%s:%s" % (title or pid, ",".join(hits)))

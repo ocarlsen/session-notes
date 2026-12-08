@@ -46,7 +46,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { closeSync, existsSync, lstatSync, mkdtempSync, openSync, readFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { FINAL_CAPTION, guardSignals, makeEnder, makeUi, playFinish, playScene, REALDIRS, REALDIRS_SUB, statusRowOf, type IO, type Scene } from "./dance_film_flow.ts";
+import { FINAL_CAPTION, guardSignals, makeEnder, makeUi, parseScan, playFinish, playScene, REALDIRS, REALDIRS_SUB, statusRowOf, type IO, type Scene } from "./dance_film_flow.ts";
 
 // TourKit is a separate checkout (run.ts loads this film and sets TOURKIT_HOME), so there is no relative path to its
 // types from here; the film only uses TermTour's documented methods (core/terminal.ts).
@@ -161,8 +161,10 @@ const SCENES: Scene[] = [
     note: { match: /uninstall a user runs/, text: "One uninstall per agent, run for real." },
     says: [
       { side: "claude", at: /\$ sh install\.sh --uninstall --all/, text: "The first uninstall takes Claude Code's setup back out." },
+      // The count line of the FIRST uninstall: it shows while the second command is still held at its gate, so this
+      // caption never needs the second command line and its count on screen together (that output can fill the pane).
+      { side: "claude", at: /Removed \d+ of \d+ item/, text: "Each uninstall lists every item it removes, then counts them." },
       { side: "claude", at: /\$ sh install\.sh --uninstall --codex/, text: "The second takes the Codex setup out the same way." },
-      { side: "claude", at: /Removed \d+ of \d+ item/, after: /\$ sh install\.sh --uninstall --codex/, text: "Each uninstall lists every item it removes, then counts them." },
     ],
     caps: [{ text: "Links, hooks and memory files are checked against before." }],
     files: ["uninstall-claude.txt", "uninstall-codex.txt"] },
@@ -196,25 +198,17 @@ const rawIo: IO = {
   status, freeze: rawFreeze, sleep, until,
   logFilled: (name) => { const f = join(logs(), name); return existsSync(f) && readFileSync(f, "utf8").trim() !== ""; },
 };
-/** One pass of the screen guard over the dance's watch window (selftest_live.py --scan-watch): the hit lines
- *  (`<pane>:<classes>`), [] when clean. When the window cannot be read (the dance is ending) it says so once and
- *  reports clean: the runner's own guard is running again by then. */
-let scanSaid = false;
-const scan = (): Promise<string[]> => new Promise((resolve) => {
+/** One pass of the screen guard over the dance's watch window (selftest_live.py --scan-watch): the hit lines, [] when
+ *  clean; a crashed scanner or an unreadable window rejects (see parseScan in dance_film_flow.ts). */
+const scan = (): Promise<string[]> => new Promise((resolve, reject) => {
   const args = [join(REPO, "tests/live/selftest_live.py"), "--scan-watch"];
   if (existsSync(LEAK_TERMS)) args.push("--leak-terms", LEAK_TERMS);
   const p = spawn("python3", args, { cwd: REPO, stdio: ["ignore", "pipe", "pipe"] });
   let out = "", err = "";
   p.stdout!.on("data", (b) => { out += b; });
   p.stderr!.on("data", (b) => { err += b; });
-  p.on("error", () => resolve([]));
-  p.on("close", (code) => {
-    if (code === 1) resolve(out.split("\n").filter(Boolean));
-    else {
-      if (code !== 0 && !scanSaid) { scanSaid = true; console.log(`dance: the film's screen scan could not read the watch window (rc ${code}): ${err.trim().slice(0, 200)}`); }
-      resolve([]);
-    }
-  });
+  p.on("error", (e) => reject(new Error(`the film's screen scan could not start: ${e.message}`)));
+  p.on("close", (code) => { try { resolve(parseScan(code, out, err)); } catch (e) { reject(e); } });
 });
 const io: IO = {
   status, freeze, sleep, until, scan: CHECK ? undefined : scan,

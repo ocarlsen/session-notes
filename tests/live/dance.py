@@ -745,16 +745,19 @@ class Dance(sl.Live):
         gone = lambda: self.tmux("has-session", "-t", "=" + name).returncode != 0
         end = time.time() + timeout  # one deadline for the whole script, so the caller's message names the real bound
         left = lambda: max(0.0, end - time.time())
+        # wait_for never looks at its condition once the time is up: look once more, so a script that ended right
+        # at the bound is not reported as a timeout
+        until = lambda cond: self.wait_for(cond, left(), 0.25) or cond()
         for i in range(n):
             shown, go = os.path.join(rcdir, "%d.shown" % i), os.path.join(rcdir, "%d.go" % i)
-            if not self.wait_for(lambda: os.path.exists(shown) or os.path.exists(os.path.join(rcdir, "done")) or gone(), left(), 0.25):
+            if not until(lambda: os.path.exists(shown) or os.path.exists(os.path.join(rcdir, "done")) or gone()):
                 return False
             if not os.path.exists(shown):
                 break  # an earlier step failed: the script went straight to its end
             self.hold(GATE_HOLD)
             with open(go, "w"):
                 pass
-        if not self.wait_for(lambda: os.path.exists(os.path.join(rcdir, "done")) or gone(), left(), 0.25):
+        if not until(lambda: os.path.exists(os.path.join(rcdir, "done")) or gone()):
             return False
         self.hold(sl.RESULT_HOLD)
         with open(os.path.join(rcdir, "release"), "w"):
@@ -1590,6 +1593,20 @@ def offline_checks(check):
         d.stop_nudge()
         check("dance: stop_nudge kills the session once and is safe to repeat", len(stopped) == 1 and stopped[0][0] == "kill-session", str(stopped))
         d.tmux = saved_tmux
+        # R4: a deadline that has already passed still evaluates the condition once
+        rc_dir = tempfile.mkdtemp(prefix="sn-drive-", dir=d.root)
+        open(os.path.join(rc_dir, "done"), "w").close()
+        saved = (d.tmux, d.hold)
+        d.tmux = lambda *a, **k: subprocess.CompletedProcess(a, 1, "", "")  # has-session fails: the pane is gone
+        d.hold = lambda *a, **k: None
+        real_wait = d.wait_for
+        d.wait_for = lambda cond, timeout, step=1.5: None if timeout <= 0 else real_wait(cond, timeout, step)
+        d.nap = lambda secs: None
+        check("dance: drive_script reads a script that finished at the deadline as finished, not as a timeout",
+              d.drive_script("uni", rc_dir, 0, 0) is True)
+        del d.wait_for
+        d.tmux, d.hold = saved
+        del d.nap
         check("dance: realdirs is in Dance's own tables", "realdirs" in CHAPTERS and any(f == "realdirs" for f, _t, _s in FEATURES))
         d.record("mail", "both", PASS)
         d.record("realdirs", "both", PASS)

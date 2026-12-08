@@ -179,6 +179,17 @@ export function makeUi(t: any, real: boolean): UI {
   };
 }
 
+/** One pass of the screen guard over the dance's watch window (selftest_live.py --scan-watch): the hit lines
+ *  (`<pane>:<classes>`), [] when clean. Only exit 0 with no output is clean, and only exit 1 WITH hit lines is a hit.
+ *  Anything else (a Python traceback also exits 1, but prints no hit line; exit 2 is a window it could not read; a
+ *  spawn error) rejects, so the caption in progress fails the film loudly and a crashed scanner is never read as clean. */
+export const parseScan = (code: number | null, out: string, err: string): string[] => {
+  const lines = out.split("\n").filter(Boolean);
+  if (code === 0 && !lines.length) return [];
+  if (code === 1 && lines.length && lines.every((l) => /^[^\s:][^:]*:\S/.test(l))) return lines;
+  throw new Error(`the film's screen scan failed (rc ${code}), so the screen is not known to be clean: ${(err.trim() || out.trim()).slice(0, 200)}`);
+};
+
 /** Runs one caption (`fn`) with the screen guard scanning the watch screen once a second while it plays, and once more
  *  when it ends. The runner is stopped for a caption, so its own guard does not look then, while the two agents keep
  *  printing: this is the same scan, run by the film (`io.scan`; none in a test or in --check, then `fn` runs alone).
@@ -189,12 +200,15 @@ export async function withScan<T>(io: IO, fn: () => Promise<T>, everyMs = 1000):
   let trip!: (e: Error) => void;
   const hit = new Promise<never>((_, rej) => { trip = rej; });
   hit.catch(() => {});
-  const look = async () => {
-    const found = await io.scan!();
-    if (found.length && !over) trip(new Error(`screen guard: the watch screen showed ${found.join(", ")} while a caption was on screen; the panes were cleared`));
-    return found;
+  const started: Promise<string[]>[] = [];  // every scan, so one still running when the caption ends is still judged
+  const look = () => {
+    const p = io.scan!();
+    started.push(p);
+    p.then((found) => {
+      if (found.length && !over) trip(new Error(`screen guard: the watch screen showed ${found.join(", ")} while a caption was on screen; the panes were cleared`));
+    }, (e) => { if (!over) trip(e instanceof Error ? e : new Error(String(e))); });
   };
-  const timer = setInterval(() => { look().catch(() => {}); }, everyMs);
+  const timer = setInterval(look, everyMs);
   try {
     const run = fn();
     run.catch(() => {});
@@ -202,7 +216,11 @@ export async function withScan<T>(io: IO, fn: () => Promise<T>, everyMs = 1000):
     over = true;
     clearInterval(timer);
     const last = await io.scan!();
-    if (last.length) throw new Error(`screen guard: the watch screen showed ${last.join(", ")} at the end of a caption; the panes were cleared`);
+    // A scan that began during the caption may finish after it: the panes it found a hit in are already cleared,
+    // so the end scan reads clean. Its hit (or its crash) still fails the film.
+    const late = (await Promise.all(started)).flat();
+    const all = [...late, ...last];
+    if (all.length) throw new Error(`screen guard: the watch screen showed ${all.join(", ")} during or at the end of a caption; the panes were cleared`);
     return out;
   } finally {
     over = true;

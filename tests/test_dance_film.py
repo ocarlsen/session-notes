@@ -60,6 +60,13 @@ check("film: the film never kills the dance's tmux server (its agents socket is 
 
 check("film: the dance is started WITHOUT --no-hold-final (it must hold the table the film captions)",
       '"--scenario", "dance"]' in src and '"--no-hold-final"' not in src)
+uni = src[src.index('{ id: "uninstall"'):]
+rem = [ln for ln in uni.splitlines() if "Removed" in ln and "at:" in ln]
+cmd = [i for i, ln in enumerate(uni.splitlines()) if "uninstall --codex/" in ln and "at:" in ln]
+check("film: the uninstall count caption stands on its own line (no `after`, so it never needs the second command and its count on screen together)",
+      len(rem) == 1 and "after:" not in rem[0] and "optional" not in rem[0], str(rem))
+check("film: the count caption comes between the two command captions (the first uninstall's count shows while the second is held)",
+      len(cmd) == 1 and uni.index("Removed") < uni.index("uninstall --codex/") and uni.index("uninstall --all/") < uni.index("Removed"))
 check("film: scenes with a card have unique captions", len(caps) == len(set(caps)))
 
 check("film: the runner is spawned detached (its own process group)",
