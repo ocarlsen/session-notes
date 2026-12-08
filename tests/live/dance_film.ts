@@ -57,7 +57,7 @@ const CHECK = process.argv.includes("--check");
 const REPO = process.env.SESSION_NOTES_REPO ?? join(import.meta.dirname, "..", "..");
 const LEAK_TERMS = join(homedir(), ".config", "session-notes", "leak-terms.txt");
 
-const SCENES: Scene[] = [
+export const SCENES: Scene[] = [
   { id: "install", title: "Install once, both agents",
     sub: "One script sets up Claude Code, and one more sets up Codex.",
     script: { lead: 3, speed: 8 },

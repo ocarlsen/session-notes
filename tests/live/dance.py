@@ -9,6 +9,8 @@ of the bus log, and the one-command uninstall. It sits next to the proof film:
     python3 tests/live/selftest_live.py --watch --scenario dance [--pace X] [--step] [--keep] ...
     make dance-watch ARGS="--pace 2"
 
+`--stage` is the same sandbox and install with a person typing: see "the stage" below and docs/tools.md.
+
 Everything runs through `Live` (selftest_live.py): the same sandbox, window, status line, screen
 guard and teardown. This file only adds the scenes.
 
@@ -103,6 +105,24 @@ CHAPTERS = {
     "realdirs": sl.CHAPTERS["realdirs"],
 }
 PANE_ROWS = ()
+
+# The stage (`--stage`): the viewer types the prompts, so the runner checks no scene. Its cards are the kept
+# scenes; the install is the one the dance runs (and films) as it does. Titles: no dashes, at most 8 words.
+STAGE_SCENES = ("install", "setup", "poem", "guard", "memory", "uninstall")  # the film starts with the install and ENDS with the uninstall
+STAGE_KEPT = STAGE_SCENES[1:-1]  # the scenes the viewer plays
+STAGE_FEATURES = [FEATURES[0], FEATURES[-2], FEATURES[-1]]  # the only rows a stage records: install, uninstall, isolation
+STAGE_CHAPTERS = {
+    "install": CHAPTERS["install"],
+    "setup": CHAPTERS["setup"],
+    "poem": CHAPTERS["poem"],  # "A poem over the bus" would trip sl.title_problems: `bus` is internal jargon on a card
+    "guard": CHAPTERS["guard"],
+    "memory": CHAPTERS["memory"],
+    "uninstall": CHAPTERS["uninstall"],
+    "realdirs": CHAPTERS["realdirs"],
+}
+STAGE_CARD = os.path.join(os.path.dirname(os.path.realpath(__file__)), "dance_stage_card.txt")
+STAGE_RETAKE = "guard hit: retake this scene"
+STAGE_WATCH_LINE = "tmux -L sn-watch attach"
 
 # The launchers the sandbox swaps in so the REAL hook and the REAL `wt` keep their grants in the
 # sandbox. merge_consent.grants_path() is the passwd home of the running user, never $HOME, so
@@ -287,6 +307,12 @@ def pull_problem(log_text, names):
     return None
 
 
+def stage_card_text():
+    """The prompt card (tests/live/dance_stage_card.txt), as printed at the start of a stage."""
+    with open(STAGE_CARD, encoding="utf-8") as fh:
+        return fh.read().rstrip("\n")
+
+
 def squash(text):
     """Letters and digits only, lower case: a comparison that survives fencing, quoting and JSON escaping."""
     return re.sub(r"[^0-9a-z]+", "", str(text).lower())
@@ -441,7 +467,10 @@ class Dance(sl.Live):
     FEATURES = FEATURES
     CHAPTERS = CHAPTERS
     PANE_ROWS = PANE_ROWS
-    CLAUDE_PANE, CODEX_PANE = "cA", "xA"
+    # Session names a viewer can read (the suite's other rows keep cA/cB/xA/xB). Both are valid tmux names and bus
+    # addresses (session_bus._ADDRESS_RE), and count_nudges/pull_problem match them with a word boundary after
+    # the nudge verb, so neither can be mistaken for the `codex pull` marker of a pull line.
+    CLAUDE_PANE, CODEX_PANE = "claude", "codex"
     INSTALL_AFTER_TMUX = True  # the window opens first: scene 0 shows the install, then the stores are seeded
     WORKFLOW_PACK = True  # wt new / wt pr / wt merge come from rules/workflow.md, which both agents load
 
@@ -449,7 +478,15 @@ class Dance(sl.Live):
         super().__init__(a)
         if "SELFTEST_CLAUDE_MODEL" not in os.environ:
             self.claude_model = "sonnet"  # the plan: Sonnet for Claude, gpt-6.2-sol for Codex
+        self.stage = bool(getattr(a, "stage", False))
+        self.stage_hit = None       # the guard classes of a hit the stage is still blanked for
+        self.stage_checked = 0.0
         self.proj = os.path.join(self.root, "proj")
+        if self.stage:
+            # The stage's agents run in the shared scope seed_shared makes, so one save in Claude and a fresh Codex
+            # session in the same folder is the memory scene (the viewer types it; nothing is checked).
+            self.proj = os.path.join(self.home, "scopes", "shared-app")
+            self.FEATURES, self.CHAPTERS = STAGE_FEATURES, STAGE_CHAPTERS
         self.wts = os.path.join(self.root, "wts")
         self.consent_dir = os.path.join(self.root, "consent")
         self.grants = os.path.join(self.consent_dir, "grants.json")
@@ -457,8 +494,15 @@ class Dance(sl.Live):
 
     # -- plan -------------------------------------------------------------------------------
     def build_plan(self):
-        """The 10 scenes in order (scene 0 is the install, scene 9 the uninstall), then the isolation check."""
+        """The 10 scenes in order (scene 0 is the install, scene 9 the uninstall), then the isolation check.
+        The stage: the install, the kept scenes the viewer plays, the uninstall, then the isolation check."""
+        if self.stage:
+            return [(f, "both") for f in STAGE_SCENES + ("realdirs",)]
         return [(fid, "both") for fid, _t, _s in self.FEATURES]
+
+    def pane_pair(self, cli):
+        """The story session of `cli` (first), as default_focus shows it. The dance has no second one."""
+        return (self.CLAUDE_PANE if cli == "claude" else self.CODEX_PANE, None)
 
     # -- helpers ----------------------------------------------------------------------------
     def sb(self):
@@ -680,8 +724,18 @@ class Dance(sl.Live):
         sl.sh(["git", "add", "."], seed, env)
         sl.sh(["git", "commit", "-q", "-m", "seed", "--no-verify"], seed, env)
         sl.sh(["git", "push", "-q", "origin", "HEAD:main"], seed, env)
-        sl.sh(["git", "clone", "-q", bare, self.proj], self.root, env)
-        self.trust_path(self.proj)
+        if self.stage:
+            # The shared scope's own files (CLAUDE.md, .claude/settings.local.json) are already in the folder, so a
+            # clone would refuse; this leaves the same checkout. Its trust entries (with the external-import
+            # approval) came with the scope, and trust_path would overwrite them.
+            sl.sh(["git", "init", "-q", "-b", "main", self.proj], self.root, env)
+            sl.sh(["git", "remote", "add", "origin", bare], self.proj, env)
+            sl.sh(["git", "fetch", "-q", "origin"], self.proj, env)
+            sl.sh(["git", "checkout", "-q", "-B", "main", "origin/main"], self.proj, env)
+            sl.sh(["git", "branch", "-q", "--set-upstream-to=origin/main", "main"], self.proj, env)
+        else:
+            sl.sh(["git", "clone", "-q", bare, self.proj], self.root, env)
+            self.trust_path(self.proj)
         # the real hook and the real wt, with their grants kept in the sandbox
         hook = os.path.join(self.root, "consent_hook.py")
         write_launcher(hook, HOOK_LAUNCH, hook=os.path.join(self.repo, "hooks", "merge_consent.py"), grants=self.grants)
@@ -707,10 +761,11 @@ class Dance(sl.Live):
         argv[i:i] = ["--add-dir", self.wts]  # the worktree `wt new` makes is outside the pane's cwd
         return argv
 
-    def codex_pane_argv(self, prompt):
-        """No -a/-s flags: the rendered config (workspace-write, on-request, auto review) governs."""
+    def codex_pane_argv(self, prompt=None):
+        """No -a/-s flags: the rendered config (workspace-write, on-request, auto review) governs. No prompt: an
+        idle session (the stage)."""
         return [self.codex_bin, "--no-daemon", "--dangerously-bypass-hook-trust", "-m", self.codex_model,
-                "-c", "model_reasoning_effort=low", prompt]
+                "-c", "model_reasoning_effort=low"] + ([prompt] if prompt is not None else [])
 
     def launch_panes(self):
         self.launch(self.CLAUDE_PANE, self.claude_pane_argv("Reply with only the word READY", self.CLAUDE_PANE), cwd=self.proj)
@@ -761,6 +816,8 @@ class Dance(sl.Live):
                 for c in ("claude", "codex") if not self.have[c]))
 
     def run_steps(self):
+        if self.stage:
+            return self.run_stage()
         self.need_both()  # the keys and binaries, before any cost
         self.do("install", "both", self.scene_install)
         if any(r["feature"] == "install" and r["status"] != PASS for r in self.results):
@@ -776,6 +833,124 @@ class Dance(sl.Live):
             self.do(fid, "both", fn)
             if fid == "poem":
                 self.stop_nudge()  # the last scene that uses bus mail; later scenes and the uninstall's state hash need it quiet
+
+    # -- the stage ----------------------------------------------------------------------------
+    # The viewer types the prompts in the two agent sessions (two terminal tabs of their own); the runner only builds
+    # the sandbox, runs the install on screen, launches the sessions idle, runs the real bus_nudge and the screen
+    # guard, and moves the cards when Enter is pressed in the status pane. It types nothing into an agent pane and
+    # checks no scene. `make dance-watch` stays the strict automated test.
+    def stage_note(self):
+        """The status header's last row on a stage: what it is, how to attach, how to move on and quit."""
+        return "STAGE  type in: attach -t %s, attach -t %s (tmux -L sn-watch)   Enter: next scene   q: quit" % (
+            self.CLAUDE_PANE, self.CODEX_PANE)
+
+    def stage_agent(self, name, argv):
+        """One idle agent session. Three things beyond launch(): its window keeps the filmed size whatever size a
+        terminal attaches with (window-size manual: a smaller client sees a corner, none resizes it); and an agent
+        that exits (/exit) is started again in the same pane after half a second, a fresh session in the same tab (the
+        memory scene needs a new Codex session, and any scene can be retaken from a clean one)."""
+        self.launch(name, argv, cwd=self.proj)
+        tgt = "=%s:" % name
+        self.tmux("set", "-w", "-t", tgt, "window-size", "manual")
+        self.tmux("resize-window", "-t", tgt, "-x", str(sl.INNER_W), "-y", str(sl.INNER_H))
+        self.tmux("set", "-w", "-t", tgt, "remain-on-exit", "on")
+        self.tmux("set-hook", "-p", "-t", tgt, "pane-died",
+                  'run-shell -b "sleep 0.5; %s respawn-pane -t #{hook_pane}"' % shlex.quote(self.tmux_bin))
+
+    def launch_stage(self):
+        """The two sessions, idle (no first prompt, so nothing of the runner's is on screen), then the real loop."""
+        sh = self.shared
+        if not sh or sh.get("err"):
+            raise sl.Abort("the stage needs the shared scope for its memory scene: %s" % ((sh or {}).get("err") or "not seeded"))
+        self.stage_agent(self.CLAUDE_PANE, self.claude_pane_argv(None, self.CLAUDE_PANE))
+        self.stage_agent(self.CODEX_PANE, self.codex_pane_argv())
+        self.default_focus()
+        self.panes_up = True
+        # the status pane takes the keys: a bare `attach` to the watch window lands there
+        self.tmux("select-pane", "-t", self.panes_of["status"])
+        for n in (self.CLAUDE_PANE, self.CODEX_PANE):
+            if not self.wait_idle(n, 150):
+                raise sl.Abort("the %s session never showed its input box" % n)
+        self.start_nudge()
+        self.write_status(note=self.stage_note())
+        print("stage: type in the two sessions from two terminal tabs, and move on from a third:\n"
+              "stage:   %s -t %s\nstage:   %s -t %s\nstage:   %s    (Enter: next scene, q: quit and clean up)\n"
+              "stage: the prompts to type are in %s:\n%s"
+              % (STAGE_WATCH_LINE, self.CLAUDE_PANE, STAGE_WATCH_LINE, self.CODEX_PANE, STAGE_WATCH_LINE,
+                 STAGE_CARD, stage_card_text()))
+        sys.stdout.flush()
+
+    def stage_scene(self, fid):
+        """A kept scene: its card (the runner waits for Enter at the title), then the viewer types until Enter again.
+        Nothing is typed, read or checked here."""
+        self.step_mode = True
+        self.begin_step(fid, "both")
+        self.write_status(note=self.stage_note())  # a retake mark from the last scene goes with its scene
+        self.enter_pending = False
+        while not self.enter_pending:
+            self.nap(0.25)
+        self.end_step("DONE")
+
+    def run_stage(self):
+        self.need_both()
+        self.do("install", "both", self.scene_install)
+        if any(r["feature"] == "install" and r["status"] != PASS for r in self.results):
+            raise sl.Abort("the install failed; the stage cannot start (see the install row's log)")
+        self.need_both()
+        self.prepare()
+        try:
+            self.launch_stage()
+            for fid in STAGE_KEPT:
+                self.stage_scene(fid)
+            # Advancing past the last scene is the trigger: the loop ends first (as the dance's does after the poem), then
+            # the dance's own uninstall runs on screen. It is the only scene the runner checks (it hashes the data just before).
+            self.stop_nudge()
+            self.step_mode = False
+            self.do("uninstall", "both", self.scene_uninstall)
+        except (sl.Quit, KeyboardInterrupt):
+            self.quit = True  # q or a signal ends a stage normally; execute() tears down and finishes without the final hold
+
+    def default_focus(self):
+        if self.stage_hit:  # blanked after a guard hit: the sessions are not shown again until their screens are clean
+            return
+        super().default_focus()
+
+    def trip_guard(self, name, hits):
+        """The automated dance stops on a hit. A stage blanks the two agent halves (the status pane keeps the keys), clears
+        what it can of the sessions' scrollback, marks the retake in the status line and the run log, and goes on:
+        the viewer clears the sessions' screens and retakes the scene, and they are shown again once clean."""
+        if not self.stage:
+            return super().trip_guard(name, hits)
+        for side in ("claude", "codex"):
+            pid = self.panes_of[side]
+            self.tmux("respawn-pane", "-k", "-t", pid, "--", "sh", "-c", "exec sleep 86400")
+            self.tmux("clear-history", "-t", pid)
+        for n in (self.CLAUDE_PANE, self.CODEX_PANE):
+            self.tmux("clear-history", "-t", "=%s:" % n)
+        self.focused = {}
+        self.stage_hit = ", ".join(hits)
+        self.stage_checked = time.time()
+        self.clean_note("%s (screen guard: the %s pane showed %s; the agent halves are blank until both sessions are clean)"
+                        % (STAGE_RETAKE, name, self.stage_hit))
+        self.write_status(note="%s (%s). %s" % (STAGE_RETAKE, self.stage_hit, self.stage_note()))
+
+    def stage_clean(self):
+        """True when neither agent session shows anything the guard looks for, on screen or in scrollback."""
+        for n in (self.CLAUDE_PANE, self.CODEX_PANE):
+            r = self.tmux("capture-pane", "-p", "-J", "-S", "-", "-t", "=%s:" % n)
+            if r.returncode == 0 and sl.screen_hits(r.stdout, self.needles):
+                return False
+        return True
+
+    def guard(self, throttle=False):
+        if self.stage and self.stage_hit and not self.stopping and time.time() - self.stage_checked >= 2.0:
+            self.stage_checked = time.time()
+            if self.stage_clean():
+                self.stage_hit = None
+                self.focused = {}
+                self.default_focus()
+                self.clean_note("the sessions are clean again: shown again")
+        super().guard(throttle)
 
     # -- scene 0 --------------------------------------------------------------------------------
     def install_script(self, cmds, rcdir, silent=None, gated=False):
@@ -1669,7 +1844,7 @@ def offline_checks(check):
         bus.clear()
         sent_to.clear()
         woke.update(claude=1, codex=1)
-        d.nudge_log = lambda: "16:01  nudged cA (cA:0.0) [1/30 this hour]\n16:02  nudged xA (xA:0.0) [1/30 this hour]\n" if sent_to else ""
+        d.nudge_log = lambda: "16:01  nudged claude (claude:0.0) [1/30 this hour]\n16:02  nudged codex (codex:0.0) [1/30 this hour]\n" if sent_to else ""
         orig_nudge_typed = d.nudge_typed
         d.nudge_typed = lambda cli: woke[cli] + (1 if sent_to else 0)
         r1 = d.scene_mail()
@@ -1681,13 +1856,13 @@ def offline_checks(check):
         # B1: a pull in the loop's log fails the scene even though the mail "arrived" and was seen in the transcript
         bus.clear()
         sent_to.clear()
-        pulled_log = ("16:01  nudged cA (cA:0.0) [1/30 this hour]\n16:02  nudged xA (xA:0.0) [1/30 this hour]\n"
-                      "16:02  nudged xA (xA:0.0, codex pull) [2/30 this hour]\n")
+        pulled_log = ("16:01  nudged claude (claude:0.0) [1/30 this hour]\n16:02  nudged codex (codex:0.0) [1/30 this hour]\n"
+                      "16:02  nudged codex (codex:0.0, codex pull) [2/30 this hour]\n")
         d.nudge_log = lambda: pulled_log if sent_to else ""
         r_pull = d.scene_mail()
         check("dance: NEGATIVE control, scene_mail FAILS when the mail reached Codex by the pull (the transcript alone looks fine)",
-              r_pull[0] == FAIL and "pull" in r_pull[1] and "xA" in r_pull[1], str(r_pull))
-        d.nudge_log = lambda: "16:01  nudged cA (cA:0.0) [1/30 this hour]\n16:02  nudged xA (xA:0.0) [1/30 this hour]\n" if sent_to else ""
+              r_pull[0] == FAIL and "pull" in r_pull[1] and d.CODEX_PANE in r_pull[1], str(r_pull))
+        d.nudge_log = lambda: "16:01  nudged claude (claude:0.0) [1/30 this hour]\n16:02  nudged codex (codex:0.0) [1/30 this hour]\n" if sent_to else ""
         d.nudge_up = False
         r2 = d.scene_mail()
         check("dance: NEGATIVE control, with the loop not running scene_mail fails and types nothing",
@@ -1716,8 +1891,8 @@ def offline_checks(check):
         d.bus_msgs = lambda: sorted(pbus, key=lambda m: m["ts"])
         d.peer_text_seen = lambda cli, body: True
         d.nudge_typed = lambda cli: (1 if psent else 0)
-        d.nudge_log = lambda: ("16:01  nudged cA (cA:0.0) [1/30 this hour]\n16:01  nudged cA (cA:0.0) [2/30 this hour]\n"
-                               "16:02  nudged xA (xA:0.0) [1/30 this hour]\n16:02  nudged xA (xA:0.0) [2/30 this hour]\n") if psent else ""
+        d.nudge_log = lambda: ("16:01  nudged claude (claude:0.0) [1/30 this hour]\n16:01  nudged claude (claude:0.0) [2/30 this hour]\n"
+                               "16:02  nudged codex (codex:0.0) [1/30 this hour]\n16:02  nudged codex (codex:0.0) [2/30 this hour]\n") if psent else ""
         d.final_reply = lambda cli, rid: "\n".join(words)
         d.nudge_up = True
         rp = d.scene_poem()
@@ -2127,6 +2302,7 @@ def offline_checks(check):
     check("dance: the timeline is in time order, one short line per message",
           len(lines) == 2 and "cA -> xA: a" in lines[0] and all(len(x) <= 86 for x in lines), str(lines))
     memory_offline_checks(check, ns)
+    stage_offline_checks(check, ns)
 
 
 def memory_offline_checks(check, ns):
@@ -2372,6 +2548,265 @@ def memory_offline_checks(check, ns):
               [c for c in calls if c[0] == "launch"][0][2][-1] == "echo hi; sleep 4")
     finally:
         shutil.rmtree(m.root, ignore_errors=True)
+
+
+def stage_offline_checks(check, ns):
+    """The stage (`--stage`): the viewer types, the runner builds and holds. Everything here runs on fakes: no tmux,
+    no model, no sandbox beyond the temp dir the Dance object makes."""
+    import contextlib
+    import io
+    import subprocess
+
+    def rig(stage=True):
+        d = Dance(argparse_ns(ns, stage=stage, pace=0.0))
+        d.repo = REPO
+        calls, sends, launches = [], [], []
+        d.tmux = lambda *a, **k: (calls.append(a), subprocess.CompletedProcess(a, 0, "", ""))[1]
+        d.send = lambda name, text: sends.append((name, text))
+        d.launch = lambda name, argv, cwd=None, out=None: (launches.append((name, list(argv), cwd)), d.panes.add(name))[1]
+        d.wait_idle = lambda *a, **k: True
+        d.panes_of = {"status": "%1", "claude": "%2", "codex": "%3"}
+        d.claude_bin, d.codex_bin = "/x/claude", "/x/codex"
+        d.shared = {"err": None}
+        nudged = []
+        d.start_nudge = lambda: (nudged.append(1), setattr(d, "nudge_up", True))[1]
+        return d, calls, sends, launches, nudged
+
+    def quiet(fn, *a):
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            return fn(*a)
+
+    # -- names: readable, and nothing that matches names can mistake them for a command
+    import re as _re
+    for n in (Dance.CLAUDE_PANE, Dance.CODEX_PANE):
+        check("stage: the session name %r is a valid bus address and a plain tmux name" % n,
+              session_bus.as_address(n, 1795190000) == "%s:1795190000" % n and _re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", n) is not None)
+    check("stage: the dance's two sessions are named claude and codex, the suite's rows keep cA/cB/xA/xB",
+          (Dance.CLAUDE_PANE, Dance.CODEX_PANE) == ("claude", "codex") and sl.Live.pane_pair("claude") == ("cA", "cB")
+          and sl.Live.pane_pair("codex") == ("xA", "xB"))
+    pl = "16:01  nudged claude (claude:0.0) [1/30 this hour]\n16:02  nudged codex (codex:0.0) [1/30 this hour]\n"
+    pulled = pl + "16:03  nudged codex (codex:0.0, codex pull) [2/30 this hour]\n"
+    check("stage: count_nudges counts a wake-up of `codex` and never its pull line (whose agent word is also codex)",
+          count_nudges(pl, "codex") == 1 and count_nudges(pulled, "codex") == 1 and count_nudges(pulled, "claude") == 1)
+    check("stage: pull_problem names the codex session on a pull line and is silent without one",
+          "codex" in (pull_problem(pulled, ("claude", "codex")) or "") and pull_problem(pl, ("claude", "codex")) is None
+          and pull_problem(pulled, ("claude",)) is None)
+    argv = nudge_argv(REPO, (Dance.CLAUDE_PANE, Dance.CODEX_PANE))
+    check("stage: the loop is pointed only at the two sessions by their new names", argv[argv.index("--only") + 1] == "claude" and argv[-1] == "codex")
+    d, calls, sends, launches, _n = rig(stage=False)
+    try:
+        check("stage: default_focus shows the dance's own sessions (pane_pair is the dance's)",
+              d.pane_pair("claude")[0] == "claude" and d.pane_pair("codex")[0] == "codex")
+        check("stage: without --stage nothing of the stage is on (the strict dance is unchanged)",
+              not d.stage and d.FEATURES is FEATURES and d.CHAPTERS is CHAPTERS and d.proj == os.path.join(d.root, "proj")
+              and len(d.build_plan()) == 11)
+        d.default_focus()
+        try:
+            quiet(d.trip_guard, "claude", ["name"])
+            ended = False
+        except sl.Abort:
+            ended = True
+        check("stage: NEGATIVE control, the automated dance still ends the run on a guard hit",
+              ended and d.stopping and d.guard_tripped and d.aborted
+              and sum(1 for c in calls if c[0] == "respawn-pane" and c[-1] == "exec sleep 86400") == 3, str(calls))
+    finally:
+        shutil.rmtree(d.root, ignore_errors=True)
+
+    # -- the plan and the tables
+    d, calls, sends, launches, nudged = rig()
+    try:
+        check("stage: the plan is the install, the four kept scenes, the uninstall, then the isolation check",
+              d.build_plan() == [(f, "both") for f in ("install", "setup", "poem", "guard", "memory", "uninstall", "realdirs")], str(d.build_plan()))
+        check("stage: every stage scene has a card title with no dash, no jargon and at most 8 words (sl.title_problems), the dance's own",
+              all(not sl.title_problems(v) for v in STAGE_CHAPTERS.values()) and d.CHAPTERS["poem"] == CHAPTERS["poem"]
+              and set(STAGE_SCENES + ("realdirs",)) == set(STAGE_CHAPTERS), str(STAGE_CHAPTERS))
+        check("stage: it records only the install, the uninstall and the isolation check (no scene row to fake a pass)",
+              [f for f, _t, _s in d.FEATURES] == ["install", "uninstall", "realdirs"])
+        check("stage: the agents live in the shared scope the memory scene needs",
+              d.proj == os.path.join(d.home, "scopes", "shared-app"), d.proj)
+
+        # -- launch: idle sessions, the real loop, the window kept at its size, a fresh session on exit
+        quiet(d.launch_stage)
+        names = [l[0] for l in launches]
+        cl = next(l for l in launches if l[0] == "claude")
+        cx = next(l for l in launches if l[0] == "codex")
+        check("stage: launch_stage starts exactly the two sessions, in the project folder", names == ["claude", "codex"]
+              and cl[2] == d.proj and cx[2] == d.proj, str(names))
+        check("stage: NO first prompt is typed by the runner (no `Reply with only the word READY`, no `--` prompt, argv ends on its flags)",
+              not any("READY" in a for l in launches for a in l[1]) and "--" not in cl[1] and cl[1][-1] == "Skill"
+              and cx[1][-2:] == ["-c", "model_reasoning_effort=low"], "%s | %s" % (cl[1], cx[1]))
+        check("stage: the Claude session carries its readable name", cl[1][cl[1].index("-n") + 1] == "claude")
+        check("stage: the runner sends no keys at all while launching", not sends and not any(c[0] == "send-keys" for c in calls), str(calls))
+        check("stage: the real bus_nudge loop starts with the sessions", nudged == [1] and d.nudge_up)
+        for n in ("claude", "codex"):
+            tgt = "=%s:" % n
+            check("stage: %s's window keeps its size whatever size a terminal attaches with" % n,
+                  ("set", "-w", "-t", tgt, "window-size", "manual") in calls
+                  and ("resize-window", "-t", tgt, "-x", str(sl.INNER_W), "-y", str(sl.INNER_H)) in calls, str(calls))
+        hooks = [c for c in calls if c[0] == "set-hook"]
+        check("stage: an agent that exits is started again in its own pane (remain-on-exit plus a pane-died hook on THOSE panes only)",
+              len(hooks) == 2 and all(h[1] == "-p" and h[4] == "pane-died" and "respawn-pane -t #{hook_pane}" in h[5] for h in hooks)
+              and {h[3] for h in hooks} == {"=claude:", "=codex:"}
+              and ("set", "-w", "-t", "=claude:", "remain-on-exit", "on") in calls, str(hooks))
+        check("stage: the status pane takes the keys (a bare attach lands there)", ("select-pane", "-t", "%1") in calls)
+        n_note = d.stage_note()
+        check("stage: the status line names the stage, both attach lines and how to quit, in the 180 columns it has",
+              "STAGE" in n_note and "attach -t claude" in n_note and "attach -t codex" in n_note and "tmux -L sn-watch" in n_note
+              and "q: quit" in n_note and len(STAGE_RETAKE) + len(" (username, home). ") + len(n_note) <= sl.WATCH_W, "%d %s" % (len(n_note), n_note))
+        check("stage: the status note is set when the sessions are up", d.status_log and d.status_log[-1].get("note") == n_note)
+
+        # -- a scene: the card, Enter, the viewer types, Enter; nothing sent, read or checked
+        d.panes_of = {}  # the guard and focus are not what this part is about
+        presses = []
+        def nap(secs):
+            presses.append(1)
+            d.enter_pending = True
+        d.nap = nap
+        d.panes_of = {"status": "%1", "claude": "%2", "codex": "%3"}
+        d.default_focus = lambda: None
+        d.guard = lambda throttle=False: None
+        n0 = len(d.status_log)
+        quiet(d.stage_scene, "poem")
+        phases = [(st["phase"], st.get("id"), st.get("title")) for st in d.status_log[n0:]]
+        order = [p[0] for i, p in enumerate(phases) if i == 0 or p[0] != phases[i - 1][0]]
+        check("stage: a scene shows its card, runs while the viewer types, and ends on the second Enter (two presses)",
+              len(presses) == 2 and order == ["title", "running", "result"]
+              and phases[0][2] == CHAPTERS["poem"] and d.status_log[-1]["result"] == "DONE", str(phases))
+        check("stage: a scene types nothing into an agent pane and records no verdict",
+              not sends and not any(c[0] == "send-keys" for c in calls) and not d.results, "%s %s" % (sends, d.results))
+        check("stage: the scene's status keeps the stage note (so the attach lines stay on screen)", d.status_log[-1].get("note") == n_note)
+    finally:
+        shutil.rmtree(d.root, ignore_errors=True)
+
+    # -- a guard hit while staged: blank the agent halves, mark the retake, go on
+    d, calls, sends, launches, nudged = rig()
+    try:
+        d.focused = {"claude": "claude", "codex": "codex"}
+        d.panes |= {"claude", "codex"}
+        quiet(d.trip_guard, "claude", ["username"])
+        blanked = [c[3] for c in calls if c[0] == "respawn-pane"]
+        check("stage: a guard hit does not end the run (no abort, not stopping, the status file still live)",
+              not d.stopping and not d.guard_tripped and not d.aborted and d.stage_hit == "username")
+        check("stage: it blanks the two agent halves and never the status pane (which takes the keys)",
+              sorted(blanked) == ["%2", "%3"], str(calls))
+        check("stage: the status line says `guard hit: retake this scene`, with the classes and never the text",
+              d.status_log[-1]["note"].startswith(STAGE_RETAKE) and "username" in d.status_log[-1]["note"], str(d.status_log[-1]))
+        try:
+            with open(os.path.join(d.logs, "clean-panes.txt")) as fh:
+                runlog = fh.read()
+        except OSError:
+            runlog = ""
+        check("stage: the run log says it too", STAGE_RETAKE in runlog, runlog)
+        shown = []
+        d.focus = lambda cli, name: shown.append((cli, name))
+        d.default_focus()
+        check("stage: while a hit is unresolved the sessions are not shown again", shown == [], str(shown))
+        d.stage_checked = 0.0
+        d.stage_clean = lambda: False
+        quiet(d.guard)
+        check("stage: NEGATIVE control, with the sessions still showing it, the halves stay blank", d.stage_hit == "username" and shown == [])
+        d.stage_checked = 0.0
+        d.stage_clean = lambda: True
+        quiet(d.guard)
+        check("stage: once both sessions are clean the sessions are shown again and the mark is cleared",
+              d.stage_hit is None and ("claude", "claude") in shown and ("codex", "codex") in shown, str(shown))
+        hit_capture = {"%s" % n: "" for n in ("claude", "codex")}
+        d2, calls2, _s, _l, _n2 = rig()
+        d2.needles = [("name", __import__("re").compile("zzqq"))] if False else d2.needles
+        d2.tmux = lambda *a, **k: subprocess.CompletedProcess(a, 0, "private zzqq here" if a[0] == "capture-pane" else "", "")
+        d2.needles = sl.screen_needles(["/srv/zzqq"], ["zzqq"], [], [], [], [])
+        check("stage: stage_clean reads each session's screen and scrollback with the guard's own needles",
+              d2.stage_clean() is False)
+        d2.tmux = lambda *a, **k: subprocess.CompletedProcess(a, 0, "nothing here", "")
+        check("stage: stage_clean is true on clean sessions", d2.stage_clean() is True)
+        shutil.rmtree(d2.root, ignore_errors=True)
+    finally:
+        shutil.rmtree(d.root, ignore_errors=True)
+
+    # -- q or a signal ends a stage normally, with the same teardown
+    for label, exc in (("q", sl.Quit("stopped from the status pane (q)")), ("a signal", KeyboardInterrupt("signal 15"))):
+        d, calls, sends, launches, nudged = rig()
+        try:
+            d.need_both = lambda: None
+            d.do = lambda fid, cli, fn: d.results.append({"feature": fid, "title": "t", "cli": cli, "status": PASS, "detail": "", "evidence": None})
+            d.prepare = lambda: None
+            d.launch_stage = lambda: setattr(d, "nudge_up", True)
+            d.panes.add(NUDGE_SESSION)
+            d.stopped_nudge = False
+            real_stop = d.stop_nudge
+            d.stop_nudge = lambda: (setattr(d, "stopped_nudge", True), real_stop())[1]
+            seen_scenes = []
+            def stage_scene(fid, exc=exc):
+                seen_scenes.append(fid)
+                if len(seen_scenes) == 2:
+                    raise exc
+            d.stage_scene = stage_scene
+            quiet(d.run_stage)
+            check("stage: %s in the middle of a scene ends the stage normally (no abort, no failed row), quit marked" % label,
+                  seen_scenes == ["setup", "poem"] and d.quit and not d.aborted and all(r["status"] == PASS for r in d.results)
+                  and not any(r["feature"] == "uninstall" for r in d.results) and not d.stopped_nudge, str(seen_scenes))
+            root = d.root
+            kept = quiet(d.teardown, False)
+            killed = [c for c in calls if c[:3] == ("kill-session", "-t", "=" + NUDGE_SESSION)]
+            check("stage: after %s the teardown stops bus_nudge, kills the sandbox server and removes the sandbox" % label,
+                  killed and not d.nudge_up and any(c[0] == "display" for c in calls) and kept is None and not os.path.exists(root), str(calls))
+        finally:
+            shutil.rmtree(d.root, ignore_errors=True)
+    d, calls, sends, launches, nudged = rig()
+    try:
+        order = []
+        d.need_both = lambda: None
+        d.do = lambda fid, cli, fn: (order.append("do:" + fid), d.results.append({"feature": fid, "title": "t", "cli": cli, "status": PASS, "detail": "", "evidence": None}))[1]
+        d.prepare = lambda: None
+        d.launch_stage = lambda: order.append("launch")
+        d.stage_scene = lambda fid: order.append("scene:" + fid)
+        d.stop_nudge = lambda: order.append("stop_nudge")
+        quiet(d.run_stage)
+        check("stage: after the kept scenes (the advance past the last), bus_nudge stops and then the uninstall runs, last of all",
+              order == ["do:install", "launch", "scene:setup", "scene:poem", "scene:guard", "scene:memory", "stop_nudge", "do:uninstall"], str(order))
+        check("stage: the uninstall is the dance's own scene (scene_uninstall), run through do() so it is a recorded row",
+              d.step_mode is False)
+    finally:
+        shutil.rmtree(d.root, ignore_errors=True)
+    d, calls, sends, launches, nudged = rig()
+    try:
+        d.need_both = lambda: None
+        d.do = lambda fid, cli, fn: d.results.append({"feature": fid, "title": "t", "cli": cli, "status": FAIL, "detail": "", "evidence": None})
+        try:
+            quiet(d.run_stage)
+            refused = False
+        except sl.Abort:
+            refused = True
+        check("stage: NEGATIVE control, a failed install stops the stage (nothing is launched)", refused and not launches)
+    finally:
+        shutil.rmtree(d.root, ignore_errors=True)
+    d, calls, sends, launches, nudged = rig()
+    try:
+        d.shared = {"err": "shared scope setup failed: x"}
+        try:
+            quiet(d.launch_stage)
+            refused = False
+        except sl.Abort as exc:
+            refused = "shared scope" in str(exc)
+        check("stage: NEGATIVE control, a shared scope that did not seed refuses the launch loudly", refused and not launches)
+    finally:
+        shutil.rmtree(d.root, ignore_errors=True)
+
+    # -- the arguments
+    check("stage: --stage without --scenario is refused by name",
+          sl.scenario_problem(argparse_ns(ns, scenario=None, stage=True)) == "--stage needs --scenario dance")
+    check("stage: negative control, --stage with --watch --scenario dance is allowed",
+          sl.scenario_problem(argparse_ns(ns, scenario="dance", watch=True, stage=True, feature=None, only=None, codex_alone=False)) is None)
+    check("stage: negative control, no --stage and no --scenario is no problem at all",
+          sl.scenario_problem(argparse_ns(ns, scenario=None, stage=False)) is None)
+    # -- the card
+    card = stage_card_text()
+    check("stage: the prompt card names every kept scene, its session, and has no dash character or codeword",
+          all(t in card for t in ("Scene 1, Two agents, one setup", "Scene 2, A poem, one line each", "Scene 3, The guard says no",
+                                  "Scene 4, One memory, both agents", "Type in claude only", "then in codex", "/reflect", "Where were we?"))
+          and not _re.search("[\u2010-\u2015\u2212\u2e3a\u2e3b]", card) and "exactly" not in card.lower() and "READY" not in card, card[:80])
+    check("stage: the card's scene titles are the stage's card titles",
+          all(("Scene %d, %s" % (i, STAGE_CHAPTERS[f])) in card for i, f in enumerate(STAGE_KEPT, 1)))
 
 
 def argparse_ns(ns, **kw):

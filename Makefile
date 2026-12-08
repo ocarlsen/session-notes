@@ -1,4 +1,4 @@
-.PHONY: test leak check hooks drift selftest-live selftest-watch dance-watch
+.PHONY: test leak check hooks drift selftest-live selftest-watch dance-watch dance-stage
 
 # Everything CI runs, plus the private-term leak scan.
 check: test leak
@@ -31,3 +31,7 @@ selftest-watch:
 # The story film: a Claude and a Codex session work together (docs/tools.md, Dance scenario).
 dance-watch:
 	python3 tests/live/selftest_live.py --watch --scenario dance $(ARGS)
+
+# The same sandbox and install, with a person typing the prompts for the film (docs/tools.md, Dance stage).
+dance-stage:
+	python3 tests/live/selftest_live.py --watch --scenario dance --stage $(ARGS)

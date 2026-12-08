@@ -321,6 +321,42 @@ export async function playFinish(io: IO, ui: UI) {
   await withScan(io, () => ui.pin(FINAL_CAPTION, { id: "done", title: "Finished", sub: "", caps: [] }, [/pass\s+\d+\s+fail\s+0/], undefined, "status"));
 }
 
+/** A card of the stage film: a kept scene the viewer plays (tests/live/dance_stage_film.ts). */
+export type StageCard = { id: string; title: string; sub: string };
+
+/** One stage scene: its card when the runner shows the scene's title (the runner is stopped while the card plays, so a
+ *  key pressed early waits in the FIFO), then the live window while the viewer types, until the runner ends the scene
+ *  (the second Enter). Nothing here reads a model's answer or a prompt: the viewer's own typing is on screen as it is.
+ *  `wait` plays the wait for the title (sessions booting, a scene being retaken) through a wrapper such as a fast span. */
+export async function playStageScene(io: IO, ui: UI, sc: StageCard, wait: <T>(fn: () => Promise<T>) => Promise<T> = (fn) => fn()) {
+  const here = () => { const s = io.status(); return !!s && s.id === sc.id ? s : null; };
+  const reached = await wait(() => io.until(() => !!here() && here().phase === "title", 3600000, 150));
+  ui.must(reached, `${sc.id}: the stage never showed its card`);
+  io.freeze(true);
+  ui.must(io.status()?.title === sc.title, `${sc.id}: the stage's chapter title is "${io.status()?.title}", not "${sc.title}"`);
+  await ui.chapter(sc.title, sc.sub);
+  await ui.showPanes();
+  io.freeze(false);
+  ui.must(await io.until(() => !!here() && here().phase === "result", 7200000, 200), `${sc.id}: the scene never ended (no second Enter?)`);
+}
+
+/** After the last stage scene: the isolation card, then the final table (the runner holds it until q or the film's
+ *  SIGTERM). No caption says "every scene passed": a stage checks no scene. */
+export async function playStageEnd(io: IO, ui: UI) {
+  await io.until(() => { const s = io.status(); return !!s && (s.id === "realdirs" || s.phase === "done"); }, 300000);
+  io.freeze(true);
+  if (io.status()?.id === "realdirs") {
+    await ui.chapter(REALDIRS, REALDIRS_SUB);
+    await ui.showPanes();
+  }
+  io.freeze(false);
+  ui.must(await io.until(() => io.status()?.phase === "done", 300000), "the stage never reached its final table");
+  await io.sleep(600);  // the table is zoomed just after the status is written
+  const s = io.status();
+  ui.must(s && s.fail === 0, `the stage finished with ${s?.fail} failed rows (the install or the isolation check)`);
+  await ui.showPanes();
+}
+
 /** The end of the run, whatever state the dance is in: continue it (a stopped process ignores SIGTERM), ask it to
  *  quit (SIGTERM, which the runner turns into its own teardown: the sn-watch link, the sandbox, the tmux server),
  *  and wait. At the held final table that is a clean quit (exit 0) or, with failed scenes, exit 1; anywhere else it
