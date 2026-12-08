@@ -134,17 +134,23 @@ check("the table is reached, and nothing says a scene passed", final && st.phase
 
 // ---- the idle rule: the agents' still time is sped up and badged, the viewer's still time is cut, whatever moves stays 1x
 {
-  const rule: IdleRule = { stillMs: 120, fastSpeed: 6, pollMs: 10 };
+  const rule: IdleRule = { stillMs: 120, fastSpeed: 6, pollMs: 10, maxAgeMs: 300, sceneMs: 4000 };
   type Span = { kind: "fast" | "cut"; speed?: number; from: number; to: number };
   let spans: Span[] = [], t0 = Date.now();
   let screen = "claude idle | codex idle", status: any = { id: "poem", phase: "running" }, over = false;
   const now = () => Date.now() - t0;
-  const io4: IO = { ...io, status: () => status, until: async (ok, ms, every = 10) => { const end = Date.now() + ms; while (!ok()) { if (Date.now() > end) return false; await sleep(every); } return true; } };
+  /** The real runner stamps every reading (`agents_busy_at`, seconds): a status without its own stamp is read as fresh now. */
+  const io4: IO = { ...io, status: () => ({ agents_busy_at: Date.now() / 1000, ...status }), until: async (ok, ms, every = 10) => { const end = Date.now() + ms; while (!ok()) { if (Date.now() > end) return false; await sleep(every); } return true; } };
   const record = (kind: "fast" | "cut", speed?: number) => async <T>(fn: () => Promise<T>) => { const from = now(); try { return await fn(); } finally { spans.push({ kind, speed, from, to: now() }); } };
   const ui4: UI = { ...ui, screen: () => screen, fast: (speed, fn) => record("fast", speed)(fn), cut: (fn) => record("cut")(fn) };
   const reset = () => { spans = []; t0 = Date.now(); screen = "claude idle | codex idle"; status = { id: "poem", phase: "running" }; over = false; };
   /** Runs watchLive while `script` drives the screen and the status; returns once both are done. */
-  const play = async (script: () => Promise<void>) => { reset(); const w = watchLive(io4, ui4, () => over, rule, 5000); await script(); over = true; return w; };
+  const play = async (script: () => Promise<void>) => {
+    reset(); const w = watchLive(io4, ui4, () => over, rule); await script(); over = true;
+    // a window must end within a few polls of the scene's result: never wait out the scene's own timeout
+    if (await Promise.race([w, sleep(600).then(() => "hung")]) === "hung") { check("watchLive returns within a few polls of the scene's end", false, JSON.stringify(spans)); process.exit(1); }
+    return w;
+  };
   const d = (t: number) => t.toFixed(0);
 
   // stillSig: what moves on its own is not a change; typing and answers are
@@ -185,6 +191,23 @@ check("the table is reached, and nothing says a scene passed", final && st.phase
   await play(async () => { status.agents_busy = true; await sleep(400); status.agents_busy = false; await sleep(300); screen = "typing"; await sleep(60); });
   check("and a stretch that goes idle mid-way is a fast span, then a cut", spans.length === 2 && spans[0]!.kind === "fast" && spans[1]!.kind === "cut", JSON.stringify(spans));
 
+  // a reading the runner stopped refreshing is never cut on: a paused runner, a stale stamp, no stamp at all
+  await play(async () => { status.agents_busy = false; status.paused = true; await sleep(400); screen = "typing"; await sleep(60); });
+  check("NEGATIVE: a paused runner's last word (false) is never a cut; the stretch is sped up and badged",
+    spans.length === 1 && spans[0]!.kind === "fast", JSON.stringify(spans));
+  await play(async () => { status.agents_busy = false; status.agents_busy_at = Date.now() / 1000 - 60; await sleep(400); screen = "typing"; await sleep(60); });
+  check("NEGATIVE: a reading a minute old is never a cut", spans.length === 1 && spans[0]!.kind === "fast", JSON.stringify(spans));
+  await play(async () => { status.agents_busy = false; await sleep(300); status.agents_busy_at = Date.now() / 1000; await sleep(150); status.agents_busy_at = Date.now() / 1000 - 5; await sleep(300); screen = "typing"; await sleep(60); });
+  check("a reading that goes stale mid-stretch ends the cut and the rest is badged (a cut, then a fast span)",
+    spans.length === 2 && spans[0]!.kind === "cut" && spans[1]!.kind === "fast", JSON.stringify(spans));
+  {
+    reset(); let n = 0;
+    const noStamp: IO = { ...io4, status: () => ({ id: "poem", phase: "running", agents_busy: false }) };
+    over = false;
+    const w = watchLive(noStamp, ui4, () => over, rule); await sleep(400); screen = "x"; await sleep(60); over = true; await w; n = spans.length;
+    check("NEGATIVE: a runner that writes no stamp (an older one) is never cut", n === 1 && spans[0]!.kind === "fast", JSON.stringify(spans));
+  }
+
   // F: nothing says the agents are idle: never a cut (sped up and badged instead)
   for (const v of [undefined, null]) {
     await play(async () => { if (v === null) status.agents_busy = null; await sleep(350); screen = "x"; await sleep(60); });
@@ -199,13 +222,15 @@ check("the table is reached, and nothing says a scene passed", final && st.phase
     reset();
     const chapters: { at: number; title: string }[] = [];
     const sc2: StageCard[] = [{ id: "poem", title: "A poem, one line each", sub: "x" }, { id: "guard", title: "The guard says no", sub: "x" }];
-    status = { id: "poem", title: sc2[0]!.title, phase: "title", agents_busy: false };
+    status = { id: "poem", title: sc2[0]!.title, phase: "title", agents_busy: null };  // what the runner writes at a title before it has looked
     const ui5: UI = { ...ui4, chapter: async (title) => { chapters.push({ at: now(), title }); await sleep(30); } };
-    const resultAt: number[] = [];
+    const resultAt: number[] = [], runningAt: number[] = [];
     const runner2 = (async () => {                       // stopped (SIGSTOP) while a card plays, like the real runner
       await tick(300);                                   // the title: the film reads it within one poll and stops the runner
-      status = { ...status, phase: "running" };
-      await tick(500);                                   // a still stretch, both idle: a cut, running when the scene ends
+      status = { ...status, agents_busy: false };        // the runner looks while it waits for the first Enter: both agents at their prompts
+      await tick(450);                                   // the viewer reads the prompt card: a still stretch, both idle, in the TITLE wait
+      runningAt.push(now()); status = { ...status, phase: "running" };
+      await tick(300);                                   // a still stretch, both idle, running when the scene ends
       resultAt.push(now()); status = { ...status, phase: "result" };
       await tick(80);
       status = { id: "guard", title: sc2[1]!.title, phase: "title", agents_busy: true };
@@ -214,16 +239,23 @@ check("the table is reached, and nothing says a scene passed", final && st.phase
       await tick(500);                                   // a still stretch, agents busy: fast, running when the scene ends
       resultAt.push(now()); status = { ...status, phase: "result" };
     })();
+    // a span that outlives its scene must fail the test by name, never wait out the real 1 h and 2 h timeouts
+    const watchdog = setTimeout(() => { check("two scenes play through within a few seconds (no span outlives its scene's result)", false, JSON.stringify(spans)); process.exit(1); }, 6000);
     for (const c of sc2) await playStageScene(io4, ui5, c, undefined, rule);
     await runner2;
+    clearTimeout(watchdog);
     const cardAt = chapters.map((c) => c.at);
     check("each scene's card is shown once", chapters.length === 2 && chapters[0]!.title === sc2[0]!.title, JSON.stringify(chapters));
+    const last = spans.length - 1;
+    check("the viewer's wait at a title is a cut too (the runner writes its reading there)",
+      spans.some((sp) => sp.kind === "cut" && sp.from < runningAt[0]! && sp.to > runningAt[0]! - 10), JSON.stringify({ spans, runningAt }));
     check("a span that is running when a scene ends closes within a poll of the result (never holds it)",
-      spans.length === 2 && spans.every((sp, i) => sp.to >= resultAt[i]! - 5 && sp.to <= resultAt[i]! + 60), JSON.stringify({ spans, resultAt }));
-    check("no span holds a card: the first scene's span is over before the second card starts, and none starts before the first window",
-      spans[0]!.to <= cardAt[1]! && spans[0]!.from >= cardAt[0]!, JSON.stringify({ spans, cardAt }));
-    check("the first scene's still stretch (both idle) was cut and the second's (agents busy) was sped up",
-      spans[0]!.kind === "cut" && spans[1]!.kind === "fast", JSON.stringify(spans));
+      spans[last]!.to >= resultAt[1]! - 5 && spans[last]!.to <= resultAt[1]! + 60 && spans.some((sp) => sp.to >= resultAt[0]! - 5 && sp.to <= resultAt[0]! + 60),
+      JSON.stringify({ spans, resultAt }));
+    check("no span holds a card: the first scene's spans are over before the second card starts, and none starts before the first window",
+      spans.filter((sp) => sp.to <= resultAt[0]! + 60).every((sp) => sp.to <= cardAt[1]!) && spans[0]!.from >= cardAt[0]!, JSON.stringify({ spans, cardAt }));
+    check("the first scene: sped up while the runner had not looked yet (unknown), then cut once both agents read idle; the second's (agents busy) was sped up",
+      spans.filter((sp) => sp.to <= resultAt[0]! + 60).map((sp) => sp.kind).join() === "fast,cut" && spans[last]!.kind === "fast", JSON.stringify(spans));
   }
   check("the defaults: a still stretch is 3 s, the agents' time plays at 6x", STAGE_IDLE.stillMs === 3000 && STAGE_IDLE.fastSpeed === 6);
   // the window stays a plain wait when the UI cannot say what is on screen (an older UI): no spans, same result

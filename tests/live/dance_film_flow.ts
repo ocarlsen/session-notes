@@ -350,12 +350,17 @@ export type StageCard = { id: string; title: string; sub: string };
  *  A stretch is STILL when the watch screen has not changed (stillSig) for `stillMs`. A still stretch is the AGENTS' time
  *  when the runner says an agent is busy (status.json `agents_busy` true: a turn running, or mail waiting that bus_nudge
  *  will deliver) or does not know (null or absent): it plays at `fastSpeed`, badged, as the model scenes do. It is the
- *  VIEWER's time only when the runner says `agents_busy` is false (both agents at their prompts, nothing coming): it is cut
- *  from the film, no badge, all but TourKit's short tail. Whatever the screen does (typing, an answer) is 1x again. */
+ *  VIEWER's time only when the runner says `agents_busy` is false (both agents show an input box, nothing coming) in a
+ *  reading no older than `maxAgeMs` while the runner is not paused: it is cut from the film, no badge, all but TourKit's short tail. Whatever the screen does (typing, an answer) is 1x again. */
 export const STAGE_IDLE = {
   stillMs: 3000,
   fastSpeed: 6,
   pollMs: 150,
+  /** A reading older than this (the runner stamps each look, `agents_busy_at`, seconds) is not trusted: a paused or stalled
+   *  runner leaves its last word in the file, and the film never cuts on a word it cannot tell is current. */
+  maxAgeMs: 2500,
+  /** The longest a scene's window may last before the film gives up on it. */
+  sceneMs: 7200000,
 };
 export type IdleRule = typeof STAGE_IDLE;
 
@@ -371,11 +376,16 @@ export function stillSig(screen: string): string {
 /** Waits out a stage scene's live window (until `over`), cutting or speeding up its still stretches (STAGE_IDLE). Each
  *  stretch is one span that lasts until the screen changes, `over` is true, or the busy reading flips (then the other kind
  *  starts at once: the screen is still still). A span never holds a card or the scene's result: it ends the moment the
- *  runner writes the result. False when `timeoutMs` ran out first. */
-export async function watchLive(io: IO, ui: UI, over: () => boolean, rule: IdleRule = STAGE_IDLE, timeoutMs = 7200000): Promise<boolean> {
-  const end = Date.now() + timeoutMs;
+ *  runner writes the result. False when `rule.sceneMs` ran out first. */
+export async function watchLive(io: IO, ui: UI, over: () => boolean, rule: IdleRule = STAGE_IDLE): Promise<boolean> {
+  const end = Date.now() + rule.sceneMs;
   const sigNow = () => stillSig(ui.screen!());
-  const kind = () => (io.status()?.agents_busy === false ? "cut" : "fast");
+  /** A cut only on a current, explicit `false` of a runner that is not paused; anything else is the agents' time. */
+  const kind = () => {
+    const s = io.status();
+    const fresh = typeof s?.agents_busy_at === "number" && Date.now() - s.agents_busy_at * 1000 <= rule.maxAgeMs;
+    return s?.agents_busy === false && fresh && !s?.paused ? "cut" : "fast";
+  };
   let sig = sigNow();
   let since = Date.now();
   while (!over()) {
@@ -388,8 +398,6 @@ export async function watchLive(io: IO, ui: UI, over: () => boolean, rule: IdleR
       const k = kind();
       const stretch = () => io.until(() => over() || sigNow() !== sig || kind() !== k, Math.max(1, end - Date.now()), rule.pollMs);
       await (k === "cut" ? ui.cut!(stretch) : ui.fast(rule.fastSpeed, stretch));
-      const moved = sigNow();
-      if (!over() && moved !== sig) { sig = moved; since = Date.now(); }  // 1x again, still measured anew from here
       continue;
     }
     await io.sleep(rule.pollMs);
@@ -413,7 +421,7 @@ export async function playStageScene(io: IO, ui: UI, sc: StageCard, wait: <T>(fn
   await ui.showPanes();
   io.freeze(false);
   const over = () => !!here() && here().phase === "result";
-  const ended = ui.screen && ui.cut ? await watchLive(io, ui, over, idle) : await io.until(over, 7200000, 200);
+  const ended = ui.screen && ui.cut ? await watchLive(io, ui, over, idle) : await io.until(over, idle.sceneMs, 200);
   ui.must(ended, `${sc.id}: the scene never ended (no second Enter?)`);
   checkGuardHits(io, ui, sc.id);
 }
