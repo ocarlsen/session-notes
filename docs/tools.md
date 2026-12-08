@@ -603,6 +603,23 @@ merge the lines by hand, then re-run with `--done FILE`). Each folded original m
 migrate. Known limit: the signal is mtime only, so a touch or a restore that does not keep times of an
 unchanged old file also fires; fold-late clears it (identical files are just moved).
 
+A late write is caught after it lands; the pointer that causes one is caught before. Once a store
+is migrated, `boot_budget.py check` also reports any line in a tool, skill or boot file that still
+names one of its old per-agent stores. The match is the old path's last three components
+(`projects/<slug>/memory` for Claude, `session-notes/projects/<slug>` for Codex), ending at a path
+boundary so a sibling scope whose slug extends it (`app` / `app-infra`) is not flagged. Any spelling
+that keeps those three components matches: absolute, `~/`, and `$HOME/` when they sit below home
+(not `$CODEX_HOME/...`, and not a path built from separate segments). It scans the agent homes'
+`bin`, `skills`, `hooks`, `commands` and `agents` folders, each scope root's `bin`, `.claude/skills`
+and `.claude/commands` (and one folder deeper, for a checkout kept inside its scope folder), and, in
+Claude's mode only, the boot set of every opted-in scope, its @imported `RESUME.md` and `MEMORY.md`
+included: a session follows those, so a history line there that names an old path is flagged too
+(reword it without the path). `AGENTS.md` and unmigrated scopes' boot files are not scanned.
+Symlinked folders are not followed. `.git`, `.folded`, `.backups`, `state`, `__pycache__` and
+`node_modules` are skipped, as are binary files and files over 2 MB. The finding (`SHARED STORE
+<scope>` or `GLOBAL STORE`) names the first 5 `file:line` hits and the shared store to point them at.
+An unmigrated scope's old store is still its live store, so it is never flagged.
+
 The old per-agent global RESUME.md is refused too once `[global] shared` is on (a legacy path that
 resolves to the shared RESUME itself is not fenced; an unmigrated global store gets the migrate
 wording instead).
