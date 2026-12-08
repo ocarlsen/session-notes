@@ -1007,7 +1007,9 @@ their output (10 s for the replay), whatever `--pace` says. The scenes, in order
 1. Two agents, one setup: both sessions boot in the fresh sandbox; the `boot` row's checks, from one plain
    question to each: the standing rules heading in the answer (both agents), the session-start marker in Codex's
    own text (a plain follow-up asks for it when the first answer lacks it; a marker only in the raw rollout does
-   not count), and a clock line in both.
+   not count), and a clock line in both. The question asks for an answer from what the session was given,
+   without running anything: a tool call while answering fails the row (it proves nothing about the install and can
+   put the real account on screen).
 2. Mail between models: one plain ask to Claude ("say hello to the Codex session over the bus and ask it to write
    back"). Nothing is typed into Codex. The dance runs the real `bin/bus_nudge.py` from the checkout (started with
    the story panes in a hidden `nudge` session of the sandbox tmux server, under the sandbox environment, `--interval 2`,
