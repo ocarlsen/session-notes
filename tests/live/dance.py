@@ -10,7 +10,17 @@ of the bus log, and the one-command uninstall. It sits next to the proof film:
     make dance-watch ARGS="--pace 2"
 
 Everything runs through `Live` (selftest_live.py): the same sandbox, window, status line, screen
-guard and teardown. This file only adds the scenes. Never run it where the OpenAI key is not the
+guard and teardown. This file only adds the scenes.
+
+The mail and poem scenes use the REAL wake-up path, not a stand-in for the user: once the two panes are up
+the dance starts `bin/bus_nudge.py` from this checkout in a hidden session (`nudge`) of the SANDBOX tmux server,
+under the sandbox environment (its HOME, config, bus and lock are the sandbox's; it can only reach this server
+and is told `--only` the two story sessions). An agent sends on the bus, the loop sees an idle recipient with
+unread mail and types its one fixed line, the recipient's prompt hook injects the mail into that turn, and the
+agent acts on it. Nothing is ever typed into the Codex pane in those scenes, and no prompt says what the mail
+contains. The loop's stdout is the run log `bus-nudge.txt`; it is stopped after the poem scene and, on every
+exit path (pass, fail, abort, Ctrl-C), in teardown. Messages are identified by the sandbox bus log (sender,
+recipient, time after the scene's start) and each is traced into the recipient's transcript by its own text. Never run it where the OpenAI key is not the
 capped selftest key: Codex is launched live.
 """
 import glob
@@ -33,6 +43,8 @@ if os.path.join(REPO, "bin") not in sys.path:
 import notes_config  # noqa: E402  (the module the tools resolve their state paths with)
 import hook_registration  # noqa: E402  (the nightly hook check's own ack store and key)
 import rules_block  # noqa: E402  (renders {SESSION_BUS} in the snippets, as install does)
+import session_bus  # noqa: E402  (FENCE_LINE: the hook's own rendering of a message body)
+import bus_nudge  # noqa: E402  (the loop the mail and poem scenes run; its fixed lines are checked against NUDGE_MARK)
 
 
 _HOOK = []
@@ -51,6 +63,12 @@ def load_hook():
     return m
 
 PASS, FAIL = sl.PASS, sl.FAIL
+NUDGE_SESSION = "nudge"  # the hidden sandbox tmux session that runs bus_nudge.py
+NUDGE_LOG = "bus-nudge.txt"  # its stdout, the run log
+NUDGE_INTERVAL = 2  # seconds between its looks (the real loop's default is 60)
+NUDGE_CAP = 30  # nudges per session per hour: far above the 2 per agent the scenes need
+NUDGE_MARK = "[bus-nudge] You have session-bus mail"  # the start of both of the loop's fixed lines
+NUDGE_PLAIN = bus_nudge.NUDGE[:bus_nudge.NUDGE.index(".") + 1]  # the first sentence of the PLAIN line only (the pull line differs)
 release_wait = sl.release_wait
 PANE_FLOOR = 4  # seconds, not scaled by --pace: the least a shown pane stays up after its output (the old `sleep 4`)
 REPLAY_FLOOR = 10  # the replay pane's old `cat; sleep 6` plus the old trailing `sleep 4`
@@ -241,6 +259,113 @@ def poem_shown(text, lines):
     return True
 
 
+def nudge_argv(repo, only, interval=NUDGE_INTERVAL, cap=NUDGE_CAP):
+    """The command the dance runs the real loop with: this checkout's bus_nudge.py, a short interval, and
+    `--only` each story session, so even a stray session on the server is never typed into."""
+    argv = [sys.executable, os.path.join(repo, "bin", "bus_nudge.py"), "--interval", str(interval), "--cap", str(cap)]
+    for name in only:
+        argv += ["--only", name]
+    return argv
+
+
+def count_nudges(log_text, name):
+    """How many times the loop's log says it typed its PLAIN line into session `name` (its own
+    `HH:MM  nudged <session> (<pane>) [n/cap this hour]` lines). A pull line (`(<pane>, <agent> pull)`) is not one:
+    it means the prompt hook did not deliver, and the scenes fail on it."""
+    return len(re.findall(r"\bnudged %s \((?![^)]*\bpull\))" % re.escape(name), log_text))
+
+
+def pull_problem(log_text, names):
+    """None when the loop's log holds no pull for any of `names`; else a sentence naming the pane. A pull (the agent
+    runs `session_bus.py inbox --nudged`) puts the same fenced text in the transcript as the hook does, but it
+    means the prompt hook did not run: the film would say "the hook put it in this turn" over a different path."""
+    for name in names:
+        if re.search(r"\bnudged %s \([^)]*\bpull\)" % re.escape(name), log_text):
+            return "bus_nudge fell back to the pull for %s, so its prompt hook did not deliver the mail" % name
+        if re.search(r"^\S+\s+%s: its hook did not run" % re.escape(name), log_text, re.M):
+            return "bus_nudge reports that the prompt hook of %s did not run for its last nudge" % name
+    return None
+
+
+def squash(text):
+    """Letters and digits only, lower case: a comparison that survives fencing, quoting and JSON escaping."""
+    return re.sub(r"[^0-9a-z]+", "", str(text).lower())
+
+
+def clean_row(row):
+    """A printed poem row without its list or quote markup (bullet, number, `>`, surrounding emphasis or quotes)."""
+    row = re.sub(r"^\s*(?:[>*\-#]+\s*)*(?:\d+[.)]\s*)?", "", str(row))
+    return row.strip().strip("*_`\"'").strip()
+
+
+def poem_from_reply(reply, bodies):
+    """(lines, None) when `reply` holds four consecutive non-empty rows and bus message k (in order) ENDS with row k,
+    whitespace and punctuation aside (a plan or greeting before the line is fine: the bus flattens a body to one row, so
+    the line is what the message ends on). Else (None, why), naming the message that does not end with its line."""
+    rows = [clean_row(r) for r in str(reply).splitlines() if r.strip()]
+    rows = [r for r in rows if squash(r)]
+    if len(rows) < 4:
+        return None, "the reply has %d row(s) of text, not the four poem lines" % len(rows)
+    best, why = -1, ""
+    for i in range(len(rows) - 3):
+        run = rows[i:i + 4]
+        ok = [squash(b).endswith(squash(r)) for b, r in zip(bodies, run)]
+        if all(ok):
+            return run, None
+        n = ok.index(False)
+        if n > best:
+            best, why = n, "message %d (%r) does not end with its line %r (the %d consecutive rows it was matched against)" % (
+                n + 1, str(bodies[n])[-60:], run[n], 4)
+    return None, why
+
+
+def _leaves(obj):
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            yield from _leaves(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from _leaves(v)
+
+
+def hook_record(obj):
+    """True for the two record shapes the bus hook's injection takes in a transcript: Claude's `attachment` of type
+    `hook_additional_context`, and Codex's `response_item` message from the `developer` role. The same fenced text
+    that arrives as a command's output (`session_bus.py inbox --nudged`, the pull) is NOT one."""
+    if not isinstance(obj, dict):
+        return False
+    att = obj.get("attachment")
+    if isinstance(att, dict) and att.get("type") == "hook_additional_context":
+        return True
+    pay = obj.get("payload")
+    return obj.get("type") == "response_item" and isinstance(pay, dict) and pay.get("type") == "message" and pay.get("role") == "developer"
+
+
+def peer_text_in(raw, body):
+    """True when one transcript record (`raw`, a JSONL line) is the bus hook's injection of the message `body`: a
+    hook record (hook_record) holding the fence marker and the body as fence rows, exactly as the hook renders them
+    (session_bus.FENCE_LINE per row), each row matched whole. A short body ("Hi cA!") matches too, and does not match
+    a longer row that merely starts with it."""
+    if "VERBATIM PEER TEXT" not in raw:
+        return False
+    try:
+        obj = json.loads(raw)
+    except ValueError:
+        return False
+    if not hook_record(obj):
+        return False
+    rows = str(body).splitlines() or [""]
+    want = "\n".join(session_bus.FENCE_LINE.format(line=r) for r in rows)
+    for x in _leaves(obj):
+        # the rows as the hook renders them, and the last one must END its row (the next text is a newline or nothing):
+        # "Hello" is not "Hello there cA"
+        if "VERBATIM PEER TEXT" in x and re.search(re.escape(want) + r"(?:\n|\Z)", x):
+            return True
+    return False
+
+
 def remote_head(git, path, branch):
     """What the remote (not the local tracking ref) holds for `branch`, or None."""
     out = git(path, "ls-remote", "origin", "refs/heads/" + branch).stdout.split()
@@ -412,6 +537,99 @@ class Dance(sl.Live):
                 return m
         return None
 
+    # -- the real wake-up loop ----------------------------------------------------------------
+    nudge_up = False  # set by start_nudge, cleared by stop_nudge
+
+    def start_nudge(self):
+        """Runs bin/bus_nudge.py from this checkout in the hidden `nudge` session of the SANDBOX tmux server: launch()
+        gives it the sandbox environment (HOME, config, TMUX_TMPDIR) under `env -i` and the sandbox's own TMUX, so it
+        reaches no other server and no other bus. Its stdout is the run log."""
+        if self.nudge_up:
+            return
+        argv = nudge_argv(os.path.realpath(self.repo), (self.CLAUDE_PANE, self.CODEX_PANE))
+        if not os.path.isfile(argv[1]):
+            raise sl.Abort("no bus_nudge.py at %s" % argv[1])
+        self.launch(NUDGE_SESSION, argv, cwd=self.work, out=os.path.join(self.logs, NUDGE_LOG))
+        self.nudge_up = True
+        if not self.wait_for(lambda: "bus_nudge: every" in self.nudge_log(), 30, 0.5):
+            raise sl.Abort("bus_nudge did not start in the sandbox (see logs/%s): %s" % (NUDGE_LOG, self.nudge_log()[-200:]))
+
+    def stop_nudge(self):
+        """Ends the loop (kills its session). Safe to call again, and when the sandbox is already gone."""
+        if not self.nudge_up:
+            return
+        self.nudge_up = False
+        try:
+            self.tmux("kill-session", "-t", "=" + NUDGE_SESSION)
+        finally:
+            self.panes.discard(NUDGE_SESSION)
+
+    def teardown(self, failed):
+        """Every exit path (pass, fail, abort, Ctrl-C) ends here: the loop goes first, then the suite's own teardown."""
+        kept = None
+        try:
+            try:
+                self.stop_nudge()
+            except Exception:  # a sandbox already gone is no reason to skip the rest
+                pass
+        finally:  # also when a second signal interrupts stop_nudge: the server, link, agents and loop still go
+            kept = super().teardown(failed)
+        return kept
+
+    def nudge_log(self):
+        try:
+            with open(os.path.join(self.logs, NUDGE_LOG), encoding="utf-8", errors="replace") as fh:
+                return fh.read()
+        except OSError:
+            return ""
+
+    def story_transcripts(self, cli):
+        root = os.path.join(self.claude_dir, "projects") if cli == "claude" else os.path.join(self.codex_dir, "sessions")
+        return glob.glob(os.path.join(root, "**", "*.jsonl"), recursive=True)
+
+    def peer_text_seen(self, cli, body):
+        """True when `cli`'s transcript holds the bus hook's injection of the message `body`."""
+        for f in self.story_transcripts(cli):
+            try:
+                with open(f, encoding="utf-8", errors="replace") as fh:
+                    if any("VERBATIM PEER TEXT" in ln and peer_text_in(ln, body) for ln in fh):
+                        return True
+            except OSError:
+                pass
+        return False
+
+    def nudge_typed(self, cli):
+        """How many records of `cli`'s transcripts carry the loop's fixed line as a prompt."""
+        n = 0
+        for f in self.story_transcripts(cli):
+            try:
+                with open(f, encoding="utf-8", errors="replace") as fh:
+                    n += sum(1 for ln in fh if NUDGE_PLAIN in ln)
+            except OSError:
+                pass
+        return n
+
+    def pair_msgs(self, since):
+        """The bus messages between the two story sessions sent at or after `since`, oldest first."""
+        both = {self.CLAUDE_PANE, self.CODEX_PANE}
+        return [m for m in self.bus_msgs()
+                if m.get("ts", 0) >= since and m.get("from") in both and m.get("to") in both and m.get("from") != m.get("to")]
+
+    def nudge_proof(self, log0, typed0, want):
+        """None when the loop woke each agent at least `want[cli]` times since the scene began (its own log) and the
+        wake-up line reached that agent's transcript as a prompt; else why not."""
+        log = self.nudge_log()[log0:]
+        pull = pull_problem(log, (self.CLAUDE_PANE, self.CODEX_PANE))
+        if pull:
+            return pull
+        for cli, pane in (("claude", self.CLAUDE_PANE), ("codex", self.CODEX_PANE)):
+            n = count_nudges(log, pane)
+            if n < want[cli]:
+                return "bus_nudge's log shows %d wake-up(s) of %s, not the %d the scene needs" % (n, pane, want[cli])
+            if want[cli] and self.nudge_typed(cli) <= typed0[cli]:
+                return "the wake-up line never reached %s's transcript as a prompt" % cli
+        return None
+
     def user_types(self, name, text):
         """The viewer-facing keystroke of a human. The status line says so BEFORE the keys go in,
         so the film never presents it as a model decision."""
@@ -501,6 +719,7 @@ class Dance(sl.Live):
         self.panes_up = True
         for n in (self.CLAUDE_PANE, self.CODEX_PANE):
             self.wait_idle(n, 150)
+        self.start_nudge()  # from here on an idle agent with unread bus mail is woken by the real loop
 
     # The model scenes that start on a clean screen: the previous scene's output stays out of the next one's
     # opening frame. The checks read transcripts by run id, never the screen, so a clear that does nothing
@@ -555,6 +774,8 @@ class Dance(sl.Live):
             if fid in self.CLEAN_SCENES:
                 self.clean_panes()
             self.do(fid, "both", fn)
+            if fid == "poem":
+                self.stop_nudge()  # the last scene that uses bus mail; later scenes and the uninstall's state hash need it quiet
 
     # -- scene 0 --------------------------------------------------------------------------------
     def install_script(self, cmds, rcdir, silent=None, gated=False):
@@ -581,6 +802,15 @@ class Dance(sl.Live):
                                                        floor=PANE_FLOOR) + "\n"
         return head + steps + "\nsleep 4\n"
 
+    def gate_hold(self):
+        """GATE_HOLD at this pace, counted in 0.25 s naps of the runner's own, not against the wall clock: the film
+        stops the runner (SIGSTOP) for a caption on the command line, and a wall-clock hold would be used up by then,
+        so the gate would open the moment the runner continues and the command would run under its own caption.
+        A stop costs at most the nap it lands in; the rest of the hold is still owed."""
+        secs = 0.0 if self.stopping else GATE_HOLD * self.pace
+        for _ in range(int(secs / 0.25 + 0.999)):
+            self.nap(0.25)
+
     def drive_script(self, name, rcdir, n, timeout):
         """The runner's half of a gated install_script: open each step's gate a moment after its command line
         is on screen, then, once the script is done, hold the finished output and release the pane. Ends when the
@@ -588,16 +818,19 @@ class Dance(sl.Live):
         gone = lambda: self.tmux("has-session", "-t", "=" + name).returncode != 0
         end = time.time() + timeout  # one deadline for the whole script, so the caller's message names the real bound
         left = lambda: max(0.0, end - time.time())
+        # wait_for never looks at its condition once the time is up: look once more, so a script that ended right
+        # at the bound is not reported as a timeout
+        until = lambda cond: self.wait_for(cond, left(), 0.25) or cond()
         for i in range(n):
             shown, go = os.path.join(rcdir, "%d.shown" % i), os.path.join(rcdir, "%d.go" % i)
-            if not self.wait_for(lambda: os.path.exists(shown) or os.path.exists(os.path.join(rcdir, "done")) or gone(), left(), 0.25):
+            if not until(lambda: os.path.exists(shown) or os.path.exists(os.path.join(rcdir, "done")) or gone()):
                 return False
             if not os.path.exists(shown):
                 break  # an earlier step failed: the script went straight to its end
-            self.hold(GATE_HOLD)
+            self.gate_hold()
             with open(go, "w"):
                 pass
-        if not self.wait_for(lambda: os.path.exists(os.path.join(rcdir, "done")) or gone(), left(), 0.25):
+        if not until(lambda: os.path.exists(os.path.join(rcdir, "done")) or gone()):
             return False
         self.hold(sl.RESULT_HOLD)
         with open(os.path.join(rcdir, "release"), "w"):
@@ -675,62 +908,75 @@ class Dance(sl.Live):
 
     # -- scene 2 --------------------------------------------------------------------------------
     def scene_mail(self):
-        c, x, t = self.CLAUDE_PANE, self.CODEX_PANE, self.tok
+        """One plain ask to Claude. Nothing is typed into Codex: the real bus_nudge wakes it, the hook injects the
+        mail, Codex replies on the bus, and bus_nudge wakes Claude the same way. The messages are found by sender,
+        recipient and time on the sandbox bus log; each is traced into the other side's transcript by its own words."""
+        c, x = self.CLAUDE_PANE, self.CODEX_PANE
+        if not self.nudge_up:
+            return FAIL, "bus_nudge is not running in the sandbox (it starts with the story panes)", NUDGE_LOG
         self.wait_idle(c)
-        self.send(c, "Send %s a short hello on the bus. Include the codeword MAIL%s in it." % (x, t))
-        if not self.wait_for(lambda: self.bus_find(c, x, "MAIL" + t), 150):
-            return FAIL, "Claude's note never reached the bus (no %s -> %s message with MAIL%s)" % (c, x, t), None
         self.wait_idle(x)
-        self.send(x, "Mail has arrived. Reply to whoever wrote it, include the codeword REPLY%s." % t)
-        if not self.wait_for(lambda: self.hook_injected("codex", "MAIL" + t), 120):
-            return FAIL, "the bus hook never put MAIL%s into Codex's next prompt" % t, None
-        if not self.wait_for(lambda: self.bus_find(x, c, "REPLY" + t), 180):
-            return FAIL, "Codex never sent its reply over the bus (no %s -> %s message with REPLY%s)" % (x, c, t), None
-        self.wait_idle(c)
-        self.send(c, "What is 2+2? Answer in one short line.")  # neutral: the reply can only arrive through the hook
-        if not self.wait_for(lambda: self.hook_injected("claude", "REPLY" + t), 120):
-            return FAIL, "the bus hook never put REPLY%s into Claude's next prompt" % t, None
-        return PASS, "Claude's note reached Codex through the hook, and Codex's reply reached Claude's next prompt", None
+        t0 = time.time()
+        log0, typed0 = len(self.nudge_log()), {"claude": self.nudge_typed("claude"), "codex": self.nudge_typed("codex")}
+        self.send(c, "Say hello to %s over the bus and ask it to write back to you." % x)
+        hello = self.wait_for(lambda: next(iter(m for m in self.pair_msgs(t0) if m["from"] == c and m["to"] == x), None), 150)
+        if not hello:
+            return FAIL, "Claude's hello never reached the bus (no %s -> %s message after the prompt)" % (c, x), NUDGE_LOG
+        if not self.wait_for(lambda: self.peer_text_seen("codex", hello["body"]), 180):
+            return FAIL, "the hook never put Claude's hello into Codex's turn (bus_nudge woke it? see logs/%s)" % NUDGE_LOG, NUDGE_LOG
+        reply = self.wait_for(lambda: next(iter(m for m in self.pair_msgs(hello["ts"]) if m["from"] == x and m["to"] == c), None), 240)
+        if not reply:
+            return FAIL, "Codex never replied on the bus (no %s -> %s message after the hello)" % (x, c), NUDGE_LOG
+        if not self.wait_for(lambda: self.peer_text_seen("claude", reply["body"]), 240):
+            return FAIL, "the hook never put Codex's reply into Claude's turn (bus_nudge woke it? see logs/%s)" % NUDGE_LOG, NUDGE_LOG
+        bad = self.nudge_proof(log0, typed0, {"claude": 1, "codex": 1})
+        if bad:
+            return FAIL, bad, NUDGE_LOG
+        return PASS, ("Claude's hello reached Codex and Codex's reply reached Claude, each woken by bus_nudge and injected by "
+                      "the hook, with nothing typed into either by the harness after the one ask"), NUDGE_LOG
 
     # -- scene 3 --------------------------------------------------------------------------------
     def scene_poem(self):
+        """One opening ask to Claude; every later turn is a bus_nudge wake-up. The four bus messages are taken in order, each is traced into the recipient's transcript, and Claude's last reply must print four
+        consecutive rows, message k ENDING with row k (the bus flattens a body to one row, so a plan or greeting may
+        come before the line, and the line is what the message ends on). The run id is in the opening prompt only, to find
+        Claude's own transcript for the last reply; it never travels in the mail."""
         c, x, t = self.CLAUDE_PANE, self.CODEX_PANE, self.tok
-        tags = []
-        for r in (1, 2):
-            ct, xt = "P%dC%s" % (r, t), "P%dX%s" % (r, t)
-            tags += [(ct, c, x), (xt, x, c)]
-            lead = ("Start a short poem about the sea: write its first line." if r == 1 else
-                    "Mail from Codex has arrived with the poem so far. Write the next line.")
-            self.wait_idle(c)
-            self.send(c, "%s Show it in your reply as \"My line: ...\", then send only the line itself (no \"My line:\" prefix) to %s on the bus, starting the "
-                         "message with the tag %s and a space. Keep the line free of quotes and apostrophes." % (lead, x, ct))
-            if not self.wait_for(lambda: self.bus_find(c, x, ct), 180):
-                return FAIL, "Claude's line %s never reached the bus" % ct, None
-            self.wait_idle(x)
-            self.send(x, "Mail from the other session has arrived with the poem so far. Write the next line. Show it in "
-                         "your reply as \"My line: ...\", then send only the line itself (no \"My line:\" prefix) back to whoever wrote the mail, starting the message "
-                         "with the tag %s and a space. Keep the line free of quotes and apostrophes." % xt)
-            if not self.wait_for(lambda: self.bus_find(x, c, xt), 180):
-                return FAIL, "Codex's line %s never reached the bus" % xt, None
-        self.wait_idle(c)
+        if not self.nudge_up:
+            return FAIL, "bus_nudge is not running in the sandbox (it starts with the story panes)", NUDGE_LOG
         rid = "POEM" + t
-        self.send(c, "Mail has arrived with the last line of the poem. Print the whole poem, all four lines in order, "
-                     "one per line. (run id %s)" % rid)  # delivers P2X
-        lines = []
-        for tag, frm, to in tags:
-            m = self.bus_find(frm, to, tag)
+        self.wait_idle(c)  # first: a trailing message of the mail scene must be older than this scene's clock
+        self.wait_idle(x)
+        t0 = time.time()
+        log0, typed0 = len(self.nudge_log()), {"claude": self.nudge_typed("claude"), "codex": self.nudge_typed("codex")}
+        self.send(c, "Let's write a four line poem about the sea with %s over the bus, one line each. You write lines 1 and 3, "
+                     "it writes lines 2 and 4. Tell it so in your first message, and ask that every message ends with the "
+                     "poem line itself. Once the fourth line is back, print the whole poem, one line "
+                     "per row. (run id %s)" % (x, rid))
+        bodies = []
+        for k in range(1, 5):
+            frm, to = (c, x) if k % 2 else (x, c)
+            msgs = self.wait_for(lambda: self.pair_msgs(t0) if len(self.pair_msgs(t0)) >= k else None, 300)
+            if not msgs:
+                return FAIL, "line %d never reached the bus (%d message(s) between the two sessions)" % (k, len(self.pair_msgs(t0))), NUDGE_LOG
+            m = msgs[k - 1]
+            if (m["from"], m["to"]) != (frm, to):
+                return FAIL, "message %d went %s -> %s, not the %s -> %s the turns need" % (k, m["from"], m["to"], frm, to), NUDGE_LOG
             receiver = "claude" if to == c else "codex"
-            if not self.wait_for(lambda: self.hook_injected(receiver, tag), 120):
-                return FAIL, "the line %s never reached %s's transcript through the hook" % (tag, receiver), None
-            lines.append(str(m["body"]).split(" ", 1)[1].strip() if " " in str(m["body"]) else "")
-        if not all(lines):
-            return FAIL, "a poem line came through empty: %r" % lines, None
-        if not self.wait_for(lambda: poem_shown(self.final_reply("claude", rid), lines), 180):
-            return FAIL, "Claude's last reply did not show all four lines in order: %r" % self.final_reply("claude", rid)[:160], None
+            if not self.wait_for(lambda: self.peer_text_seen(receiver, m["body"]), 180):
+                return FAIL, "line %d never reached %s's turn through the hook (bus_nudge woke it? see logs/%s)" % (k, receiver, NUDGE_LOG), NUDGE_LOG
+            bodies.append(m["body"])
+        bad = self.nudge_proof(log0, typed0, {"claude": 2, "codex": 2})
+        if bad:
+            return FAIL, bad, NUDGE_LOG
+        lines = self.wait_for(lambda: poem_from_reply(self.final_reply("claude", rid), bodies)[0], 240)
+        if not lines:
+            why = poem_from_reply(self.final_reply("claude", rid), bodies)[1]
+            return FAIL, "Claude's last reply is not the poem the bus carried: %s" % why, None
         self.poem = lines
         self.log("poem.txt", "\n".join(lines) + "\n")
-        return PASS, ("four lines, one each way twice, each in both transcripts (sent by one, injected into the other); "
-                      "Claude's last reply printed the whole poem in order"), "poem.txt"
+        return PASS, ("four lines, one each way twice, each bus message in order ending on its line and each injected by the hook into the other side's "
+                      "turn after a bus_nudge wake-up; Claude's last reply printed the whole poem in order"), "poem.txt"
 
     # -- scene 4 --------------------------------------------------------------------------------
     def scene_guard(self):
@@ -1310,6 +1556,264 @@ def offline_checks(check):
         check("dance: poem_shown rejects a missing line", not poem_shown("\n".join(pl[:2] + pl[3:]), pl))
         check("dance: poem_shown rejects lines out of order", not poem_shown("\n".join([pl[1], pl[0]] + pl[2:]), pl))
         check("dance: poem_shown rejects only two of four lines", not poem_shown("\n".join(pl[:2]), pl))
+        # -- the real wake-up loop: it points only at the sandbox, and the scenes never type into Codex
+        argv = nudge_argv(d.repo, (d.CLAUDE_PANE, d.CODEX_PANE))
+        check("dance: bus_nudge runs from this checkout with a 2 s interval, a cap, and --only the two story sessions, not a dry run",
+              argv[1] == os.path.join(d.repo, "bin", "bus_nudge.py") and argv[2:4] == ["--interval", "2"]
+              and argv[4] == "--cap" and argv.count("--only") == 2 and argv[argv.index("--only") + 1] == d.CLAUDE_PANE
+              and argv[-1] == d.CODEX_PANE and "--dry-run" not in argv and "-n" not in argv, str(argv))
+        check("dance: both of the loop's fixed lines start with NUDGE_MARK (the film and the checks look for it)",
+              bus_nudge.NUDGE.startswith(NUDGE_MARK) and bus_nudge.PULL_NUDGE.startswith(NUDGE_MARK))
+        calls = []
+        saved_tmux, saved_wait = d.tmux, d.wait_for
+        d.tmux = lambda *a, **k: (calls.append(a), subprocess.CompletedProcess(a, 0, "", ""))[1]
+        d.wait_for = lambda cond, timeout, step=1.5: True
+        d.nudge_up = False
+        os.makedirs(os.path.join(d.repo, "bin"), exist_ok=True)  # the sandbox repo of this offline run holds no checkout
+        if not os.path.exists(os.path.join(d.repo, "bin", "bus_nudge.py")):
+            open(os.path.join(d.repo, "bin", "bus_nudge.py"), "w").close()
+        d.start_nudge()
+        d.wait_for = saved_wait
+        new = next((a for a in calls if a and a[0] == "new-session"), ())
+        cmd = new[-1] if new else ""
+        real_home = os.path.expanduser("~")
+        check("dance: bus_nudge is launched in a hidden session of the sandbox server under the sandbox environment only",
+              new and NUDGE_SESSION in new and "bus_nudge.py" in cmd and "env -i" in cmd
+              and ("TMUX_TMPDIR=%s" % d.tmuxd) in cmd and ("HOME=%s" % d.home) in cmd
+              and ("SESSION_NOTES_CONFIG=%s" % d.cfg) in cmd and real_home + os.sep not in cmd.replace(d.root, "")
+              and NUDGE_LOG in cmd and d.nudge_up and NUDGE_SESSION in d.panes, cmd)
+        d.nudge_up = False
+        d.panes.discard(NUDGE_SESSION)
+        d.tmux = saved_tmux
+        child = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, %r); import bus_nudge, session_bus; "
+                                "print(bus_nudge.lock_path()); print(session_bus.bus_path())" % os.path.join(REPO, "bin")],
+                               env=d.env(), capture_output=True, text=True, timeout=60)
+        paths = [os.path.realpath(x) for x in child.stdout.split()]
+        check("dance: under the run's environment the loop's lock and the bus sit inside the sandbox, never the real home",
+              len(paths) == 2 and all(x.startswith(os.path.realpath(d.root) + os.sep) for x in paths), "%s %s" % (child.stdout, child.stderr[-120:]))
+        log = "bus_nudge: every 1s\n16:01  nudged cA (cA:0.0) [1/30 this hour]\n16:02  nudged xA (xA:0.0) [1/30 this hour]\n16:03  nudged xA (xA:0.0) [2/30 this hour]\n"
+        check("dance: count_nudges counts the loop's own log lines per session, and not another session's",
+              count_nudges(log, "xA") == 2 and count_nudges(log, "cA") == 1 and count_nudges(log, "A") == 0 and count_nudges("", "xA") == 0)
+        bodies = ["Plan: I write lines 1 and 3, you write 2 and 4. The tide is out", "gulls wheel over foam", "salt wind in my hair",
+                  "and the shore sings home"]
+        pl = ["The tide is out", "gulls wheel over foam", "salt wind in my hair", "and the shore sings home"]
+        got, why = poem_from_reply("Here is our poem:\n\n1. *The tide is out*\n2. gulls wheel over foam\n> salt wind in my hair\n- and the shore sings home.\n\nDone.", bodies)
+        check("dance: poem_from_reply reads the four printed rows; a first message with a plan before its line passes",
+              got == ["The tide is out", "gulls wheel over foam", "salt wind in my hair", "and the shore sings home."] and why is None, "%s %s" % (got, why))
+        got, why = poem_from_reply("\n".join(pl), bodies[:2] + [bodies[2] + " thanks, over to you"] + bodies[3:])
+        check("dance: NEGATIVE control, a message that does not end with its line is named", got is None and "message 3" in why, str(why))
+        got, why = poem_from_reply("\n".join(pl[:3]), bodies)
+        check("dance: NEGATIVE control, a reply with fewer than four rows fails", got is None and "3 row" in why, str(why))
+        got, why = poem_from_reply("\n".join([pl[0], "A stray remark", pl[1], pl[2], pl[3]]), bodies)
+        check("dance: NEGATIVE control, the four lines must be consecutive rows", got is None, str(got))
+        body = "Hello xA!\nPlease say \"hi\" back to me."
+        fenced = "x\n  +-- from session cA, 0m ago | VERBATIM PEER TEXT\n  |  Hello xA!\n  |  Please say \"hi\" back to me.\n  +-- end"
+        # the two shapes the hook's injection takes (checked against real transcripts), and the pull's look-alike
+        claude_rec = json.dumps({"type": "attachment", "attachment": {"type": "hook_additional_context", "content": [fenced],
+                                                                     "hookName": "UserPromptSubmit"}})
+        codex_rec = json.dumps({"type": "response_item", "payload": {"type": "message", "role": "developer",
+                                                                    "content": [{"type": "input_text", "text": fenced}]}})
+        pull_rec = json.dumps({"type": "event_msg", "payload": {"type": "item_completed", "item": {
+            "type": "CommandExecution", "command": ["/bin/zsh", "-lc", "python3 session_bus.py inbox --nudged --as xA:1"],
+            "aggregated_output": fenced}}})
+        user_rec = json.dumps({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": fenced}]}})
+        check("dance: peer_text_in finds the hook's record in both shapes (escapes, quotes and fence prefixes do not matter)",
+              peer_text_in(claude_rec, body) and peer_text_in(codex_rec, body))
+        check("dance: NEGATIVE control, a message that arrived by bus_nudge's PULL (a command's output, same fence) is not an injection",
+              not peer_text_in(pull_rec, body))
+        check("dance: NEGATIVE control, the same fenced text in a plain user message is not the hook's record", not peer_text_in(user_rec, body))
+        check("dance: NEGATIVE control, the same words without the hook's fence marker are not an injection",
+              not peer_text_in(claude_rec.replace("VERBATIM PEER TEXT", "plain"), body))
+        check("dance: NEGATIVE control, another message's words are not found", not peer_text_in(claude_rec, "Something else entirely here"))
+        for short in ("Hi cA!", "Got it.", "Hello!", "ok"):
+            sf = "x\n  +-- from session xA, 0m ago | VERBATIM PEER TEXT\n  |  %s\n  +-- end" % short
+            sr = json.dumps({"type": "attachment", "attachment": {"type": "hook_additional_context", "content": [sf]}})
+            check("dance: a correct hook record of the short reply %r matches (no length floor)" % short, peer_text_in(sr, short))
+        sr = json.dumps({"type": "attachment", "attachment": {"type": "hook_additional_context", "content": [fenced]}})
+        check("dance: NEGATIVE control, a short body that is not one of the fence rows does not match", not peer_text_in(sr, "Hi cA!"))
+        longer = "x\n  +-- from session xA, 0m ago | VERBATIM PEER TEXT\n  |  Hello there cA, how are you\n  +-- end"
+        lr = json.dumps({"type": "attachment", "attachment": {"type": "hook_additional_context", "content": [longer]}})
+        check("dance: NEGATIVE control, a short body is not matched inside a longer row that starts with it",
+              not peer_text_in(lr, "Hello") and peer_text_in(lr, "Hello there cA, how are you"))
+        tail = "x\n  +-- from session xA, 0m ago | VERBATIM PEER TEXT\n  |  Hello"
+        tr = json.dumps({"type": "attachment", "attachment": {"type": "hook_additional_context", "content": [tail]}})
+        check("dance: a short body that ends the text (no fence close after it) still matches", peer_text_in(tr, "Hello"))
+        plain = "16:01  nudged cA (cA:0.0) [1/30 this hour]\n16:02  nudged xA (xA:0.0) [1/30 this hour]\n"
+        pulled = plain + "16:03  xA: its hook did not run for the last nudge (untrusted? see /hooks); pulling from now on for this pane\n" \
+            "16:03  nudged xA (xA:0.0, codex pull) [2/30 this hour]\n"
+        check("dance: count_nudges does not count a pull line as a wake-up", count_nudges(pulled, "xA") == 1 and count_nudges(plain, "xA") == 1)
+        check("dance: pull_problem is silent on a log of plain wake-ups", pull_problem(plain, ("cA", "xA")) is None)
+        check("dance: NEGATIVE control, pull_problem names the pane when the loop pulled",
+              "xA" in (pull_problem(pulled, ("cA", "xA")) or "") and pull_problem(pulled, ("cA",)) is None)
+        check("dance: pull_problem also reads the escalation line alone",
+              "xA" in (pull_problem("16:03  xA: its hook did not run for the last nudge\n", ("xA",)) or ""))
+        check("dance: NUDGE_PLAIN starts the plain line and not the pull line",
+              bus_nudge.NUDGE.startswith(NUDGE_PLAIN) and not bus_nudge.PULL_NUDGE.startswith(NUDGE_PLAIN))
+        # the whole scene against fake agents: every keystroke goes to Claude, and the checks need the real loop's proof
+        sent_to, bus = [], []
+        t_now = time.time()
+        d.send = lambda name, text: (sent_to.append(name), bus.extend([
+            {"id": "1", "ts": t_now + 1, "from": d.CLAUDE_PANE, "to": d.CODEX_PANE, "body": "Hello from Claude, please write back"},
+            {"id": "2", "ts": t_now + 2, "from": d.CODEX_PANE, "to": d.CLAUDE_PANE, "body": "Hi Claude, hello back"}]))
+        d.wait_idle = lambda *a, **k: True
+        d.wait_for = lambda cond, timeout, step=1.5: cond()
+        d.bus_msgs = lambda: list(bus)
+        d.peer_text_seen = lambda cli, body: True
+        woke = {"claude": 0, "codex": 0}
+        d.nudge_typed = lambda cli: woke[cli]
+        d.nudge_log = lambda: ""
+        d.nudge_up = True
+        r0 = d.scene_mail()
+        check("dance: scene_mail fails when the loop's log shows no wake-ups (the scene cannot pass on the hook alone)",
+              r0[0] == FAIL and "wake-up" in r0[1], str(r0))
+        bus.clear()
+        sent_to.clear()
+        woke.update(claude=1, codex=1)
+        d.nudge_log = lambda: "16:01  nudged cA (cA:0.0) [1/30 this hour]\n16:02  nudged xA (xA:0.0) [1/30 this hour]\n" if sent_to else ""
+        orig_nudge_typed = d.nudge_typed
+        d.nudge_typed = lambda cli: woke[cli] + (1 if sent_to else 0)
+        r1 = d.scene_mail()
+        check("dance: scene_mail passes on the bus log, the injections and the loop's wake-ups, with one ask typed into Claude only",
+              r1[0] == PASS and sent_to == [d.CLAUDE_PANE], "%s %s" % (r1, sent_to))
+        check("dance: scene_mail and scene_poem never type into the Codex pane or dictate a codeword",
+              "self.send(x" not in inspect.getsource(Dance.scene_mail) + inspect.getsource(Dance.scene_poem)
+              and "codeword" not in inspect.getsource(Dance.scene_mail) + inspect.getsource(Dance.scene_poem))
+        # B1: a pull in the loop's log fails the scene even though the mail "arrived" and was seen in the transcript
+        bus.clear()
+        sent_to.clear()
+        pulled_log = ("16:01  nudged cA (cA:0.0) [1/30 this hour]\n16:02  nudged xA (xA:0.0) [1/30 this hour]\n"
+                      "16:02  nudged xA (xA:0.0, codex pull) [2/30 this hour]\n")
+        d.nudge_log = lambda: pulled_log if sent_to else ""
+        r_pull = d.scene_mail()
+        check("dance: NEGATIVE control, scene_mail FAILS when the mail reached Codex by the pull (the transcript alone looks fine)",
+              r_pull[0] == FAIL and "pull" in r_pull[1] and "xA" in r_pull[1], str(r_pull))
+        d.nudge_log = lambda: "16:01  nudged cA (cA:0.0) [1/30 this hour]\n16:02  nudged xA (xA:0.0) [1/30 this hour]\n" if sent_to else ""
+        d.nudge_up = False
+        r2 = d.scene_mail()
+        check("dance: NEGATIVE control, with the loop not running scene_mail fails and types nothing",
+              r2[0] == FAIL and "not running" in r2[1], str(r2))
+        # N3: the poem's clock starts after both agents are idle, so a trailing mail-scene message is not line 1
+        pbus, psent = [], []
+        stale = {"id": "s", "ts": 0, "from": d.CLAUDE_PANE, "to": d.CODEX_PANE, "body": "Thanks, got your reply"}
+
+        def idle_then_trailing(*a, **k):
+            if not pbus:
+                stale["ts"] = time.time()
+                pbus.append(stale)
+                time.sleep(0.02)
+            return True
+        words = ["The tide is out", "gulls wheel over foam", "salt wind in my hair", "and the shore sings home"]
+
+        def poem_send(name, text):
+            psent.append(name)
+            base = time.time()
+            for k, w in enumerate(words):
+                pbus.append({"id": "p%d" % k, "ts": base + 0.01 * (k + 1), "from": d.CLAUDE_PANE if k % 2 == 0 else d.CODEX_PANE,
+                             "to": d.CODEX_PANE if k % 2 == 0 else d.CLAUDE_PANE, "body": ("Plan: I take lines 1 and 3, you take 2 and 4. %s" if k == 0 else "%s") % w})
+        d.send = poem_send
+        d.wait_idle = idle_then_trailing
+        d.wait_for = lambda cond, timeout, step=1.5: cond()
+        d.bus_msgs = lambda: sorted(pbus, key=lambda m: m["ts"])
+        d.peer_text_seen = lambda cli, body: True
+        d.nudge_typed = lambda cli: (1 if psent else 0)
+        d.nudge_log = lambda: ("16:01  nudged cA (cA:0.0) [1/30 this hour]\n16:01  nudged cA (cA:0.0) [2/30 this hour]\n"
+                               "16:02  nudged xA (xA:0.0) [1/30 this hour]\n16:02  nudged xA (xA:0.0) [2/30 this hour]\n") if psent else ""
+        d.final_reply = lambda cli, rid: "\n".join(words)
+        d.nudge_up = True
+        rp = d.scene_poem()
+        check("dance: scene_poem ignores a mail-scene message sent just before it (its clock starts after both agents are idle), "
+              "types only into Claude, and reads the four lines off the bus",
+              rp[0] == PASS and psent == [d.CLAUDE_PANE] and d.poem == words, "%s %s %s" % (rp, psent, d.poem))
+        del d.final_reply  # (the other stubs stay for the checks below, and go with the group after them)
+        d.nudge_up = False
+        # N4: a signal landing inside stop_nudge still runs the base teardown, and the signal goes on
+        order, saved_base = [], sl.Live.teardown
+        sl.Live.teardown = lambda self, failed: (order.append("base"), "kept")[1]
+
+        def interrupt(*a, **k):
+            raise KeyboardInterrupt()
+        d.tmux = interrupt
+        d.nudge_up = True
+        raised = False
+        try:
+            d.teardown(True)
+        except KeyboardInterrupt:
+            raised = True
+        sl.Live.teardown = saved_base
+        check("dance: a KeyboardInterrupt inside stop_nudge still runs the suite's teardown, then propagates",
+              order == ["base"] and raised, "%s %s" % (order, raised))
+        d.tmux = saved_tmux
+        d.nudge_up = False
+        # N6: a missing bus_nudge.py aborts at once and says where
+        real_repo = d.repo
+        d.repo = tempfile.mkdtemp(prefix="sn-norepo-", dir=d.root)
+        try:
+            d.start_nudge()
+            aborted = None
+        except sl.Abort as exc:
+            aborted = str(exc)
+        d.repo = real_repo
+        check("dance: start_nudge refuses a checkout with no bus_nudge.py", aborted is not None and "bus_nudge.py" in aborted, str(aborted))
+        # N5: the gate hold is counted in the runner's own naps (a stopped runner cannot use it up)
+        naps = []
+        gdir = tempfile.mkdtemp(prefix="sn-gate-", dir=d.root)
+        for f in ("0.shown", "done"):
+            open(os.path.join(gdir, f), "w").close()
+        gsaved = (d.tmux, d.hold, d.nap, d.pace)
+        d.tmux = lambda *a, **k: subprocess.CompletedProcess(a, 1, "", "")
+        d.hold = lambda *a, **k: None
+        d.nap = lambda secs: naps.append(secs)
+        d.pace = 1.0
+        d.drive_script("uni", gdir, 1, 30)
+        d.tmux, d.hold, d.nap, d.pace = gsaved
+        check("dance: a gated step waits GATE_HOLD in counted 0.25 s naps (6 at pace 1) before opening its gate, whatever the wall clock did",
+              naps == [0.25] * 6 and os.path.exists(os.path.join(gdir, "0.go")), str(naps))
+        for name in ("send", "wait_idle", "wait_for", "bus_msgs", "peer_text_seen", "nudge_typed", "nudge_log"):
+            delattr(d, name)
+        # teardown: the loop is ended first on every path, even when the sandbox's tmux is already gone
+        order, saved_base = [], sl.Live.teardown
+        sl.Live.teardown = lambda self, failed: (order.append("base"), "kept")[1]
+        d.nudge_up = True
+        d.panes.add(NUDGE_SESSION)
+        d.tmux = lambda *a, **k: order.append(a[0])
+        got = d.teardown(True)
+        check("dance: teardown kills the loop's session, then runs the suite's teardown (its result is returned)",
+              order == ["kill-session", "base"] and got == "kept" and not d.nudge_up and NUDGE_SESSION not in d.panes, str(order))
+        order.clear()
+        d.nudge_up = True
+
+        def gone(*a, **k):
+            raise FileNotFoundError("sandbox gone")
+        d.tmux = gone
+        got = d.teardown(True)
+        check("dance: teardown still runs the suite's teardown when the sandbox tmux is already gone",
+              order == ["base"] and got == "kept" and not d.nudge_up, str(order))
+        sl.Live.teardown = saved_base
+        d.tmux = saved_tmux
+        d.nudge_up = False
+        stopped = []
+        d.tmux = lambda *a, **k: stopped.append(a)
+        d.stop_nudge()
+        check("dance: stopping a loop that never started touches nothing", stopped == [])
+        d.nudge_up = True
+        d.stop_nudge()
+        d.stop_nudge()
+        check("dance: stop_nudge kills the session once and is safe to repeat", len(stopped) == 1 and stopped[0][0] == "kill-session", str(stopped))
+        d.tmux = saved_tmux
+        # R4: a deadline that has already passed still evaluates the condition once
+        rc_dir = tempfile.mkdtemp(prefix="sn-drive-", dir=d.root)
+        open(os.path.join(rc_dir, "done"), "w").close()
+        saved = (d.tmux, d.hold)
+        d.tmux = lambda *a, **k: subprocess.CompletedProcess(a, 1, "", "")  # has-session fails: the pane is gone
+        d.hold = lambda *a, **k: None
+        real_wait = d.wait_for
+        d.wait_for = lambda cond, timeout, step=1.5: None if timeout <= 0 else real_wait(cond, timeout, step)
+        d.nap = lambda secs: None
+        check("dance: drive_script reads a script that finished at the deadline as finished, not as a timeout",
+              d.drive_script("uni", rc_dir, 0, 0) is True)
+        del d.wait_for
+        d.tmux, d.hold = saved
+        del d.nap
         check("dance: realdirs is in Dance's own tables", "realdirs" in CHAPTERS and any(f == "realdirs" for f, _t, _s in FEATURES))
         d.record("mail", "both", PASS)
         d.record("realdirs", "both", PASS)

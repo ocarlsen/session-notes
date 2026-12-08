@@ -3,7 +3,7 @@
 // then `done` HELD until the film ends it. Run: node tests/dance_film_flow_test.ts (no TourKit, no models).
 // The runner honours SIGSTOP/SIGCONT/SIGTERM like the real one: stopped it makes no progress and ignores
 // SIGTERM, and it writes `running` only some time after it wakes from its title hold.
-import { dividerCol, endDance, FINAL_CAPTION, guardSignals, halfCols, makeEnder, makeUi, once, playFinish, playScene, rowsIn, runPhase, REALDIRS, withScan, type IO, type Say, type Scene, type Side, type UI } from "./live/dance_film_flow.ts";
+import { dividerCol, endDance, FINAL_CAPTION, guardSignals, halfCols, makeEnder, makeUi, once, parseScan, playFinish, playScene, rowsIn, runPhase, REALDIRS, withScan, type IO, type Say, type Scene, type Side, type UI } from "./live/dance_film_flow.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 let bad = 0;
@@ -261,6 +261,29 @@ const sayB: Say = { text: "say B", side: "codex", at: /prompt B/ };
   let ran = false;
   await withScan(base, async () => { ran = true; });
   check("F4: with no scan (a test, --check) the caption just runs", ran);
+}
+// R1: a hit from an interval scan that is still running when the caption ends still fails the film
+{
+  const base = { ...io, scan: undefined } as IO;
+  let n = 0;
+  const slowHit = async () => { n++; if (n === 1) { await sleep(300); return ["claude:leak term"]; } return []; };  // the panes were cleared: later scans read clean
+  let err = "";
+  try { await withScan({ ...base, scan: slowHit }, async () => { await sleep(120); }, 50); } catch (e: any) { err = String(e.message); }
+  check("R1: a hit found by a scan that finishes after the caption ended is still an error", /leak term/.test(err), err);
+  let m = 0;
+  const crash = async () => { m++; if (m === 1) { await sleep(200); throw new Error("scanner crashed"); } return []; };
+  err = "";
+  try { await withScan({ ...base, scan: crash }, async () => { await sleep(100); }, 50); } catch (e: any) { err = String(e.message); }
+  check("R1: a scan that crashes, even one finishing after the caption, is an error, never clean", /scanner crashed/.test(err), err);
+}
+// R2: only exit 0 with no output is clean, only exit 1 with hit lines is a hit, anything else is a loud error
+{
+  const tryScan = (code: number | null, out: string, err = "") => { try { return parseScan(code, out, err); } catch (e: any) { return String(e.message); } };
+  check("R2: exit 0 and no output is clean", JSON.stringify(tryScan(0, "")) === "[]");
+  check("R2: exit 1 with a pane:class line is a hit", JSON.stringify(tryScan(1, "claude:leak term\n")) === JSON.stringify(["claude:leak term"]));
+  check("R2: exit 1 with a traceback and no hit line is an error, not a hit and not clean", /scan failed/.test(String(tryScan(1, "", "Traceback (most recent call last):"))) && /Traceback/.test(String(tryScan(1, "", "Traceback (most recent call last):"))));
+  check("R2: exit 2 (window or pane unreadable) is an error", /scan failed \(rc 2\)/.test(String(tryScan(2, "", "scan-watch: tmux did not answer"))));
+  check("R2: exit 0 with output, and a null exit (killed), are errors", /scan failed/.test(String(tryScan(0, "x:y"))) && /scan failed/.test(String(tryScan(null, ""))));
 }
 // the whole scene: every caption (mid-scene say, and result caption) is scanned, and a hit stops the scene
 {

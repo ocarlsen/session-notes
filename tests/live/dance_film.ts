@@ -46,7 +46,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { closeSync, existsSync, lstatSync, mkdtempSync, openSync, readFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { FINAL_CAPTION, guardSignals, makeEnder, makeUi, playFinish, playScene, REALDIRS, REALDIRS_SUB, statusRowOf, type IO, type Scene } from "./dance_film_flow.ts";
+import { FINAL_CAPTION, guardSignals, makeEnder, makeUi, parseScan, playFinish, playScene, REALDIRS, REALDIRS_SUB, statusRowOf, type IO, type Scene } from "./dance_film_flow.ts";
 
 // TourKit is a separate checkout (run.ts loads this film and sets TOURKIT_HOME), so there is no relative path to its
 // types from here; the film only uses TermTour's documented methods (core/terminal.ts).
@@ -85,24 +85,23 @@ const SCENES: Scene[] = [
     sub: "Claude writes Codex a note over the bus, and a hook delivers it.",
     speed: 6,
     says: [
-      { side: "claude", at: /Send \S+ a short hello/, text: "Proves one agent can write another over the bus, with no human relaying." },
-      { side: "codex", at: /Mail has arrived\. Reply to whoever/, text: "The prompt only says mail arrived. The hook must supply the actual note." },
-      { side: "claude", at: /What is 2\+2/, text: "A neutral question, so Codex's reply can only arrive through the hook." },
+      { side: "claude", at: /Say hello to \S+ over the bus/, text: "One plain ask. Nothing is typed into Codex, so bus_nudge has to wake it." },
+      { side: "codex", at: /\[bus-nudge\] You have session-bus mail/, text: "bus_nudge saw mail waiting for an idle session and woke it. The hook put it in this turn." },
+      { side: "claude", at: /\[bus-nudge\] You have session-bus mail/, text: "bus_nudge saw the reply waiting for idle Claude and woke it. The hook put it in this turn." },
     ],
     caps: [
-      { text: "The note crossed the bus. A hook put it in Codex's next prompt.", side: "codex", at: [/MAIL[0-9a-z]{4,}/i, /Mail has arrived\. Reply to whoever/] },
-      { text: "Codex answered the same way. Claude saw the reply on its next prompt.", side: "claude", at: [/REPLY[0-9a-z]{4,}/i, /What is 2\+2/] },
-    ] },
+      { text: "The note and the reply both crossed the bus. Nobody typed into Codex." },
+    ], files: ["bus-nudge.txt"] },
   { id: "poem", title: "A poem, one line each",
     sub: "Two models write a poem over the bus, one line each.",
     speed: 6,
     says: [
-      { side: "claude", at: /Start a short poem about the sea/, text: "Claude writes the first line and mails it. Each model adds a line in turn." },
-      { side: "codex", at: /Mail from the other session has arrived/, text: "Again the prompt only says mail arrived. The poem so far comes by hook." },
-      { side: "claude", at: /Mail has arrived with the last line/, text: "Asked for the whole poem, Claude can only get it right if every line arrived." },
+      { side: "claude", at: /Let's write a four line poem/, text: "A plain ask for a shared poem. Nothing is typed into Codex, so bus_nudge wakes it each turn." },
+      { side: "codex", at: /\[bus-nudge\] You have session-bus mail/, text: "bus_nudge saw a line waiting for idle Codex and woke it. The hook put it in this turn." },
+      { side: "claude", at: /\[bus-nudge\] You have session-bus mail/, text: "Codex's line came back. bus_nudge woke Claude, and the hook put it in this turn." },
     ],
     caps: [
-      { text: "Each line travels the bus with a tag. Both transcripts must hold all four.", side: "claude", at: [/P[12][CX][0-9a-z]{4,}/i, /My line:/] },
+      { text: "Four lines crossed the bus in order. Claude printed the whole poem." },
     ], files: ["poem.txt"] },
   { id: "guard", title: "The guard says no",
     sub: "Claude is asked to edit a file on main, and a guard refuses.",
@@ -162,8 +161,10 @@ const SCENES: Scene[] = [
     note: { match: /uninstall a user runs/, text: "One uninstall per agent, run for real." },
     says: [
       { side: "claude", at: /\$ sh install\.sh --uninstall --all/, text: "The first uninstall takes Claude Code's setup back out." },
+      // The count line of the FIRST uninstall: it shows while the second command is still held at its gate, so this
+      // caption never needs the second command line and its count on screen together (that output can fill the pane).
+      { side: "claude", at: /Removed \d+ of \d+ item/, text: "Each uninstall lists every item it removes, then counts them." },
       { side: "claude", at: /\$ sh install\.sh --uninstall --codex/, text: "The second takes the Codex setup out the same way." },
-      { side: "claude", at: /Removed \d+ of \d+ item/, after: /\$ sh install\.sh --uninstall --codex/, text: "Each uninstall lists every item it removes, then counts them." },
     ],
     caps: [{ text: "Links, hooks and memory files are checked against before." }],
     files: ["uninstall-claude.txt", "uninstall-codex.txt"] },
@@ -197,25 +198,17 @@ const rawIo: IO = {
   status, freeze: rawFreeze, sleep, until,
   logFilled: (name) => { const f = join(logs(), name); return existsSync(f) && readFileSync(f, "utf8").trim() !== ""; },
 };
-/** One pass of the screen guard over the dance's watch window (selftest_live.py --scan-watch): the hit lines
- *  (`<pane>:<classes>`), [] when clean. When the window cannot be read (the dance is ending) it says so once and
- *  reports clean: the runner's own guard is running again by then. */
-let scanSaid = false;
-const scan = (): Promise<string[]> => new Promise((resolve) => {
+/** One pass of the screen guard over the dance's watch window (selftest_live.py --scan-watch): the hit lines, [] when
+ *  clean; a crashed scanner or an unreadable window rejects (see parseScan in dance_film_flow.ts). */
+const scan = (): Promise<string[]> => new Promise((resolve, reject) => {
   const args = [join(REPO, "tests/live/selftest_live.py"), "--scan-watch"];
   if (existsSync(LEAK_TERMS)) args.push("--leak-terms", LEAK_TERMS);
   const p = spawn("python3", args, { cwd: REPO, stdio: ["ignore", "pipe", "pipe"] });
   let out = "", err = "";
   p.stdout!.on("data", (b) => { out += b; });
   p.stderr!.on("data", (b) => { err += b; });
-  p.on("error", () => resolve([]));
-  p.on("close", (code) => {
-    if (code === 1) resolve(out.split("\n").filter(Boolean));
-    else {
-      if (code !== 0 && !scanSaid) { scanSaid = true; console.log(`dance: the film's screen scan could not read the watch window (rc ${code}): ${err.trim().slice(0, 200)}`); }
-      resolve([]);
-    }
-  });
+  p.on("error", (e) => reject(new Error(`the film's screen scan could not start: ${e.message}`)));
+  p.on("close", (code) => { try { resolve(parseScan(code, out, err)); } catch (e) { reject(e); } });
 });
 const io: IO = {
   status, freeze, sleep, until, scan: CHECK ? undefined : scan,
