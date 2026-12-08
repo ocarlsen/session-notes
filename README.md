@@ -73,7 +73,7 @@ Each command keeps to the rule:
 | Command | What it does | What it never does |
 | --- | --- | --- |
 | `handoff_session` | Starts a new, named Claude Code session in tmux and records which session launched it. `--prompt` starts it working; `--spec` parks the task until you type in the new pane. | Type into a session that already exists. |
-| `session_peers` | Lists the live sessions, working or idle. `--tree` shows who launched whom; `--peek` shows one session's screen. | Anything but read. |
+| `session_peers` | Lists the live agent sessions (Claude Code and Codex), working or idle. `--tree` shows who launched whom; `--peek` shows one session's screen. | Anything but read. |
 | `bcast` | Types one line into one session (`--to`) or all of them, from your own shell or a `!` line in any session, prefixed `[user via bcast]` and logged. It is how you answer the worker waiting at "commit it?" without walking to its pane. | Run from a hook or a schedule. It is a command for a person at a shell. |
 
 Sessions still talk to each other with Claude Code's own
