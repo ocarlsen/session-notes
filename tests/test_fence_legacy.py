@@ -559,6 +559,16 @@ def test_old_store_path(tmp):
     shared path are not."""
     b = dd.project_box(tmp, "oldpath")
     other = dd.project_box(tmp, "oldpath-unmig", scope="later")
+    # a sibling scope whose root extends pilot's (slug pilot -> pilot-site), NOT opted in: its tool
+    # names its own live Codex store, which starts with pilot's Codex store path
+    site = os.path.join(b.home, "pilot-site")
+    os.makedirs(site)
+    with open(b.cfg, "a") as fh:
+        fh.write('\n[[scopes]]\nname = "site"\nroot = "%s"\n' % site)
+    site_codex = os.path.join(b.codex, "session-notes", "projects", notes_config.encode_project_dir(site))
+    check("fixture: the sibling's Codex store path starts with pilot's",
+          site_codex.startswith(b.pold_codex) and site_codex != b.pold_codex, (site_codex, b.pold_codex))
+    w(os.path.join(site, "bin", "t.py"), "STORE = '%s/RESUME.md'\nOLD = '%s-old'\n" % (site_codex, b.pold_codex))
     tool = os.path.join(b.project, "bin", "tool.py")
     w(tool, "RESUME = '%s/RESUME.md'\n" % b.pold_claude.replace(b.home, "~", 1))
     for agent in notes_config.AGENTS:
@@ -572,6 +582,11 @@ def test_old_store_path(tmp):
         check("old store path (%s): a tool naming the old Claude store (~ spelling) is a finding" % agent,
               rc == 1 and "still name the old store" in out and "SHARED STORE pilot" in out
               and disp(b, tool) + ":1" in out and disp(b, b.pshared) in out, (rc, out, err))
+        check("old store path (%s): a sibling scope whose slug extends the migrated one is not flagged" % agent,
+              "t.py" not in out, (rc, out, err))
+    w(tool, "RESUME = '%s/RESUME.md'\n" % b.pold_claude.replace(b.home, "$HOME", 1))
+    rc, out, err = b.run(BB, "--agent", "claude", "check")
+    check("old store path: the $HOME/ spelling is a finding", disp(b, tool) + ":1" in out, (rc, out, err))
     os.remove(tool)
     skill = os.path.join(b.claude, "skills", "x", "SKILL.md")
     w(skill, "Read %s/RESUME.md first.\n" % b.pold_codex)
@@ -583,6 +598,9 @@ def test_old_store_path(tmp):
     rc, out, err = b.run(BB, "--agent", "claude", "check")
     check("old store path: a boot file naming the old store is a finding in Claude's check",
           "still name the old store" in out and "CLAUDE.md:2" in out, (rc, out, err))
+    rc, out, err = b.run(BB, "--agent", "codex", "check")
+    check("old store path: Codex's check does not scan Claude's boot set",
+          "still name the old store" not in out, (rc, out, err))
     w(os.path.join(b.project, "CLAUDE.md"), "# pilot\n@%s/RESUME.md\n" % b.pshared)
     w(os.path.join(b.project, "bin", ".folded", "old.py"), "p = '%s'\n" % b.pold_claude)
     w(os.path.join(b.project, "bin", "ok.py"), "p = '%s'\n" % b.pshared)

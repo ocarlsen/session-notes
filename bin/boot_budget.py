@@ -499,20 +499,23 @@ def late_write_findings():
 
 # Where a hard-coded store path lives: the agent homes' and the scope roots' tool and skill folders
 # (one level of nesting under a root too, for a checkout kept inside its scope folder), plus every
-# opted-in scope's boot set. Not the stores themselves, and not memory notes: a note that MENTIONS an
-# old path is history; a script, skill or boot file that names one sends the next session there.
+# opted-in scope's boot set (its @imported RESUME.md and MEMORY.md included: a session follows those
+# too, which is how a stale prose pointer sends it to the old store). Memory notes outside the boot
+# set are not scanned: a note nobody boots that MENTIONS an old path is history.
 OLD_PATH_HOME_DIRS = ("bin", "skills", "hooks", "commands", "agents")
 OLD_PATH_ROOT_GLOBS = ("bin", os.path.join(".claude", "skills"), os.path.join(".claude", "commands"),
                        os.path.join("*", "bin"), os.path.join("*", ".claude", "skills"))
-OLD_PATH_SKIP_DIRS = {".git", ".folded", ".backups", "__pycache__", "node_modules"}
+OLD_PATH_SKIP_DIRS = {".git", ".folded", ".backups", "__pycache__", "node_modules", "state"}
 OLD_PATH_MAX_BYTES = 2_000_000
 
 
 def _old_store_needles(cfg):
-    """{needle: (label, old store, shared store)} for each MIGRATED shared store (a completed-migration
-    record exists). The needle is the old store path's last three components (`projects/<slug>/memory`
-    for Claude), so it matches the absolute, the `~/` and the `$HOME/` spelling alike. A path built
-    from separate segments (os.path.join("projects", slug, "memory")) is not matched."""
+    """{needle regex: (label, old store, shared store)} for each MIGRATED shared store (a
+    completed-migration record exists). The needle is the old store path's last three components
+    (`projects/<slug>/memory` for Claude), so any spelling that keeps them matches (absolute, `~/`,
+    `$HOME/` when those three sit below home). It must end at a path boundary: a Codex store ends in
+    the bare slug, and a sibling scope's slug can extend it (`app` / `app-infra`). A path built from
+    separate segments (os.path.join("projects", slug, "memory")) is not matched."""
     import shared_store
     targets = [("SHARED STORE %s" % s["name"], s) for s in cfg.get("scopes", []) if s.get("shared_store")]
     if notes_config.global_shared(cfg):
@@ -524,7 +527,8 @@ def _old_store_needles(cfg):
         for old in shared_store.legacy_stores(cfg, scope).values():
             parts = os.path.normpath(old).split(os.sep)
             if len(parts) >= 3:
-                out["/".join(parts[-3:])] = (label, old, scope["store"])
+                needle = re.compile(re.escape("/".join(parts[-3:])) + r"(?![A-Za-z0-9_.-])")
+                out[needle] = (label, old, scope["store"])
     return out
 
 
@@ -536,7 +540,7 @@ def _old_path_scan_files(cfg, include_boot):
             dirs += [os.path.join(_tilde(home), d) for d in OLD_PATH_HOME_DIRS]
     for s in cfg.get("scopes", []):
         for pat in OLD_PATH_ROOT_GLOBS:
-            dirs += glob.glob(os.path.join(_tilde(s["root"]), pat))
+            dirs += glob.glob(os.path.join(glob.escape(_tilde(s["root"])), pat))
     files = []
     for d in dirs:
         for dp, dn, fn in os.walk(d):
@@ -575,7 +579,7 @@ def old_store_path_findings(include_boot=True):
             continue
         for n, line in enumerate(text.splitlines(), 1):
             for needle, (label, old, shared) in needles.items():
-                if needle in line:
+                if needle.search(line):
                     hits.setdefault((label, old, shared), []).append("%s:%d" % (_display(f), n))
     out = []
     for (label, old, shared), where in sorted(hits.items()):
