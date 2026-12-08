@@ -553,6 +553,52 @@ def test_dest_problem_warning(tmp):
     check("dest warning: everything written sits under the sandbox", b.under(tg.snap(b.home).keys()))
 
 
+def test_old_store_path(tmp):
+    """A tool, skill or boot file that still NAMES a migrated store's old path is a finding (both
+    agents for tools and skills, Claude for its boot set); history dirs, unmigrated scopes and the
+    shared path are not."""
+    b = dd.project_box(tmp, "oldpath")
+    other = dd.project_box(tmp, "oldpath-unmig", scope="later")
+    tool = os.path.join(b.project, "bin", "tool.py")
+    w(tool, "RESUME = '%s/RESUME.md'\n" % b.pold_claude.replace(b.home, "~", 1))
+    for agent in notes_config.AGENTS:
+        rc, out, err = b.run(BB, "--agent", agent, "check")
+        check("old store path (%s): no finding before the scope migrates" % agent,
+              "still name the old store" not in out, (rc, out, err))
+    rc, out, err = b.run(SS, "migrate", "--scope", "pilot")
+    check("fixture: scope migrates", rc == 0, out + err)
+    for agent in notes_config.AGENTS:
+        rc, out, err = b.run(BB, "--agent", agent, "check")
+        check("old store path (%s): a tool naming the old Claude store (~ spelling) is a finding" % agent,
+              rc == 1 and "still name the old store" in out and "SHARED STORE pilot" in out
+              and disp(b, tool) + ":1" in out and disp(b, b.pshared) in out, (rc, out, err))
+    os.remove(tool)
+    skill = os.path.join(b.claude, "skills", "x", "SKILL.md")
+    w(skill, "Read %s/RESUME.md first.\n" % b.pold_codex)
+    rc, out, err = b.run(BB, "--agent", "codex", "check")
+    check("old store path: a skill naming the old Codex store (absolute spelling) is a finding",
+          "still name the old store" in out and disp(b, skill) + ":1" in out, (rc, out, err))
+    os.remove(skill)
+    w(os.path.join(b.project, "CLAUDE.md"), "# pilot\n@%s/RESUME.md\n" % b.pold_claude)
+    rc, out, err = b.run(BB, "--agent", "claude", "check")
+    check("old store path: a boot file naming the old store is a finding in Claude's check",
+          "still name the old store" in out and "CLAUDE.md:2" in out, (rc, out, err))
+    w(os.path.join(b.project, "CLAUDE.md"), "# pilot\n@%s/RESUME.md\n" % b.pshared)
+    w(os.path.join(b.project, "bin", ".folded", "old.py"), "p = '%s'\n" % b.pold_claude)
+    w(os.path.join(b.project, "bin", "ok.py"), "p = '%s'\n" % b.pshared)
+    with open(os.path.join(b.project, "bin", "blob.bin"), "wb") as fh:
+        fh.write(b"\xff\xfe" + b.pold_claude.encode() + b"\x00")
+    w(os.path.join(other.project, "bin", "later.py"), "p = '%s'\n" % other.pold_claude)
+    for agent in notes_config.AGENTS:
+        rc, out, err = b.run(BB, "--agent", agent, "check")
+        check("old store path (%s): .folded history, the shared path and a binary file "
+              "are silent" % agent, "still name the old store" not in out, (rc, out, err))
+    rc, out, err = other.run(BB, "--agent", "claude", "check")
+    check("old store path: an UNMIGRATED scope's old path is not a finding (it is still the live store)",
+          "still name the old store" not in out, (rc, out, err))
+    check("everything written sits under the sandbox", b.under(tg.snap(b.home).keys()))
+
+
 def test_nightly_counts():
     import nightly_check
     text = "SHARED STORE a: x\nGLOBAL STORE: y\nFILE z\n"
@@ -567,7 +613,8 @@ def main():
         test_nightly_counts()
         for fn in (test_global_write_fence, test_late_write_global, test_late_write_scope,
                    test_fold_late_hard_cases, test_fence_edges, test_fence_identity,
-                   test_fence_hardlink_backstop, test_fold_late_nits, test_dest_problem_warning):
+                   test_fence_hardlink_backstop, test_fold_late_nits, test_dest_problem_warning,
+                   test_old_store_path):
             fn(tmp)
     finally:
         if real_home is not None:

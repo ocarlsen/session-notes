@@ -497,6 +497,96 @@ def late_write_findings():
     return out
 
 
+# Where a hard-coded store path lives: the agent homes' and the scope roots' tool and skill folders
+# (one level of nesting under a root too, for a checkout kept inside its scope folder), plus every
+# opted-in scope's boot set. Not the stores themselves, and not memory notes: a note that MENTIONS an
+# old path is history; a script, skill or boot file that names one sends the next session there.
+OLD_PATH_HOME_DIRS = ("bin", "skills", "hooks", "commands", "agents")
+OLD_PATH_ROOT_GLOBS = ("bin", os.path.join(".claude", "skills"), os.path.join(".claude", "commands"),
+                       os.path.join("*", "bin"), os.path.join("*", ".claude", "skills"))
+OLD_PATH_SKIP_DIRS = {".git", ".folded", ".backups", "__pycache__", "node_modules"}
+OLD_PATH_MAX_BYTES = 2_000_000
+
+
+def _old_store_needles(cfg):
+    """{needle: (label, old store, shared store)} for each MIGRATED shared store (a completed-migration
+    record exists). The needle is the old store path's last three components (`projects/<slug>/memory`
+    for Claude), so it matches the absolute, the `~/` and the `$HOME/` spelling alike. A path built
+    from separate segments (os.path.join("projects", slug, "memory")) is not matched."""
+    import shared_store
+    targets = [("SHARED STORE %s" % s["name"], s) for s in cfg.get("scopes", []) if s.get("shared_store")]
+    if notes_config.global_shared(cfg):
+        targets.append(("GLOBAL STORE", shared_store.global_scope(cfg)))
+    out = {}
+    for label, scope in targets:
+        if shared_store._read_migration_manifest(scope["store"]) is None:
+            continue
+        for old in shared_store.legacy_stores(cfg, scope).values():
+            parts = os.path.normpath(old).split(os.sep)
+            if len(parts) >= 3:
+                out["/".join(parts[-3:])] = (label, old, scope["store"])
+    return out
+
+
+def _old_path_scan_files(cfg, include_boot):
+    import glob
+    dirs = []
+    for home in (cfg["paths"].get("claude_home"), cfg.get("agent", {}).get("codex_home")):
+        if home:
+            dirs += [os.path.join(_tilde(home), d) for d in OLD_PATH_HOME_DIRS]
+    for s in cfg.get("scopes", []):
+        for pat in OLD_PATH_ROOT_GLOBS:
+            dirs += glob.glob(os.path.join(_tilde(s["root"]), pat))
+    files = []
+    for d in dirs:
+        for dp, dn, fn in os.walk(d):
+            dn[:] = [x for x in dn if x not in OLD_PATH_SKIP_DIRS]
+            files += [os.path.join(dp, x) for x in fn]
+    if include_boot:
+        for s in cfg.get("scopes", []):
+            if s.get("shared_store"):
+                files += boot_files_for_scope(s["root"])
+    seen, out = set(), []
+    for f in files:
+        real = os.path.realpath(f)
+        if real not in seen and os.path.isfile(real):
+            seen.add(real)
+            out.append(f)
+    return sorted(out)
+
+
+def old_store_path_findings(include_boot=True):
+    """One finding per migrated store whose OLD per-agent path is still named by a tool, skill, hook
+    or boot file: the next session or job that follows it reads a frozen snapshot or writes where no
+    agent boots from (late_write_findings catches the write after the fact; this catches the pointer
+    before it fires). Silent when clean. Binary and unreadable files are skipped."""
+    cfg = _cfg()
+    needles = _old_store_needles(cfg)
+    if not needles:
+        return []
+    hits = {}
+    for f in _old_path_scan_files(cfg, include_boot):
+        try:
+            if os.path.getsize(f) > OLD_PATH_MAX_BYTES:
+                continue
+            with open(f, encoding="utf-8") as fh:
+                text = fh.read()
+        except (OSError, UnicodeDecodeError):
+            continue
+        for n, line in enumerate(text.splitlines(), 1):
+            for needle, (label, old, shared) in needles.items():
+                if needle in line:
+                    hits.setdefault((label, old, shared), []).append("%s:%d" % (_display(f), n))
+    out = []
+    for (label, old, shared), where in sorted(hits.items()):
+        shown = ", ".join(where[:LATE_LIST_MAX])
+        more = f" (+{len(where) - LATE_LIST_MAX} more)" if len(where) > LATE_LIST_MAX else ""
+        out.append(f"{label}: {len(where)} line(s) in tools, skills or boot files still name the old store "
+                   f"{_display(old)}: {shown}{more}. Point them at {_display(shared)}; a frozen copy is read or "
+                   f"a write lands where no agent boots from.")
+    return out
+
+
 def shared_store_findings():
     """One finding per shared-store scope whose Claude settings do not point native auto memory
     at the shared store: until `autoMemoryDirectory` is set in the scope's
@@ -1027,6 +1117,7 @@ def codex_check_mode():
     violations = codex_violations(reports)
     violations.extend(unmigrated_findings())
     violations.extend(late_write_findings())
+    violations.extend(old_store_path_findings(include_boot=False))
     violations.extend(global_common_findings())
     violations.extend(registered_limit_findings())
     violations.extend(blind_lines())
@@ -1087,6 +1178,7 @@ def check_mode():
     violations.extend(unlisted_claude_md_findings())
     violations.extend(unmigrated_findings())
     violations.extend(late_write_findings())
+    violations.extend(old_store_path_findings())
     violations.extend(shared_store_findings())
     violations.extend(global_store_findings())
     violations.extend(blind_lines())
