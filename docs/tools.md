@@ -35,6 +35,27 @@ The README covers the install and the pieces most people use first: the skills, 
 - **RESUME.md** is the only channel from one session to the next. A
   conversation does not carry over; whatever the next session needs to pick
   up has to be written there.
+- **Auto memory is assumed on** (Claude Code's default; measured on Claude Code 2.1.322).
+  Each project's `MEMORY.md` loads natively, cut at its first 200 lines, with no
+  per-project setting, so do not also `@import` it (harmless when the paths match, but
+  redundant). The global store is imported from `~/.claude/CLAUDE.md` and loads once in the
+  home folder when the paths match: Claude Code dedups by path string, not by realpath. A
+  git repo or worktree reads the main repo's store; outside a repo the launch folder's.
+  Users who turn auto memory off must `@import` each scope's `MEMORY.md` themselves.
+  `boot_budget.py report` shows which is which. Codex has no native auto memory and is
+  unaffected: its boot set is the hook's own load (docs/codex.md).
+  - **Settings sources.** `autoMemoryEnabled: false` counts from `<config>/settings.json`
+    (user level) or a project's `.claude/settings.json` / `settings.local.json`;
+    `<config>/settings.local.json` is not a user-level source. The home folder's
+    `~/.claude/settings.json` and `settings.local.json` are the project settings of `~`.
+  - **A separate `CLAUDE_CONFIG_DIR` that shares `projects/` by symlink** can load the home
+    index twice: the full import (spelled via `~/.claude/projects/...`) and the native copy
+    (spelled via the symlink, cut at 200 lines). `boot_budget.py check` reports it; the fix
+    is `"autoMemoryEnabled": false` in `<home>/.claude/settings.local.json`, which costs
+    nothing because the home index is imported.
+  - **External imports.** A project `CLAUDE.md` import that points outside the project loads
+    only after Claude Code's one-time approval (unapproved, for example headless on a fresh
+    clone, it does not load); `boot_budget.py` cannot see approval and counts it as loaded.
 - **Budgets.** Everything imported at boot competes for the same prefix.
   `boot_budget.py` keeps each file under a ceiling, and
   `memory_hygiene_canary.py` checks that index and files agree.
@@ -548,7 +569,8 @@ reads its own store again with no rerun. (2) For Claude, run
 `@import` block in CLAUDE.md to point at the per-agent (old) global store, or removes the block if
 CLAUDE.md already imports those files itself. (3) If you set `autoMemoryDirectory` for your home folder
 (`shared_store.py settings-line --scope global`), remove that line from
-`<home>/.claude/settings.local.json`. The old stores were copied, never moved, so they are still there;
+`<home>/.claude/settings.local.json`. (Keep that line while you use the shared store: with it, a session in your
+home folder loads the shared index once; without it Claude also reads the old home store natively.) The old stores were copied, never moved, so they are still there;
 anything written to the shared store since is not copied back.
 
 `[global] shared = true` in the config makes the GLOBAL store one store shared by your installed agents, at

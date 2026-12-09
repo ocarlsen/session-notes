@@ -49,9 +49,13 @@ plain Python 3.9+ with no dependencies.
   or keep its own file. Detail: docs/tools.md.
 
 A project's store defaults to the folder Claude Code already keeps for it,
-`~/.claude/projects/<project>/memory/`, so auto memory loads its index at
-startup; the project's `CLAUDE.md` imports `RESUME.md`. The next morning, a
-fresh session asks "where were we?" and memory answers.
+`~/.claude/projects/<project>/memory/`. Auto memory is assumed on (Claude Code's
+default), so each project's `MEMORY.md` loads natively with no per-project setting;
+the project's `CLAUDE.md` imports `RESUME.md`. Do not also `@import` a project's own
+`MEMORY.md`: it is harmless when the paths match, but redundant. The global store is
+imported from `~/.claude/CLAUDE.md` and loads once in the home folder when the paths
+match. If you turn auto memory off, `@import` each project's `MEMORY.md` yourself.
+The next morning, a fresh session asks "where were we?" and memory answers.
 
 ## The rule: only you type
 

@@ -5,20 +5,28 @@ Claude Code loads a boot set of instruction files at session start: the global
 `<CLAUDE_CONFIG_DIR>/CLAUDE.md`, plus the CLAUDE.md files from `~` down to the cwd's
 scope root, each recursively `@import`-ing more files (memory indexes, RESUME notes,
 running logs, ...). It warns when the TOTAL exceeds 150,000 chars. Separately,
-Claude Code's NATIVE auto memory (on unless settings `autoMemoryEnabled` is false in
-`settings.json` or `settings.local.json` -- the local file overrides the shared one --
-or env `CLAUDE_CODE_DISABLE_AUTO_MEMORY` is one of "1"/"true"/"yes") independently loads
-`<CLAUDE_CONFIG_DIR>/projects/<cwd-slug>/memory/MEMORY.md`, TRUNCATED at
-`NATIVE_AUTO_MEMORY_CAP` (Claude Code reports this as ~24.4KB), for whatever scope a
-session starts in -- and when THAT file is also reached via an `@import` in the
-CLAUDE.md chain, it loads TWICE: once at its full size via the import, once (capped) via
-native auto memory. If you @import your stores yourself, turning auto memory off is
-what keeps every index from double-loading.
+Claude Code's NATIVE auto memory (the assumed default: on unless `autoMemoryEnabled` is
+false in a project's `.claude/settings.json` / `settings.local.json` or in the user-level
+`<CLAUDE_CONFIG_DIR>/settings.json`, or env `CLAUDE_CODE_DISABLE_AUTO_MEMORY` is one of
+"1"/"true"/"yes") loads the project's MEMORY.md, cut at the first 200 lines (and
+`NATIVE_AUTO_MEMORY_CAP` chars), for whatever scope a session starts in. Measured on
+Claude Code 2.1.322:
+  - `<config>/settings.local.json` is NOT a user-level settings source; the home folder's
+    `~/.claude/settings.json` and `settings.local.json` are the PROJECT settings of `~`.
+    Precedence: project local > project shared > user.
+  - The native store is picked from the git repo root (a repo subfolder or a worktree
+    reads the main repo's store); outside a repo it is the launch folder.
+  - Dedup is by PATH STRING after `~` expansion, not realpath. A scope that @imports its
+    native MEMORY.md by the very same path loads it ONCE, in full, as the import. Only a
+    different spelling of the same file (a symlinked config dir's `projects/`) loads it
+    TWICE: the full import plus the native copy.
+So with auto memory on a scope needs no @import of its own MEMORY.md, and users who turn
+auto memory off must @import each scope's MEMORY.md themselves.
 
 This script is the single source of truth for:
   - what the boot set for a given scope root actually is (import resolution)
   - the per-file and total char budgets
-  - whether a scope's native auto memory store double-loads with its @import
+  - whether a scope's native auto memory store really double-loads with its @import
 
 Other scripts (`memory_hygiene_canary.py`, `memory_index_lint.py`, a pre-commit hook)
 call into this module rather than re-deriving any of the above.
@@ -440,15 +448,50 @@ def shared_scope_for(root):
     return None
 
 
+def _repo_root(root):
+    """The git repo root that native auto memory keys its store on, for a folder inside a
+    repo or a linked worktree (a worktree resolves to the MAIN repo). Walks up for `.git`;
+    a `.git` file is followed through its `gitdir:` and that dir's `commondir`. Never
+    spawns git. None when there is no repo or anything is unreadable."""
+    cur = os.path.abspath(_tilde(root))
+    while True:
+        dot = os.path.join(cur, ".git")
+        try:
+            if os.path.isdir(dot):
+                return cur
+            if os.path.isfile(dot):
+                with open(dot, encoding="utf-8", errors="replace") as fh:
+                    first = fh.readline().strip()
+                if not first.startswith("gitdir:"):
+                    return None
+                gitdir = os.path.normpath(os.path.join(cur, first[len("gitdir:"):].strip()))
+                with open(os.path.join(gitdir, "commondir"), encoding="utf-8", errors="replace") as fh:
+                    common = os.path.normpath(os.path.join(gitdir, fh.readline().strip()))
+                if os.path.basename(common) != ".git":
+                    return None
+                return os.path.dirname(common)
+        except OSError:
+            return None
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return None
+        cur = parent
+
+
 def native_memory_path(root):
     """Where Claude Code's native auto memory reads MEMORY.md for sessions started at `root`.
-    For a scope that opted into a shared store that is the shared store (the scope's
-    .claude/settings.local.json points autoMemoryDirectory there; shared_store_findings()
-    checks it does), not the per-harness projects/ folder."""
+    An `autoMemoryDirectory` setting decides first; else a scope that opted into a shared
+    store reads the shared store (shared_store_findings() checks the setting is there);
+    else <config>/projects/<slug>/memory, where the slug names the git repo root when `root`
+    is inside a repo or worktree, else the launch folder."""
+    custom = _auto_memory_directory(root)
+    if custom:
+        return os.path.join(custom, "MEMORY.md")
     shared = shared_scope_for(root)
     if shared:
         return os.path.join(shared["store"], "MEMORY.md")
-    return os.path.join(_config_dir(), "projects", scope_slug(root), "memory", "MEMORY.md")
+    base = _repo_root(root) or root
+    return os.path.join(_config_dir(), "projects", scope_slug(base), "memory", "MEMORY.md")
 
 
 def unmigrated_findings():
@@ -666,6 +709,18 @@ def global_store_findings():
         if os.path.isfile(f) and os.path.realpath(f) not in boot:
             out.append(f"GLOBAL STORE: Claude's boot set does not import {_display(f)}. "
                        f"Run: rules_block.py global-import --file {_display(claude_md)}")
+    old_home = os.path.join(cfg["paths"]["claude_global_store"], "MEMORY.md")
+    # Claude reads the home store natively only at <config dir>/projects/<slug of ~>/memory, with
+    # no autoMemoryDirectory: a custom paths.global_store, or a config dir that differs from
+    # paths.claude_home, makes old_home a file Claude does not read.
+    native_home = os.path.join(_config_dir(cfg), "projects", scope_slug("~"), "memory", "MEMORY.md")
+    if (is_auto_memory_enabled("~") and os.path.isfile(old_home)
+            and os.path.realpath(old_home) == os.path.realpath(native_home)):
+        got = _auto_memory_directory("~")
+        if got is None or os.path.realpath(got) != os.path.realpath(store):
+            out.append(f"GLOBAL STORE: auto memory is on at ~ and the old home store {_display(old_home)} still "
+                       f"has a MEMORY.md, so Claude keeps reading it natively beside the shared store "
+                       f"(autoMemoryDirectory is {got!r}). Run: shared_store.py settings-line --scope global")
     for old in (cfg["paths"]["claude_global_store"], cfg["paths"]["codex_global_store"]):
         for f in boot:
             if notes_config._under(f, old):
@@ -695,16 +750,11 @@ def _read_settings(path, scope):
 
 
 def _settings_value(key):
-    """Merge <config_dir>/settings.json and settings.local.json for `key`, with
-    settings.local.json (checked second, so it wins) overriding the shared file.
-    Returns None if neither file sets the key (an unreadable one is recorded as blind)."""
-    value = None
-    for name in ("settings.json", "settings.local.json"):
-        p = os.path.join(_config_dir(), name)
-        data = _read_settings(p, "user settings")
-        if data is not None and key in data:
-            value = data[key]
-    return value
+    """`key` from the USER-level <config_dir>/settings.json, or None. settings.local.json in
+    the config dir is not a user-level source (measured on Claude Code 2.1.322). An
+    unreadable file is recorded as blind."""
+    data = _read_settings(os.path.join(_config_dir(), "settings.json"), "user settings")
+    return data[key] if data is not None and key in data else None
 
 
 def _project_settings_value(root, key):
@@ -733,6 +783,31 @@ def is_auto_memory_enabled(root=None):
     return value is not False
 
 
+def _auto_memory_directory(root):
+    """The `autoMemoryDirectory` that applies at `root` as an absolute path, or None. Honored
+    only from the project's own .claude/settings.local.json, then user-level
+    <config>/settings.json (never from a shared project settings file)."""
+    # Claude Code's own handling of a relative, empty or whitespace-only value was not measured;
+    # this is the conservative reading: a relative value is anchored (project root for the
+    # project file, home folder for the user file) and a blank project value defers to the user one.
+    proj_root = os.path.abspath(_tilde(root))
+    val = None
+    base = HOME
+    data = _read_settings(os.path.join(proj_root, ".claude", "settings.local.json"), root)
+    if data is not None and isinstance(data.get("autoMemoryDirectory"), str) \
+            and data["autoMemoryDirectory"].strip():
+        val = data["autoMemoryDirectory"]
+        base = proj_root
+    else:
+        val = _settings_value("autoMemoryDirectory")
+    if not isinstance(val, str) or not val.strip():
+        return None
+    path = _tilde(val.strip())
+    if not os.path.isabs(path):
+        path = os.path.join(base, path)
+    return os.path.normpath(path)
+
+
 def budget_for(path, cfg=None):
     """Return the per-file budget for `path`, matched by realpath against budget_table()
     keys. None if unbudgeted."""
@@ -744,14 +819,22 @@ def budget_for(path, cfg=None):
     return None
 
 
+def _same_string(a, b):
+    """Claude Code dedups an @import against the native store by PATH STRING after `~`
+    expansion, not by realpath (measured on 2.1.322)."""
+    return os.path.normpath(_tilde(a)) == os.path.normpath(_tilde(b))
+
+
 def scope_report(root):
     """Return a dict describing one scope's boot set: files (with chars/budget), the
-    scope total (with the native-auto memory double-load folded in when it applies),
-    and which file(s) double-loaded.
+    scope total (with a real double load folded in when it applies), `double_load` (files
+    that load twice), and `imported_native` (files imported by the very path native auto
+    memory reads: they load once, in full, as the import).
 
-    The native auto memory load is CAPPED (NATIVE_AUTO_MEMORY_CAP, ~24.4KB per
-    Claude Code) even when the @import'd copy is larger, so a doubled file adds
-    min(chars, NATIVE_AUTO_MEMORY_CAP) for its second load, not its full size twice.
+    A file doubles only when the @import spells the native store's path differently from
+    native auto memory (same realpath, different string, e.g. a symlinked config dir's
+    projects/). Its native copy is CAPPED (200 lines, NATIVE_AUTO_MEMORY_CAP chars), so the
+    second load adds min(chars, cap), not its full size twice.
     """
     files = boot_files_for_scope(root)
     native = native_memory_path(root)
@@ -761,17 +844,21 @@ def scope_report(root):
     entries = []
     total = 0
     double_load = []
+    imported_native = []
     for f in files:
         if not os.path.isfile(f):
             continue
         chars = char_count(f, root)
         budget = budget_for(f)
-        doubled = bool(auto_on and native_rp and os.path.realpath(f) == native_rp)
+        same_file = bool(auto_on and native_rp and os.path.realpath(f) == native_rp)
+        doubled = same_file and not _same_string(f, native)
         entries.append({"path": f, "chars": chars, "budget": budget, "doubled": doubled})
         total += chars
         if doubled:
-            total += native_load_chars(f)
+            total += native_load_chars(native)
             double_load.append(f)
+        elif same_file:
+            imported_native.append(f)
 
     # A scope that lets native auto memory load its MEMORY.md instead of @importing it: count
     # that load (capped) so the boot total is true and the store reads as reached.
@@ -786,9 +873,27 @@ def scope_report(root):
         "entries": entries,
         "total": total,
         "double_load": double_load,
+        "imported_native": imported_native,
         "native_memory_path": native,
         "auto_memory_enabled": auto_on,
     }
+
+
+def double_load_findings():
+    """One finding per scope file that may load twice (an @import spelled differently from
+    the native path but the same file). Silent when clean."""
+    out = []
+    for rep in all_scope_reports():
+        home = os.path.abspath(_tilde(rep["root"])) == os.path.abspath(HOME)
+        for f in rep["double_load"]:
+            if home:
+                fix = (f'set "autoMemoryEnabled": false in {_display(os.path.join(HOME, ".claude", "settings.local.json"))} '
+                       f"(the home index is imported, so nothing is lost)")
+            else:
+                fix = "drop the @import (native auto memory loads it) or spell it as the native path"
+            out.append(f"DOUBLE LOAD {_display(f)}: may double-load (measured for a symlinked config dir "
+                       f"on 2.1.322) in scope {_display(_tilde(rep['root']))}: imported and also read natively; {fix}")
+    return out
 
 
 def all_scope_reports():
@@ -1165,6 +1270,9 @@ def report_mode():
         if rep["double_load"]:
             names = ", ".join(_display(f) for f in rep["double_load"])
             print(f"  double-load (native auto memory + @import): {names}")
+        if rep["imported_native"]:
+            names = ", ".join(_display(f) for f in rep["imported_native"])
+            print(f"  note: imported and native: loads once on 2.1.322: {names}")
         print()
     return 0
 
@@ -1181,6 +1289,7 @@ def check_mode():
             )
     for path, chars, budget in file_violations():
         violations.append(f"FILE {_display(path)}: {chars:,} chars over budget {budget:,}")
+    violations.extend(double_load_findings())
     violations.extend(unlisted_claude_md_findings())
     violations.extend(unmigrated_findings())
     violations.extend(late_write_findings())
@@ -1744,18 +1853,18 @@ def selftest():
                 check(is_auto_memory_enabled() is True, f"env value {v!r} does NOT disable auto memory")
             del os.environ["CLAUDE_CODE_DISABLE_AUTO_MEMORY"]
 
-            # --- settings.local.json overrides settings.json ---
+            # --- <config>/settings.local.json is NOT a user-level source (measured on 2.1.322) ---
             _write(tmp_home / ".claude" / "settings.json", '{"autoMemoryEnabled": true}')
             _write(tmp_home / ".claude" / "settings.local.json", '{"autoMemoryEnabled": false}')
             check(
-                is_auto_memory_enabled() is False,
-                "settings.local.json's autoMemoryEnabled overrides settings.json's",
+                is_auto_memory_enabled() is True,
+                "settings.local.json's autoMemoryEnabled does NOT override settings.json's (user level)",
             )
             _write(tmp_home / ".claude" / "settings.json", '{"autoMemoryEnabled": false}')
             _write(tmp_home / ".claude" / "settings.local.json", '{"autoMemoryEnabled": true}')
             check(
-                is_auto_memory_enabled() is True,
-                "settings.local.json can also override settings.json back to enabled",
+                is_auto_memory_enabled() is False,
+                "settings.local.json can NOT override settings.json back to enabled (user level)",
             )
             os.remove(tmp_home / ".claude" / "settings.local.json")
             _write(tmp_home / ".claude" / "settings.json", "{}")
@@ -1795,11 +1904,12 @@ def selftest():
             check(native_widget == scope_mem, "native memory path for the scope matches the @import target (positive control setup)")
 
             rep = scope_report(str(widget_root))
-            check(str(scope_mem) in rep["double_load"], "double-load detected when native store == an @import target")
+            check(str(scope_mem) not in rep["double_load"],
+                  "identical path strings: the native store is NOT a double load (loads once as the import)")
             single_count_total = sum(e["chars"] for e in rep["entries"])
             check(
-                rep["total"] == single_count_total + char_count(scope_mem),
-                "double-loaded file's chars counted twice in the scope total",
+                rep["total"] == single_count_total and str(scope_mem) in rep["imported_native"],
+                "identical path strings: the file's chars are counted once in the scope total",
             )
 
             # Now disable auto memory and confirm the double no longer applies.
@@ -1819,17 +1929,262 @@ def selftest():
                 _write(scope_mem, "w" * 200)  # real size (200) is well over the 40-char cap
                 rep_cap = scope_report(str(widget_root))
                 check(
-                    str(scope_mem) in rep_cap["double_load"],
-                    "over-cap file still detected as double-loading",
+                    str(scope_mem) not in rep_cap["double_load"],
+                    "over-cap file imported by the native path is still not a double load",
                 )
                 single_count_total_cap = sum(e["chars"] for e in rep_cap["entries"])
                 check(
-                    rep_cap["total"] == single_count_total_cap + 40,
-                    "doubled file over the native cap adds exactly the cap (40), not its full size (200)",
+                    rep_cap["total"] == single_count_total_cap and single_count_total_cap >= 200,
+                    "over-cap import loads once, full: the scope total holds the full 200 chars, not the 40-char cap",
                 )
             finally:
                 globals()["NATIVE_AUTO_MEMORY_CAP"] = orig_cap
                 _write(scope_mem, "z" * 30)  # restore
+
+            # --- default auto memory (measured on 2.1.322): settings sources, git root, path strings ---
+            cfg_dir_path = tmp_home / ".claude"
+            home_local = cfg_dir_path / "settings.local.json"
+            # Fact 1: <config>/settings.local.json does not turn auto memory off in a project folder.
+            _write(cfg_dir_path / "settings.json", "{}")
+            _write(home_local, '{"autoMemoryEnabled": false}')
+            check(is_auto_memory_enabled(str(widget_root)) is True,
+                  "fact 1: <config>/settings.local.json false leaves auto memory on in a project folder")
+            # Fact 2: the home folder's .claude settings are the PROJECT settings of ~ (both directions).
+            check(is_auto_memory_enabled("~") is False,
+                  "fact 2: user {} + home-local false => off at ~")
+            _write(cfg_dir_path / "settings.json", '{"autoMemoryEnabled": false}')
+            _write(home_local, '{"autoMemoryEnabled": true}')
+            check(is_auto_memory_enabled("~") is True, "fact 2: user false + home-local true => on at ~")
+            check(is_auto_memory_enabled(str(widget_root)) is False,
+                  "fact 2: ...while a project folder still gets the user value (off)")
+            home_local.unlink()
+            alt_cfg = Path(d) / "altcfg"
+            alt_cfg.mkdir()
+            CONFIG_DIR_OVERRIDE = str(alt_cfg)
+            _write(cfg_dir_path / "settings.json", "{}")
+            _write(home_local, '{"autoMemoryEnabled": false}')
+            check(is_auto_memory_enabled("~") is False,
+                  "fact 2: with a SEPARATE config dir, <home>/.claude/settings.local.json still decides at ~")
+            home_local.unlink()
+            CONFIG_DIR_OVERRIDE = str(cfg_dir_path)
+
+            # Fact 3: the store follows the git repo root; no git is spawned.
+            repo = tmp_home / "Projects" / "RepoA"
+            (repo / ".git").mkdir(parents=True)
+            (repo / "sub" / "deep").mkdir(parents=True)
+            repo_native = native_memory_path(str(repo))
+            check(repo_native == os.path.join(str(cfg_dir_path), "projects", scope_slug(str(repo)), "memory", "MEMORY.md"),
+                  "fact 3: a repo root reads its own slug's store")
+            check(native_memory_path(str(repo / "sub" / "deep")) == repo_native,
+                  "fact 3: a repo subfolder reads the repo root's store")
+            wt = tmp_home / "Projects" / "RepoA-wt"
+            wt.mkdir()
+            gitdir = repo / ".git" / "worktrees" / "wt1"
+            gitdir.mkdir(parents=True)
+            _write(gitdir / "commondir", "../..\n")
+            _write(wt / ".git", f"gitdir: {gitdir}\n")
+            check(native_memory_path(str(wt)) == repo_native,
+                  "fact 3: a worktree in a sibling folder reads the main repo's store")
+            bad = tmp_home / "Projects" / "BadGit"
+            _write(bad / ".git", "gitdir: /nonexistent/for/selftest\n")
+            check(native_memory_path(str(bad)) == os.path.join(
+                str(cfg_dir_path), "projects", scope_slug(str(bad)), "memory", "MEMORY.md"),
+                "fact 3: an unreadable .git falls back to the launch folder")
+            plain = tmp_home / "Projects" / "NoRepo"
+            plain.mkdir()
+            check(native_memory_path(str(plain)) == os.path.join(
+                str(cfg_dir_path), "projects", scope_slug(str(plain)), "memory", "MEMORY.md"),
+                "fact 3: outside a repo the store is the launch folder's")
+            saved_path = os.environ.get("PATH")
+            os.environ["PATH"] = "/usr/bin:/bin"
+            try:
+                check(native_memory_path(str(wt)) == repo_native, "fact 3: resolves the same under PATH=/usr/bin:/bin")
+            finally:
+                if saved_path is None:
+                    os.environ.pop("PATH", None)
+                else:
+                    os.environ["PATH"] = saved_path
+
+            # 5a: the home index imported by the native path loads once, full, as the import.
+            rep_home = scope_report("~")
+            check(str(global_mem) in rep_home["imported_native"] and not rep_home["double_load"],
+                  "5a: ~ imports its native index by the same path: once, no double load")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                report_mode()
+            check("imported and native: loads once on 2.1.322" in buf.getvalue(),
+                  "5a: report mode carries the one-line informational note")
+
+            # 5c: a PROJECT .claude/CLAUDE.md importing its own native index (over 200 lines): once, full.
+            p5c = tmp_home / "Projects" / "Proj5c"
+            p5c_store = Path(native_memory_path(str(p5c)))
+            _write(p5c / ".claude" / "CLAUDE.md", f"# p5c\n@{p5c_store}\n")
+            long_text = "".join("- entry %d\n" % i for i in range(300))
+            _write(p5c_store, long_text)
+            rep5c = scope_report(str(p5c))
+            check(str(p5c_store) in rep5c["imported_native"] and not rep5c["double_load"]
+                  and sum(e["chars"] for e in rep5c["entries"] if e["path"] == str(p5c_store)) == len(long_text)
+                  and rep5c["total"] == sum(e["chars"] for e in rep5c["entries"]),
+                  "5c: a project CLAUDE.md import of its own native index loads once, full (300 lines)")
+
+            # 5b: a separate config dir whose projects/ is a symlink: the home index loads TWICE.
+            if hasattr(os, "symlink"):
+                alt = Path(d) / "altcfg2"
+                alt.mkdir()
+                os.symlink(str(cfg_dir_path / "projects"), str(alt / "projects"))
+                _write(alt / "CLAUDE.md", f"# alt global\n@{global_mem}\n")
+                CONFIG_DIR_OVERRIDE = str(alt)
+                orig_scopes_5b = SCOPES
+                SCOPES = ["~"]
+                try:
+                    rep5b = scope_report("~")
+                    check(len(rep5b["double_load"]) == 1,
+                          "5b: symlinked projects/ with an import via the other spelling: double load detected")
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        rc5b = check_mode()
+                    out5b = buf.getvalue()
+                    check(rc5b == 1 and "may double-load (measured for a symlinked config dir on 2.1.322)" in out5b
+                          and "autoMemoryEnabled" in out5b and "settings.local.json" in out5b,
+                          "5b: check fails, names the file and the home-local false remedy")
+                    check(rep5b["total"] == sum(e["chars"] for e in rep5b["entries"]) + char_count(global_mem),
+                          "5b: both loads are counted")
+                    _write(home_local, '{"autoMemoryEnabled": false}')
+                    check(check_mode() == 0, "5b: clean after the home-local autoMemoryEnabled false")
+                    home_local.unlink()
+                    _write(alt / "CLAUDE.md", "# alt global, no import\n")
+                    rep_ctl = scope_report("~")
+                    check(not rep_ctl["double_load"] and len([e for e in rep_ctl["entries"] if e.get("native")]) == 1,
+                          "5b control: without the import there is one native copy")
+                finally:
+                    SCOPES = orig_scopes_5b
+                    CONFIG_DIR_OVERRIDE = str(cfg_dir_path)
+
+            # 5d: a home autoMemoryDirectory (project local file) pointing at the folder ~/.claude/CLAUDE.md imports.
+            shared_home = tmp_home / "shared-home"
+            _write(shared_home / "MEMORY.md", "- shared home index\n")
+            saved_global = global_claude.read_text()
+            _write(global_claude, f"# global\n@{shared_home / 'MEMORY.md'}\n")
+            _write(home_local, json.dumps({"autoMemoryDirectory": str(shared_home)}))
+            rep5d = scope_report("~")
+            check(native_memory_path("~") == str(shared_home / "MEMORY.md")
+                  and str(shared_home / "MEMORY.md") in rep5d["imported_native"] and not rep5d["double_load"]
+                  and all(not e["path"].startswith(str(cfg_dir_path / "projects")) for e in rep5d["entries"]),
+                  "5d: home autoMemoryDirectory + import of that folder: once, old home store not loaded")
+            home_local.unlink()
+            _write(widget_root / ".claude" / "settings.json", json.dumps({"autoMemoryDirectory": str(shared_home)}))
+            check(not native_memory_path(str(widget_root)).startswith(str(shared_home)),
+                  "5d: autoMemoryDirectory in a project's SHARED settings.json is not honored")
+            os.remove(widget_root / ".claude" / "settings.json")
+            _write(cfg_dir_path / "settings.json", json.dumps({"autoMemoryDirectory": str(shared_home)}))
+            check(native_memory_path(str(widget_root)) == str(shared_home / "MEMORY.md"),
+                  "5d: a user-level <config>/settings.json autoMemoryDirectory is honored")
+            _write(cfg_dir_path / "settings.json", "{}")
+            _write(global_claude, saved_global)
+
+            # Shared global store: the old per-agent home store still read natively beside the shared one.
+            gs_cfg = Path(d) / "config-gshared.toml"
+            _write(gs_cfg, cfg_file.read_text() + "[global]\nshared = true\n")
+            os.environ["SESSION_NOTES_CONFIG"] = str(gs_cfg)
+            real_proc_home = os.environ.get("HOME")
+            os.environ["HOME"] = str(Path(d) / "prochome")  # the shared store path expands ~ from the process HOME
+            reload_config()
+            try:
+                gs_store = _cfg()["paths"]["global_store"]
+                gs_old = os.path.join(_cfg()["paths"]["claude_global_store"], "MEMORY.md")
+                check(gs_store.startswith(d) and gs_old.startswith(d),
+                      "shared global: fixture paths sit under the sandbox before anything is written")
+                if not (gs_store.startswith(d) and gs_old.startswith(d)):
+                    raise RuntimeError("refusing to write outside the sandbox")
+                gs_old, gs_store_md = Path(gs_old), Path(gs_store) / "MEMORY.md"
+                check(gs_store != os.path.dirname(str(gs_old)), "shared global: the shared store differs from the old home store")
+                _write(gs_old, "- old home index\n")
+                _write(gs_store_md, "- shared index\n")
+
+                def gs_lines():
+                    return [ln for ln in global_store_findings() if "auto memory is on at ~" in ln]
+
+                fired = gs_lines()
+                check(len(fired) == 1 and "settings-line --scope global" in fired[0],
+                      "shared global: old home MEMORY.md + auto memory on + no autoMemoryDirectory is reported")
+                _write(home_local, json.dumps({"autoMemoryDirectory": gs_store}))
+                check(gs_lines() == [], "shared global: silent once the home autoMemoryDirectory points at the shared store")
+                home_local.unlink()
+                _write(home_local, '{"autoMemoryEnabled": false}')
+                check(gs_lines() == [], "shared global: silent when auto memory is off at ~")
+                home_local.unlink()
+
+                # F1: the finding needs the old home store to be the file Claude reads natively at ~.
+                saved_override = CONFIG_DIR_OVERRIDE
+                try:
+                    alt_gs = Path(d) / "alt-gs-config"
+                    alt_native = alt_gs / "projects" / scope_slug("~") / "memory"
+                    check(str(alt_gs).startswith(d), "F1: fixture config dir sits under the sandbox")
+                    CONFIG_DIR_OVERRIDE = str(alt_gs)
+                    check(gs_lines() == [],
+                          "F1: a config dir whose native home file is absent: silent")
+                    _write(alt_native / "MEMORY.md", "- some other native index\n")
+                    check(gs_lines() == [],
+                          "F1: a native home file that is not the old home store: silent")
+                    (alt_native / "MEMORY.md").unlink()
+                    alt_native.rmdir()
+                    os.symlink(os.path.dirname(str(gs_old)), str(alt_native))
+                    check(len(gs_lines()) == 1,
+                          "F1: the old home store reached as the native home file: still fires")
+                finally:
+                    CONFIG_DIR_OVERRIDE = saved_override
+                # A custom [paths] global_store with a MEMORY.md and nothing at the native home path.
+                custom_gs = Path(d) / "custom-global"
+                custom_cfg = Path(d) / "config-gcustom.toml"
+                custom_text = gs_cfg.read_text().replace(f'global_store = "{global_store_dir}"',
+                                                         f'global_store = "{custom_gs}"')
+                check(str(custom_gs) in custom_text, "F1: the custom global_store line was substituted")
+                _write(custom_cfg, custom_text)
+                _write(custom_gs / "MEMORY.md", "- custom store index\n")
+                native_aside = Path(str(global_mem) + ".aside")
+                global_mem.rename(native_aside)  # nothing at the native home path while this runs
+                try:
+                    os.environ["SESSION_NOTES_CONFIG"] = str(custom_cfg)
+                    reload_config()
+                    check(_cfg()["paths"]["claude_global_store"] == str(custom_gs)
+                          and not os.path.isfile(native_memory_path("~"))
+                          and gs_lines() == [],
+                          "F1: custom global_store with a MEMORY.md, nothing at the native home path: silent")
+                finally:
+                    native_aside.rename(global_mem)
+                    os.environ["SESSION_NOTES_CONFIG"] = str(gs_cfg)
+                    reload_config()
+
+                # F2: a relative autoMemoryDirectory is anchored; a blank project value defers to the user value.
+                _write(home_local, json.dumps({"autoMemoryDirectory": "rel/dir"}))
+                check(_auto_memory_directory("~") == os.path.join(HOME, "rel", "dir"),
+                      "F2: a relative project autoMemoryDirectory resolves against the project root")
+                home_local.unlink()
+                _write(Path(_config_dir()) / "settings.json", json.dumps({"autoMemoryDirectory": "rel/user"}))
+                check(_auto_memory_directory("~") == os.path.join(HOME, "rel", "user"),
+                      "F2: a relative user-level autoMemoryDirectory resolves against the home folder")
+                check(_auto_memory_directory(str(widget_root)) == os.path.join(HOME, "rel", "user"),
+                      "F2: the user-level relative value is anchored at home even for another root")
+                _write(widget_root / ".claude" / "settings.local.json", json.dumps({"autoMemoryDirectory": "p/dir"}))
+                check(_auto_memory_directory(str(widget_root)) == os.path.join(str(widget_root), "p", "dir"),
+                      "F2: a relative project value is anchored at that project's root")
+                _write(widget_root / ".claude" / "settings.local.json", json.dumps({"autoMemoryDirectory": "   "}))
+                check(_auto_memory_directory(str(widget_root)) == os.path.join(HOME, "rel", "user"),
+                      "F2: a whitespace-only project value falls through to the user value")
+                _write(widget_root / ".claude" / "settings.local.json", json.dumps({"autoMemoryDirectory": ""}))
+                check(_auto_memory_directory(str(widget_root)) == os.path.join(HOME, "rel", "user"),
+                      "F2: an empty project value falls through to the user value")
+                os.remove(widget_root / ".claude" / "settings.local.json")
+                _write(Path(_config_dir()) / "settings.json", "{}")
+            finally:
+                if real_proc_home is None:
+                    os.environ.pop("HOME", None)
+                else:
+                    os.environ["HOME"] = real_proc_home
+                os.environ["SESSION_NOTES_CONFIG"] = str(cfg_file)
+                reload_config()
+            check([ln for ln in global_store_findings() if "auto memory is on at ~" in ln] == [],
+                  "shared global: silent without [global] shared")
 
             # --- positive control: over-budget file is flagged ---
             _write(scope_mem, "z" * 500)  # now over its 100-char budget
