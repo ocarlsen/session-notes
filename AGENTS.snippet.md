@@ -14,6 +14,9 @@ the next $reflect, or run $reflect if the user asks for it now.
 - bcast is the user's command, never yours: it types into other sessions as them.
 
 ## Codex and other sessions
+- When session-bus mail reaches you (a bus-nudge line, or a message in your turn), answer its
+  sender over the bus: `session_bus.py send --to SENDER "text"`, with SENDER as named in the
+  message. Do not answer only in your own pane. No thanks or acks.
 - Never run `tmux send-keys` (or anything else that types) into another pane. If
   `session_bus.py send` is refused, do what its message says (usually: run it again with
   the user's approval to run outside the sandbox). If it still cannot send, tell the user

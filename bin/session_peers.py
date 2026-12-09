@@ -422,6 +422,16 @@ def find_pane(panes, target):
         claude = [p for p in hits if p["is_claude"]]
         return claude[0] if len(claude) == 1 else None
 
+    if ":" in target:
+        # The `session:window` form this tool's own table prints (claude:0): an agent pane in
+        # that window of that session.
+        sess, _, win = target.partition(":")
+        hits = [p for p in panes if p.get("is_agent", p["is_claude"])
+                and p["tmux_session"] == sess and p["window_index"] == win.split(".")[0]]
+        if hits:
+            hit = one(hits)
+            return (hit, None) if hit else (None, hits)
+
     low = target.lower()
     tiers = (
         (lambda p: p.get("is_agent", p["is_claude"]), lambda p: p["tmux_session"] == target),
@@ -1522,6 +1532,12 @@ def selftest():
     sh = parse_pane_line(shell)
     chk(find_pane([cx, sh], "1824")[0] is cx, "find_pane resolves a codex pane by session")
     chk(find_pane([sh], sh["tmux_session"])[0] is None, "find_pane still skips a shell pane")
+    # The `session:window` form the table prints resolves too (bcast --to claude:0, --peek).
+    chk(find_pane([cx, sh], "%s:%s" % (cx["tmux_session"], cx["window_index"]))[0] is cx,
+        "find_pane resolves the session:window the table prints")
+    chk(find_pane([cx, sh], "%s:%s.0" % (cx["tmux_session"], cx["window_index"]))[0] is cx,
+        "find_pane resolves session:window.pane")
+    chk(find_pane([cx, sh], "%s:99" % cx["tmux_session"])[0] is None, "find_pane: unknown window is no match")
     # Tie between a Claude and a Codex pane in one session: a single Claude pane wins.
     cl = parse_pane_line(working)
     cx2 = dict(cx, tmux_session=cl["tmux_session"], pane_id="%999")
