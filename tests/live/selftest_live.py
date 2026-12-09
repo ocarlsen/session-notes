@@ -4396,6 +4396,14 @@ class Live:
 
     ENV_RENDER_ARGS = ["bin/environment_render.py", "apply", "--yes"]   # relative to the repo; the dance scene 0 shows the same
 
+    @classmethod
+    def env_render_args_for(cls, target):
+        """The render for ONE target, as the stage shows it in that agent's own pane: ENV_RENDER_ARGS with `--target <target>`
+        after `apply`. The pair of per-target renders is env_apply's both-target apply (an offline check holds that)."""
+        a = list(cls.ENV_RENDER_ARGS)
+        i = a.index("apply") + 1
+        return a[:i] + ["--target", target] + a[i:]
+
     def env_apply(self):
         """Render a synthetic environment.md into the sandbox once. -> None, or a failure detail."""
         if getattr(self, "_env_applied", None) is not None:
@@ -4769,6 +4777,8 @@ class Live:
 def scenario_problem(a):
     """Why --scenario cannot run with these arguments (None when it can): a scenario is a watch run
     of its own steps, so the proof suite's filters mean nothing to it."""
+    if getattr(a, "autotype", False) and not getattr(a, "stage", False):
+        return "--autotype needs --stage"
     if not getattr(a, "scenario", None):
         return "--stage needs --scenario dance" if getattr(a, "stage", False) else None
     if not a.watch:
@@ -4852,6 +4862,9 @@ def main():
     ap.add_argument("--stage", action="store_true",
                     help="with --scenario dance: build the sandbox and the two sessions, then hold while YOU type the prompts "
                          "(no scene checks; Enter in the status pane advances the cards, q ends it)")
+    ap.add_argument("--autotype", action="store_true",
+                    help="with --stage: the runner types the prompt card's lines itself (each when its session is ready) and "
+                         "moves from scene to scene by itself; nobody presses Enter")
     ap.add_argument("--status-pane", nargs=2, metavar=("STATUS", "FIFO"), help=argparse.SUPPRESS)
     ap.add_argument("--scan-watch", action="store_true", help=argparse.SUPPRESS)  # the film's guard pass (scan_watch_main)
     a = ap.parse_args()
