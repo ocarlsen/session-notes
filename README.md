@@ -109,17 +109,17 @@ python3 bin/bcast.py -n --to worker "Yes, commit it."   # -n: show what it would
 ## Install
 
 ```sh
-sh install.sh --dry-run --bin-dir ~/bin      # see what it would do
-sh install.sh --bin-dir ~/bin                # link the three skills and four commands
+sh install.sh --claude --dry-run --bin-dir ~/bin   # see what it would do
+sh install.sh --claude --bin-dir ~/bin             # the full install for Claude Code
 ```
 
 `install.sh` shows what it would do and asks `[y/N]` before each step below (no
-answer means no). In a terminal on macOS it asks up to nine questions. Before changing a file it keeps a
+answer means no). `--claude` names the agent (a plain `sh install.sh` means the same); `--codex` is the other, and each is a complete install on its own, so either can go first. One agent per run: `--claude --codex` together is refused. In a terminal on macOS it asks up to nine questions. Before changing a file it keeps a
 `.bak-session-notes` copy (the standing-rules step keeps timestamped `.bak-session-notes-YYYYmmdd-HHMMSS` copies instead, and prunes them to three). A second run adds nothing twice. Outside
 a terminal it makes the links and prints the edits for you to paste.
 
-1. **Skills.** Links `/reflect`, `/refresh` and `/rnr` into `~/.claude/skills`.
-2. **Commands** (only with `--bin-dir`). Links `handoff_session`, `session_peers`, `bcast` and `wt` into that directory. It never overwrites a real file.
+1. **Skills.** Links every skill in `skills/` (`/reflect`, `/refresh`, `/rnr`, `/find-session`, `/review` and the rest) into `~/.claude/skills`.
+2. **Commands** (only with `--bin-dir`). Links every command (`handoff_session`, `session_peers`, `bcast`, `wt`, `session_bus`, `bus_nudge` and the rest) into that directory. It never overwrites a real file.
 3. **Hooks and settings.** Adds hooks to `~/.claude/settings.json` and two `env` entries: `SESSION_NOTES` (the skills use it to find the tools) and `CLAUDE_CODE_SUBAGENT_EFFORT=medium`, unless the effort already has a value. Four of the hooks only record or deliver: the session registry (which session launched which, working or idle), bus mail and parked specs, the live-context load, and `merge_consent`, which records your "yes" to one merge. Two **refuse actions**, and a third thing gates `wt merge`:
    - `checkout_guard` blocks edits to tracked files in a repo's main checkout while it is on the default branch, any raw `gh pr merge`, and destructive git (`checkout -f`, `restore`, `reset --hard`, `clean -fd`) on a dirty tree. It also refuses the agent's edits to the session-notes config and to the merge-consent grant store, and running `hooks/merge_consent.py`. Under `[checkout_guard]` in `~/.config/session-notes/config.toml`, `exempt_repos` lifts the first three for a repo, and `exempt_paths` lifts only the edit refusal, for files matching its globs. Neither lifts those protections, so you have to type the `exempt_repos` line yourself.
    - `resume_size_guard` guards the `RESUME.md` of the global store and of each configured scope. It refuses a shell command it can see writing one (a redirect, `tee`, `sed -i`, `cp`, `mv`, `rm`), whatever the size, though a path built from a variable or a write from inside another program gets past it. It also refuses an Edit or Write that takes one over its budget. While a file is over budget a write may only remove lines. The budget is `[budgets] resume_bytes` (12000 by default), with `[[budget_file]]` for a per-file number.
@@ -137,9 +137,9 @@ The guards are my own working policy, and a fresh install ships them. There is n
 the guards other than the ones above (declining the step, `exempt_repos`, the `resume_bytes` budget). The rules are opt-in:
 only the one-rule core loads unless you set `[workflow] enabled = true` ([#159](https://github.com/ocarlsen/session-notes/issues/159)).
 
-`sh install.sh --all` adds the rest of the toolkit (every skill in `skills/`, including `/find-session` and `/review`, memory checks, the
+The install is full by default: besides the core it links the rest of the toolkit (memory checks, the
 message bus for scripts, a clock hook, and an example guard hook), described in
-[docs/tools.md](docs/tools.md).
+[docs/tools.md](docs/tools.md). `--all` is still accepted as an old spelling and changes nothing.
 `bin/wt.py` gives any git repo a worktree per change and a PR that merges only on a recorded
 review verdict, green CI and the user's own yes (also in docs/tools.md). A change with follow-up
 PRs gets a long-lived `feat/<name>` branch (`wt feature`, `wt new --base`, `wt feature-pr`): see
@@ -152,7 +152,7 @@ the four Codex skills, the commands (`wt`, `handoff_session`, `session_peers`, `
 `bus_nudge`, ...) linked into `--bin-dir` (put it on your `PATH`), the hooks and the standing rules.
 It asks `[y/N]` before each edit, as above, and never creates `~/.claude`. Beyond the skills and commands:
 
-- `~/.codex/hooks.json` gets the boot load and the pane registry (SessionStart), `time_sense`, bus mail and `merge_consent` (UserPromptSubmit, with bus mail also on Stop), `checkout_guard` (PreToolUse) and the em-dash guard (PostToolUse). On Claude, `time_sense` and the em-dash guard come only with `--all`.
+- `~/.codex/hooks.json` gets the boot load and the pane registry (SessionStart), `time_sense`, bus mail and `merge_consent` (UserPromptSubmit, with bus mail also on Stop), `checkout_guard` (PreToolUse) and the em-dash guard (PostToolUse). On Claude, `sh install.sh --claude` registers them too.
 - One marked block in `~/.codex/AGENTS.md` holds the session-notes lines and the same standing rules. They come in together, so there is no way to take one without the other.
 - `~/.codex/config.toml` gets `model` and `model_reasoning_effort` (`gpt-6.2-astra`, `medium`) where unset, a `[shell_environment_policy]` entry, and the `[sandbox_workspace_write]` `writable_roots`. It also creates `build` and `review` profiles in `~/.codex` where missing.
 - `~/.codex/rules/default.rules` gets an allow rule for `python3 <repo>/bin/codex_save.py commit` (a prefix rule, so it also allows that command with more arguments), so the app stops asking on each memory save.

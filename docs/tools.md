@@ -1,6 +1,6 @@
 # session-notes: the full toolkit
 
-The README covers the default install: three skills and four commands (`handoff_session`, `session_peers`, `bcast` and `wt`). This page is everything else in the repo, and the reference for the default pieces too. `sh install.sh --all` links all of it.
+The README covers the default install: three skills and four commands (`handoff_session`, `session_peers`, `bcast` and `wt`). This page is everything else in the repo, and the reference for the default pieces too. `sh install.sh --claude` (or `--codex`) links all of it.
 
 ## The mental model
 
@@ -52,8 +52,8 @@ The README covers the default install: three skills and four commands (`handoff_
   writes (`hook_registration.py`): Claude's `settings.json` against the table `CLAUDE_HOOKS` in
   `bin/setup_claude.py` (the same table `install.sh` builds its hooks block from), Codex's
   `hooks.json` against `codex_hooks.desired()`. A hook counts as registered when the same event
-  has a command with the same script name, from any directory; the hooks only `install.sh --all`
-  adds (`time_sense`, `em_dash_guard`) are never flagged. Each missing one is a line like
+  has a command with the same script name, from any directory; the optional hooks
+  `install.sh` adds (`time_sense`, `em_dash_guard`) are never flagged. Each missing one is a line like
   `HOOK claude PreToolUse resume_size_guard.py: not registered in ~/.claude/settings.json (...)`;
   an unparseable or unreadable config is one `BLIND` line; a missing config, or one holding none of our hooks, means not installed for that agent and is silent; nothing prints when all is registered. To
   silence a hook you deliberately run under another name:
@@ -837,8 +837,9 @@ Broadcasting to every session with `send --all` also needs
 ## Installing, in full
 
 ```sh
-sh install.sh --dry-run                     # see what it would do
-sh install.sh --all --bin-dir ~/.local/bin  # every skill, and every tool onto PATH
+sh install.sh --claude --dry-run                     # see what it would do
+sh install.sh --claude --bin-dir ~/.local/bin        # every skill, and every tool onto PATH
+sh install.sh --codex --bin-dir ~/.local/bin         # the same for Codex; either order, either alone
 ```
 
 `install.sh` only creates symlinks (skills into `~/.claude/skills/`, tools into
@@ -852,9 +853,9 @@ otherwise it prints both for you to paste. The same yes adds `SESSION_NOTES`
 `config.example.toml` to `~/.config/session-notes/config.toml` and list your
 project scopes there.
 
-**Uninstall:** `sh install.sh --uninstall [--all] [--codex] [--bin-dir DIR] [--yes] [--dry-run]`
+**Uninstall:** `sh install.sh --uninstall --claude|--codex [--bin-dir DIR] [--yes] [--dry-run]`
 (`bin/uninstall.py`) takes back what install wrote, and only that. It selects the agent the way install
-does, one per run: `--codex` is Codex only, anything else is Claude. Run it once for each agent you
+does, one per run: `--codex` is Codex only, `--claude` (or no agent flag) is Claude. `--all` is an accepted old spelling and changes nothing. Run it once for each agent you
 installed. Two things serve both agents: the LaunchAgents and the command links in `--bin-dir`. A run
 for one agent leaves them, with a `left:` line saying why, while the other agent is still installed for
 this checkout, and the last run removes them. Pass the same `--bin-dir` you gave the install, or the
@@ -913,7 +914,7 @@ Name sessions with `/rename` (or `claude -n NAME`); that name is what
 
 `make check` runs unit self-tests; none of them starts a real CLI. `make selftest-live` does:
 it clones this checkout's committed HEAD into a throwaway directory, installs it the way a new
-user would (`install.sh`, then `install.sh --codex`), launches real sessions, and prints a
+user would (`install.sh --claude`, then `install.sh --codex`), launches real sessions, and prints a
 pass/fail table (feature x CLI): boot context and clock line, bus mail, peers, bcast, handoff,
 refresh, reflect, the em-dash and checkout guards, the `wt` verdict gate, that every registered
 hook path exists, live context (one CLI's note reaches a fresh session of the other), the review
@@ -999,7 +1000,7 @@ The panes the dance shows for a command (install, uninstall, replay, nightly) st
 their output (10 s for the replay), whatever `--pace` says. The scenes, in order:
 
 0. Install once, both agents: the window opens first, then a visible pane runs what a new user types, in the
-   sandbox: `sh install.sh --all --yes --bin-dir <sandbox bin>`, `sh install.sh --codex --yes`, and
+   sandbox: `sh install.sh --claude --yes --bin-dir <sandbox bin>`, `sh install.sh --codex --yes`, and
    `python3 bin/environment_render.py apply --yes` (the dance copies a synthetic `environment.md` in after the two installs, just before the render). The
    output also lands in the same `install-claude.txt`, `install-codex.txt` and `env-apply.txt` logs as the suite's
    off-screen install, and each command's own exit code decides: a failure fails the scene and stops the run.
@@ -1041,7 +1042,7 @@ their output (10 s for the replay), whatever `--pace` says. The scenes, in order
 7. One memory, both agents: in a scratch scope that opted into the shared store, Claude saves an in-flight item and a new Codex session answers "where were we" with it; then Codex saves one and a new Claude session answers with it. Each passes only when the marker sits in the shared store and in neither agent's private store and the reader's own reply quotes it. `bin/nightly_check.py` then reports both agents clean.
 8. The whole story, replayed: the bus log as a timeline.
 9. One command per agent takes it all back: both sessions end and their processes must exit, the memory stores and the state home
-   are hashed, then a visible pane runs `sh install.sh --uninstall --all --yes --bin-dir <sandbox bin>` and
+   are hashed, then a visible pane runs `sh install.sh --uninstall --claude --yes --bin-dir <sandbox bin>` and
    `sh install.sh --uninstall --codex --yes --bin-dir <sandbox bin>` (one per agent, in the installs' order; the
    shared links and jobs go with the second). The scene passes only when both exit codes are 0, every link the installs made is gone, no hook entry of the checkout is left in `hooks.json`, the launcher
    and the marked blocks and `@import` lines are gone, the memory stores (scene 7's shared store included) and the state home hash byte for byte as

@@ -3192,7 +3192,7 @@ class Live:
     def install_commands(self):
         """The two installs a new user runs, as (log file, argv). One home for the argv: the suite runs them
         off screen (install_steps) and the dance shows them (scene 0)."""
-        return [("install-claude.txt", ["sh", "install.sh", "--all", "--yes", "--bin-dir", self.bin]),
+        return [("install-claude.txt", ["sh", "install.sh", "--claude", "--yes", "--bin-dir", self.bin]),
                 ("install-codex.txt", ["sh", "install.sh", "--codex", "--yes"])]
 
     def install_steps(self):
