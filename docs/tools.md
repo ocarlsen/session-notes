@@ -1153,7 +1153,7 @@ runner's ever on screen). The shells exist BEFORE the install: each agent's inst
 `environment_render.py apply --target claude|codex --yes`, the pair being the dance's both-target apply; both installs carry the same `--bin-dir`), as a script that replaces the pane's shell, with each
 command's `$` line held on screen for 2.5 s (`STAGE_CMD_HOLD`, fixed, no `--pace`) before it runs. The runner then seeds and logs in, and
 starts the real `bin/bus_nudge.py` for the two sessions (`--only claude --only codex`) and keeps the screen guard and the leak-terms
-scan running. It types nothing into either pane at any point and runs no scene check.
+scan running. Without `--autotype` it types nothing into either pane at any point; with it, it types only the card's lines (below). It runs no scene check either way.
 
 Each pane's shell then shows once what typing its name runs (the function's own argv, the sandbox folder written as `"$SB"` with `SB=...` shown first). The agents are started in the first scene (`claude` / `codex` typed into each shell; each is
 a shell function that runs that same argv) and the scenes below are played. Nothing is restarted for you: an

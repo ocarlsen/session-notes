@@ -388,4 +388,17 @@ check("the table is reached, and nothing says a scene passed", final && st.phase
   await sleep(150); screen = "claude idle | $reflect now"; await sleep(1500); over = true; await w;
   check("M: a bubble is said once, on its side, when its anchor shows; one that never shows says nothing", said.join() === "codex:codex saves", said.join());
 }
+
+// ---- N: the film arrives after the autotype runner already left the title: the card is still played, with the runner stopped
+{
+  st = { id: "setup", title: "Two agents, one setup", phase: "running", fail: 0, pass: 1 };
+  frozen = false; shown.length = 0;
+  const calls: string[] = [];
+  const uiN: UI = { ...ui, chapter: async (t) => { calls.push("chapter:" + t + ":frozen=" + frozen); } };
+  setTimeout(() => { st = { ...st, phase: "result", result: "DONE" }; }, 200);
+  const sc: StageCard = { id: "setup", title: "Two agents, one setup", sub: "x" };
+  const rule: IdleRule = { stillMs: 100, fastSpeed: 6, pollMs: 10, maxAgeMs: 300, sceneMs: 6000 };
+  const done = await Promise.race([playStageScene(io, uiN, sc, undefined, rule).then(() => true), sleep(3000).then(() => false)]);
+  check("N: a runner already past its title (running, same id) still gets its card, played with the runner stopped", done && calls.length === 1 && calls[0]!.endsWith("frozen=true"), JSON.stringify(calls));
+}
 process.exit(bad ? 1 : 0);

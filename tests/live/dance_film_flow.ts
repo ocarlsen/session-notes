@@ -463,7 +463,9 @@ export async function watchLive(io: IO, ui: UI, over: () => boolean, rule: IdleR
 export async function playStageScene(io: IO, ui: UI, sc: StageCard, wait?: <T>(fn: () => Promise<T>) => Promise<T>,
   idle: IdleRule = STAGE_IDLE) {
   const here = () => { const s = io.status(); return !!s && s.id === sc.id ? s : null; };
-  const atTitle = () => !!here() && here().phase === "title";
+  // `running` at this id counts as reached too: an autotype runner leaves its title after a fixed hold, and a film that looks late
+  // must still play the card (the runner is stopped from then on) rather than wait for a phase that has passed.
+  const atTitle = () => !!here() && (here().phase === "title" || here().phase === "running");
   const smart = !!(ui.screen && ui.cut);
   // The wait for a card is nobody's time unless an agent is working or mail is in flight: it goes through the same still
   // stretches as a live window (cut only when the runner says both agents are at rest, else sped up), never a blanket fast span.

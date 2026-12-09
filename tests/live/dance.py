@@ -181,6 +181,10 @@ STAGE_WATCH_LINE = "tmux -L sn-watch attach"
 # booting or shell screen is unknown (None), and the film never cuts on unknown. `agents_busy_at` stamps each reading.
 STAGE_BUSY_EVERY = 1.0  # seconds between the runner's looks at the two sessions
 STAGE_BUSY_RE = re.compile(r"esc to interrupt", re.I)
+# A selection menu, trust dialog or approval prompt, as either CLI draws it near the bottom of the screen: a cursor glyph on a numbered
+# option, or its own footer or question. Their `\u276f` / `\u203a` is a menu cursor, not the empty input box.
+STAGE_MENU_RE = re.compile(r"^\s*[\u276f\u203a>]\s*\d+\.\s|Enter to (?:select|confirm)|Esc to cancel|Do you trust|trust the files|"
+                           r"Do you want to (?:proceed|allow|make|create)|Would you like to run|Press enter to continue|\(y/n\)", re.I | re.M)
 STAGE_SHELL_RE = re.compile(r"^\$$")  # the stage shell's whole prompt (PS1='$ '): a line that is only that
 
 # The launchers the sandbox swaps in so the REAL hook and the REAL `wt` keep their grants in the
@@ -1002,7 +1006,7 @@ class Dance(sl.Live):
         types `claude` or `codex`. Two things beyond launch(): its window keeps the filmed size whatever size a terminal attaches
         with (window-size manual: a smaller client sees a corner, none resizes it); and whatever runs in it (an install script,
         an agent the person /exits) is NOT started again when it ends: the pane is the plain shell again (an agent is a child
-        of the pane's shell, so its /exit returns to the prompt at once; the hook's half second is only for a script that ended). Nothing happens behind the viewer's back, and the runner types nothing."""
+        of the pane's shell, so its /exit returns to the prompt at once; the hook's half second is only for a script that ended). Nothing happens behind the viewer's back; the runner types only with --autotype (the card's lines, through bcast's sender)."""
         script = self.stage_shell_script()
         self.launch(name, ["sh", script], cwd=self.proj)
         tgt = "=%s:" % name
@@ -1059,6 +1063,8 @@ class Dance(sl.Live):
         lines = [ln for ln in text.splitlines() if ln.strip()]
         if lines and STAGE_SHELL_RE.match(lines[-1].strip()):  # first: an exited agent's old screen can still show its hints above
             return "shell"
+        if STAGE_MENU_RE.search("\n".join(lines[-14:])):  # a menu or approval prompt is waiting for a choice: not an input box, never typed into
+            return None
         if STAGE_BUSY_RE.search(text):
             return True
         tail = "\n".join(lines[-8:])
@@ -1193,9 +1199,16 @@ class Dance(sl.Live):
         if r.returncode != 0 or not pane_id:
             raise sl.Abort("autotype: no pane id for the %s session" % pane)
         env = self.env()
-        saved = {k: os.environ.get(k) for k in env}
+        # The sender is a bare `tmux` run with THIS process's environment, and tmux takes its socket from $TMUX before $TMUX_TMPDIR:
+        # a runner started from inside the operator's own tmux would type into the operator's REAL panes. So nothing that selects a
+        # socket may survive (TMUX, TMUX_PANE), and before the first key the socket the sender reaches must be inside the sandbox.
+        keys = set(env) | {"TMUX", "TMUX_PANE"}
+        saved = {k: os.environ.get(k) for k in keys}
+        os.environ.pop("TMUX", None)
+        os.environ.pop("TMUX_PANE", None)
         os.environ.update(env)
         try:
+            self.stage_assert_sender_socket()
             return bcast.send(pane_id, text, harness=harness)
         finally:
             for k, v in saved.items():
@@ -1203,6 +1216,14 @@ class Dance(sl.Live):
                     os.environ.pop(k, None)
                 else:
                     os.environ[k] = v
+
+    def stage_assert_sender_socket(self):
+        """Aborts unless the tmux the sender will run (this process's environment, as it is right now) resolves to a socket inside
+        the sandbox: what assert_sandbox_tmux does for the runner's own calls, asked the way bcast's bare `tmux` asks."""
+        r = subprocess.run(["tmux", "display-message", "-p", "#{socket_path}"], env=dict(os.environ), capture_output=True, text=True, timeout=30)
+        sock = os.path.realpath(r.stdout.strip()) if r.stdout.strip() else ""
+        if r.returncode != 0 or not sock.startswith(os.path.realpath(self.root) + os.sep):
+            raise sl.Abort("autotype: the tmux the sender reaches (%r) is not inside the sandbox %s; nothing was typed" % (sock, self.root))
 
     def stage_type(self, pane, text):
         """Types one card line. A line still in the input box after the retried Enter, or a command the shell did not take,
@@ -1286,7 +1307,8 @@ class Dance(sl.Live):
             if not waited:
                 waited = True
                 self.clean_note("the end waits for a clean screen: clear both sessions (%s)" % self.stage_hit)
-            self.write_status(note="THE END WAITS FOR A CLEAN SCREEN (%s): clear both sessions, then Enter." % self.stage_hit)
+            self.write_status(note="THE END WAITS FOR A CLEAN SCREEN (%s): clear both sessions%s." % (
+                self.stage_hit, " (the runner goes on by itself)" if self.autotype else ", then Enter"))
             self.nap(1.0)
         if waited:
             self.write_status(note=self.stage_note())
@@ -3936,16 +3958,71 @@ def stage_offline_checks(check, ns):
         seen_env = []
         d.stage_typist = Dance.stage_typist.__get__(d)
         d.tmux = lambda *a, **k: subprocess.CompletedProcess(a, 0, "%7\n", "")
-        real_send, bcast.send = bcast.send, lambda pane_id, text, harness=None: (seen_env.append((pane_id, os.environ.get("TMUX_TMPDIR"))), bcast.SUBMITTED)[1]
+        real_send, bcast.send = bcast.send, lambda pane_id, text, harness=None: (seen_env.append((pane_id, os.environ.get("TMUX_TMPDIR"), os.environ.get("TMUX"), os.environ.get("TMUX_PANE"))), bcast.SUBMITTED)[1]
+        d.stage_assert_sender_socket = lambda: None  # the real two-server check is below
         before = os.environ.get("TMUX_TMPDIR")
+        outer = {k: os.environ.get(k) for k in ("TMUX", "TMUX_PANE")}
+        os.environ["TMUX"], os.environ["TMUX_PANE"] = "/tmp/outer-fake/default,1,0", "%99"
         try:
             r = d.stage_typist("claude", "hi", "claude")
+            restored = (os.environ.get("TMUX"), os.environ.get("TMUX_PANE")) == ("/tmp/outer-fake/default,1,0", "%99")
         finally:
             bcast.send = real_send
-        check("autotype: the sender is run under the sandbox's tmux (its TMUX_TMPDIR, the pane's own id) and the environment is restored after",
-              r == bcast.SUBMITTED and seen_env == [("%7", d.tmuxd)] and os.environ.get("TMUX_TMPDIR") == before, str(seen_env))
+            for k, v in outer.items():
+                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        check("autotype: the sender is run under the sandbox's tmux (its TMUX_TMPDIR, the pane's own id), with TMUX and TMUX_PANE ABSENT inside the call, and the environment is restored after",
+              r == bcast.SUBMITTED and seen_env == [("%7", d.tmuxd, None, None)] and os.environ.get("TMUX_TMPDIR") == before and restored, str(seen_env))
     finally:
         shutil.rmtree(d.root, ignore_errors=True)
+
+    # -- autotype: the REAL sender reaches the sandbox's tmux even when the runner is started from inside another tmux (two throwaway servers)
+    if shutil.which("tmux"):
+        d, calls, sends, launches, nudged = rig()
+        tmp_root = tempfile.mkdtemp(prefix="sn-two-", dir="/tmp")
+        outer_dir, box_dir = os.path.join(tmp_root, "o"), os.path.join(tmp_root, "s", "t")
+        for p_ in (outer_dir, box_dir):
+            os.makedirs(p_)
+        tmux_bin = shutil.which("tmux")
+        def srv(tmpdir, name):  # a throwaway server on its own TMUX_TMPDIR; never the operator's: no TMUX in its env
+            e = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "TMUX_TMPDIR": tmpdir, "TERM": "xterm"}
+            subprocess.run([tmux_bin, "new-session", "-d", "-s", name, "-x", "80", "-y", "20", "cat"], env=e, check=True, capture_output=True)
+            return e
+        saved_env = {k: os.environ.get(k) for k in ("TMUX", "TMUX_PANE", "TMUX_TMPDIR")}
+        try:
+            shutil.rmtree(d.root, ignore_errors=True)
+            d.root, d.tmuxd, d.tmux_bin = os.path.join(tmp_root, "s"), box_dir, tmux_bin
+            d.bin = os.path.join(d.root, "bin")
+            os.makedirs(d.bin, exist_ok=True)
+            os.symlink(tmux_bin, os.path.join(d.bin, "tmux"))
+            e_out, e_box = srv(outer_dir, "claude"), srv(box_dir, "claude")
+            d.tmux = Dance.tmux.__get__(d)  # the real helper, on the sandbox server
+            outer_sock = subprocess.run([tmux_bin, "display-message", "-p", "#{socket_path}"], env=e_out, capture_output=True, text=True).stdout.strip()
+            os.environ["TMUX"], os.environ["TMUX_PANE"] = outer_sock + ",1,0", "%0"  # the runner was started inside the OTHER tmux
+            res = d.stage_typist("claude", "TYPED-BY-AUTOTYPE", "")
+            time.sleep(0.5)
+            cap = lambda e: subprocess.run([tmux_bin, "capture-pane", "-p", "-t", "claude"], env=e, capture_output=True, text=True).stdout
+            check("autotype: with the runner started inside ANOTHER tmux, the sender types into the sandbox server's pane and never the outer one",
+                  "TYPED-BY-AUTOTYPE" in cap(e_box) and "TYPED-BY-AUTOTYPE" not in cap(e_out) and res in (bcast.SUBMITTED, bcast.UNVERIFIED),
+                  "sandbox: %r outer: %r" % (cap(e_box)[:60], cap(e_out)[:60]))
+            check("autotype: ...and the runner's own TMUX is back afterwards", os.environ.get("TMUX") == outer_sock + ",1,0")
+            d.root = os.path.join(tmp_root, "elsewhere")  # the sandbox the socket must be inside is not where tmux resolves to
+            try:
+                d.stage_typist("claude", "MUST-NOT-TYPE", "")
+                refused = False
+            except sl.Abort as exc:
+                refused = "not inside the sandbox" in str(exc)
+            time.sleep(0.3)
+            check("autotype: NEGATIVE control, a sender whose socket is not inside the sandbox aborts before the first key",
+                  refused and "MUST-NOT-TYPE" not in cap(e_box) and "MUST-NOT-TYPE" not in cap(e_out))
+        finally:
+            for e in (locals().get("e_out"), locals().get("e_box")):
+                if e:
+                    subprocess.run([tmux_bin, "kill-server"], env=e, capture_output=True)
+            for k, v in saved_env.items():
+                os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+            shutil.rmtree(tmp_root, ignore_errors=True)
+    else:
+        print("skip autotype: the two-server sender check needs tmux (not found)")
 
     # -- autotype: how a scene ends (typed panes quiet; the pickup waits for the work to cross the bus)
     d, calls, sends, launches, nudged = rig()
@@ -4049,6 +4126,19 @@ def stage_offline_checks(check, ns):
         check("agents_busy: a shell and an idle agent together, nothing coming, are False", d.stage_busy() is False)
         d.stage_mail_pending = lambda: True
         check("agents_busy: NEGATIVE control, a shell at rest with mail in flight is True (sped up, never cut)", d.stage_busy() is True)
+        d.stage_mail_pending = lambda: False
+        scr["codex"] = "codex idle\n\u203a "
+        menus = {
+            "Claude's folder trust dialog": "Do you trust the files in this folder?\n\n \u276f 1. Yes, proceed\n   2. No, exit\n\n Enter to confirm \u00b7 Esc to cancel\n",
+            "a numbered choice list with the cursor on an option": "How should I proceed?\n\n \u276f 1. Commit the changes\n   2. Leave them\n",
+            "Codex's approval prompt": "Would you like to run the following command?\n\n  $ python3 t.py\n\n\u203a 1. Yes, proceed (y)\n  2. No, and tell Codex what to do differently (esc)\n",
+            "a bare yes/no question": "Overwrite the file? (y/n)\n",
+        }
+        for label, text in menus.items():
+            scr["claude"] = text
+            check("agents_busy: %s is None, never the idle input box (autotype must not type into it)" % label, d.stage_busy() is None, str(d.stage_busy()))
+        scr["claude"] = "answer\n\u2500\u2500\u2500\u2500\n\u276f \n\u2500\u2500\u2500\u2500\n  auto mode on"
+        check("agents_busy: NEGATIVE control, Claude's real empty input box is still idle (False)", d.stage_busy() is False)
     finally:
         shutil.rmtree(d.root, ignore_errors=True)
 

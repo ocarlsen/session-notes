@@ -16,9 +16,8 @@
 //   while the card plays, so an early Enter waits in the runner's key FIFO). Between a scene's card and the next it is the
 //   live window at 1x: no caption is matched against what is typed or answered (captions are added to this storyboard
 //   after the take, against what was really said).
-// - After the last scene, the dance's own uninstall at speed with its captions (the person advances past the last scene to start
-//   it; nothing to type), then the final table (no isolation card: the runner still checks it), then the end card. No caption says a scene passed: a stage checks no scene.
-// - The runner's own screen guard keeps scanning while the person types. A hit blanks the two agent halves and says
+// - After the last scene, the dance's own uninstall at speed with its captions (the runner starts it after the last scene), then the final table (no isolation card: the runner still checks it), then the end card. No caption says a scene passed: a stage checks no scene.
+// - The runner's own screen guard keeps scanning while the cards are typed (by the runner, or by a person without --autotype). A hit blanks the two agent halves and says
 //   "guard hit: retake this scene" on the status line; the film keeps recording. The film runs no scan of its own here:
 //   its scan (`--scan-watch`) blanks every pane, the status pane that takes the keys included.
 // - The runner ends with the film: SIGTERM at the held final table is the runner's own clean quit and teardown, and a
