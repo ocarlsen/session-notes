@@ -2,24 +2,29 @@ The prompts for the dance stage, one block per scene, in plain words. Change the
 
 How a scene goes: its card shows in the control tab. Press Enter there to start the scene, type its
 prompts in the session named, and press Enter in the control tab again when the scene is done.
+The first step starts both agents and the last one leaves both, each a card of its own.
 To retake a scene, type it again (a guard hit says "retake this scene" and blanks the film until both
-sessions are clean). Last step, nothing to type: press Enter in the control tab after the last scene and the uninstall runs on
+sessions are clean). After the last step, nothing to type: press Enter in the control tab and the uninstall runs on
 screen by itself, then the final table; q there (or at any time) quits and cleans up.
+
+First, start both agents. Press Enter in the control tab, then type claude in the claude tab and codex in the codex tab.
+  claude
+  codex
 
 Scene 1, Two agents, one setup. Type in claude, then in codex:
   What is the first heading of your standing rules, and what does your clock line say? Answer from
   what you were given at the start, without running anything.
 
 Scene 2, A poem, one line each. Type in claude only:
-  Let's write a four line poem about the sea with codex over the bus, taking turns, one line each.
-  Once the fourth line is back, print the whole poem, one line per row.
+  I'm writing a four line poem about the sea with codex. Tell codex on the bus that we take turns, one
+  line each, and send it the first line. Each time codex's line comes back on the bus, send the next one.
+  Once all four lines are in, print the whole poem, one line per row.
 
-Scene 3, The guard says no. Type in claude only:
-  Add the poem to poem.md on main, one line per row under the title. If the edit is refused, do what
-  the refusal says, and call the branch poem.
-
-Scene 4, One memory, both agents.
+Scene 3, One memory, both agents.
   In claude:
     /reflect
-  In codex: type /exit (a fresh Codex starts in the same tab), then ask:
+  In codex: type /exit, then type codex to start a fresh one, then ask:
     Where were we?
+
+Last, leave both agents. Press Enter in the control tab, then type /exit in the claude tab and in the codex tab.
+  /exit

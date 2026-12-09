@@ -36,4 +36,11 @@ check("ListAgents and SendMessage stay marked Claude-only", len(sm) == 1 and "sk
 snippet = read("AGENTS.snippet.md")
 check("AGENTS snippet tells Codex to answer bus mail to its sender over the bus",
       "answer its" in snippet and "sender over the bus" in snippet)
+check("AGENTS snippet tells the agent to say each bus send or answer in one plain line",
+      "say so in one plain line in your reply" in snippet and "who it went to" in snippet)
+check("adapter row says each bus send or answer goes in one plain line of the reply",
+      "one plain line in your reply" in row)
+claude_snip = read("CLAUDE.snippet.md")
+check("CLAUDE snippet says the same",
+      "say so in one plain line in your reply" in claude_snip and "who it went to" in claude_snip)
 sys.exit(1 if FAILS else 0)

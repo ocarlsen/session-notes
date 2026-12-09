@@ -160,7 +160,7 @@ export const SCENES: Scene[] = [
     script: { lead: 3, speed: 8 },
     note: { match: /uninstall a user runs/, text: "One uninstall per agent, run for real." },
     says: [
-      { side: "claude", at: /\$ sh install\.sh --uninstall --all/, text: "The first uninstall takes Claude Code's setup back out." },
+      { side: "claude", at: /\$ sh install\.sh --uninstall --claude/, text: "The first uninstall takes Claude Code's setup back out." },
       // The count line of the FIRST uninstall: it shows while the second command is still held at its gate, so this
       // caption never needs the second command line and its count on screen together (that output can fill the pane).
       { side: "claude", at: /Removed \d+ of \d+ item/, text: "Each uninstall lists every item it removes, then counts them." },

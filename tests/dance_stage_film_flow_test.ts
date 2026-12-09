@@ -270,4 +270,36 @@ check("the table is reached, and nothing says a scene passed", final && st.phase
     check("a UI with no screen or cut plays the window as a plain wait (no span)", n === 0 && spans.length === 0, String(n));
   }
 }
+
+// ---- H: the poem's first bus_nudge wake line gets one caption, anchored to the line, never inside a span
+{
+  const rule: IdleRule = { stillMs: 100, fastSpeed: 6, pollMs: 10, maxAgeMs: 300, sceneMs: 4000 };
+  const wake = { at: /\[bus-nudge\] You have/, text: "bus_nudge wakes the agent" };
+  let screen = "claude idle | codex idle", over = false, inSpan = 0;
+  const said: { side: string; inSpan: number; frozen: boolean }[] = [];
+  const ioW: IO = { ...io, status: () => ({ id: "poem", phase: "running", agents_busy: true, agents_busy_at: Date.now() / 1000 }),
+    freeze: (on) => { frozen = on; }, until: async (ok, ms, every = 10) => { const end = Date.now() + ms; while (!ok()) { if (Date.now() > end) return false; await sleep(every); } return true; } };
+  const span = async <T>(fn: () => Promise<T>) => { inSpan++; try { return await fn(); } finally { inSpan--; } };
+  const uiW: UI = { ...ui, screen: () => screen, fast: (_s, fn) => span(fn), cut: (fn) => span(fn),
+    shows: (at, side) => (side === "codex" ? at.test(screen.split("|")[1] ?? "") : at.test(screen.split("|")[0] ?? "")),
+    sayAt: async (say) => { said.push({ side: say.side, inSpan, frozen }); } };
+  frozen = false;
+  const w = watchLive(ioW, uiW, () => over, rule, wake);
+  await sleep(400);  // a still screen: the fast span is running
+  screen = "claude idle | [bus-nudge] You have mail";
+  await sleep(200);
+  screen = "claude idle | [bus-nudge] You have mail, again";
+  await sleep(200);
+  over = true; await w;
+  check("H: the wake line is captioned once, on the side it showed, with the runner stopped and outside any span",
+    said.length === 1 && said[0]!.side === "codex" && said[0]!.inSpan === 0 && said[0]!.frozen === true, JSON.stringify(said));
+  said.length = 0; over = false; screen = "claude idle | codex idle"; frozen = false;
+  const w2 = watchLive(ioW, uiW, () => over, rule, wake);
+  await sleep(400); over = true; await w2;
+  check("H: NEGATIVE control, no wake line on screen, no caption", said.length === 0, JSON.stringify(said));
+  said.length = 0; over = false; screen = "[bus-nudge] You have mail | codex idle";
+  const w3 = watchLive(ioW, uiW, () => over, rule, undefined);
+  await sleep(300); over = true; await w3;
+  check("H: a card with no wake caption says nothing about a wake line", said.length === 0, JSON.stringify(said));
+}
 process.exit(bad ? 1 : 0);
