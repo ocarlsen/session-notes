@@ -3,7 +3,7 @@
 // each card and again when the scene is done. No TourKit, no models. Run: node tests/dance_stage_film_flow_test.ts
 // The runner honours SIGSTOP/SIGCONT like the real one: stopped, it reads no key and writes no phase, so an Enter
 // pressed during a card waits until the card is over.
-import { checkGuardHits, playStageEnd, playStageScene, REALDIRS, stillSig, STAGE_IDLE, watchLive, type IdleRule, type IO, type StageCard, type UI } from "./live/dance_film_flow.ts";
+import { checkGuardHits, playStageEnd, playStageScene, REALDIRS, stillSig, STAGE_IDLE, SETTLE_MS, watchLive, type IdleRule, type IO, type StageCard, type UI } from "./live/dance_film_flow.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 let bad = 0;
@@ -301,5 +301,23 @@ check("the table is reached, and nothing says a scene passed", final && st.phase
   const w3 = watchLive(ioW, uiW, () => over, rule, undefined);
   await sleep(300); over = true; await w3;
   check("H: a card with no wake caption says nothing about a wake line", said.length === 0, JSON.stringify(said));
+}
+
+// ---- I: the wake caption waits for the screen to settle (TourKit fails a caption whose target moved while shown)
+{
+  const rule: IdleRule = { stillMs: 100, fastSpeed: 6, pollMs: 10, maxAgeMs: 300, sceneMs: 6000 };
+  const wake = { at: /\[bus-nudge\] You have/, text: "bus_nudge wakes the agent" };
+  let screen = "claude idle | codex idle", over = false, lastChange = 0, saidAt = 0, saidScreen = "";
+  const ioW: IO = { ...io, status: () => ({ id: "poem", phase: "running", agents_busy: true, agents_busy_at: Date.now() / 1000 }),
+    freeze: () => {}, until: async (ok, ms, every = 10) => { const end = Date.now() + ms; while (!ok()) { if (Date.now() > end) return false; await sleep(every); } return true; } };
+  const uiW: UI = { ...ui, screen: () => screen, fast: (_s, fn) => fn(), cut: (fn) => fn(),
+    shows: (at, side) => side === "codex" && at.test(screen.split("|")[1] ?? ""),
+    sayAt: async () => { saidAt = Date.now(); saidScreen = screen; over = true; } };
+  const w = watchLive(ioW, uiW, () => over, rule, wake);
+  await sleep(200);
+  for (let i = 0; i < 12; i++) { screen = "claude idle | [bus-nudge] You have mail " + "x".repeat(i); lastChange = Date.now(); await sleep(100); }
+  await w;
+  check("I: the wake caption is not said while the screen is still moving, only after it held still SETTLE_MS",
+    saidAt > 0 && saidAt - lastChange >= SETTLE_MS - 150 && saidScreen === screen, JSON.stringify({ gap: saidAt - lastChange, SETTLE_MS }));
 }
 process.exit(bad ? 1 : 0);

@@ -1133,7 +1133,7 @@ scan running. It types nothing into either pane at any point and runs no scene c
 
 You then start the agents yourself (the "Start both agents" step: type `claude` in the claude tab and `codex` in the codex tab; each is
 a shell function that runs the same sandboxed argv the stage always used) and play the scenes below. Nothing is restarted for you: an
-agent that exits (`/exit`) leaves its pane to drop back to the plain shell half a second later, and a fresh Codex session (the memory
+agent that exits (`/exit`) returns its pane to the plain shell at once (the agent is a child of the pane's zsh; the half second is only for a script that ended), and a fresh Codex session (the memory
 scene needs one) is you typing `codex` again. After the last scene comes "Leave both agents" (you type `/exit` in each tab). Advancing past
 that step is the trigger: bus_nudge stops, then each agent's uninstall runs in its own pane (held commands, as the install; the only
 scene the stage checks, hashing the data just before), then the final table. The run ends when you press `q` in the status pane (or it

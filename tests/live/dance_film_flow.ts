@@ -380,6 +380,9 @@ export function stillSig(screen: string): string {
       .replace(/\b\d+(?:h \d+m \d+s|m \d+s|h \d+m|[hms])\b/g, "#").trimEnd()).join("\n");
 }
 
+/** The wake caption waits for the watch screen to be unchanged this long (at most SETTLE_MAX_MS) before it is said. */
+export const SETTLE_MS = 800, SETTLE_MAX_MS = 8000;
+
 /** Waits out a stage scene's live window (until `over`), cutting or speeding up its still stretches (STAGE_IDLE). Each
  *  stretch is one span that lasts until the screen changes, `over` is true, or the busy reading flips (then the other kind
  *  starts at once: the screen is still still). A span never holds a card or the scene's result: it ends the moment the
@@ -402,9 +405,20 @@ export async function watchLive(io: IO, ui: UI, over: () => boolean, rule: IdleR
     if (Date.now() > end) return false;
     const sd = wakeSide();
     if (sd && ui.sayAt) {  // the line is on screen now: stop the runner, say it at 1x, go on
-      woke = true;
       io.freeze(true);
-      try { await ui.sayAt({ text: wake!.text, side: sd, at: wake!.at, place: "below" }, { id: "wake", title: "", sub: "", caps: [] }); } finally { io.freeze(false); }
+      // The agents keep printing while the runner is stopped: the caption needs a line that is not still moving (TourKit
+      // fails a caption whose target moved while shown), so wait for the watch screen to hold still first.
+      let calm = sigNow(), calmSince = Date.now();
+      const settleEnd = Date.now() + SETTLE_MAX_MS;
+      while (Date.now() - calmSince < SETTLE_MS && Date.now() < settleEnd) {
+        await io.sleep(100);
+        const cur = sigNow();
+        if (cur !== calm) { calm = cur; calmSince = Date.now(); }
+      }
+      const side = wakeSide();
+      if (!side) { io.freeze(false); sig = sigNow(); since = Date.now(); continue; }  // it scrolled away while settling: look again
+      woke = true;
+      try { await ui.sayAt({ text: wake!.text, side, at: wake!.at, place: "below" }, { id: "wake", title: "", sub: "", caps: [] }); } finally { io.freeze(false); }
       sig = sigNow();
       since = Date.now();
       continue;

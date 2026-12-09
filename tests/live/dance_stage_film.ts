@@ -50,8 +50,11 @@ const CARD_FILE = join(REPO, "tests/live/dance_stage_card.txt");
 function perAgent(sc: Scene): Scene {
   const onCommand = (c: { at: RegExp }) => /\\\$ /.test(c.at.source);
   const codexSide = (c: { at: RegExp }) => /--codex|environment_render/.test(c.at.source);
+  // The environment render is the last command and its line sits at the bottom of the Codex pane (the install output above
+  // it fills the screen), so there is no room under it: its caption goes ABOVE the line.
+  const atBottom = (c: { at: RegExp }) => /environment_render/.test(c.at.source);
   return { ...sc, note: undefined,
-    says: sc.says?.map((c) => ({ ...c, ...(onCommand(c) ? { place: "below" as const } : {}), ...(codexSide(c) ? { side: "codex" as const } : {}) })) };
+    says: sc.says?.map((c) => ({ ...c, ...(onCommand(c) ? { place: (atBottom(c) ? "above" : "below") as "above" | "below" } : {}), ...(codexSide(c) ? { side: "codex" as const } : {}) })) };
 }
 
 /** The install is the dance's own scene (its captions are on its command lines, which the runner gates the same way). */

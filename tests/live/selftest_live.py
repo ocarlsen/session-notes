@@ -3193,7 +3193,7 @@ class Live:
         """The two installs a new user runs, as (log file, argv). One home for the argv: the suite runs them
         off screen (install_steps) and the dance shows them (scene 0)."""
         return [("install-claude.txt", ["sh", "install.sh", "--claude", "--yes", "--bin-dir", self.bin]),
-                ("install-codex.txt", ["sh", "install.sh", "--codex", "--yes"])]
+                ("install-codex.txt", ["sh", "install.sh", "--codex", "--yes", "--bin-dir", self.bin])]
 
     def install_steps(self):
         """The install a new user runs. Codex-alone: ONLY `install.sh --codex`, commands linked into

@@ -570,7 +570,7 @@ def selftest():
           bcast.squash(nt.replace("claude, codex", "claude")) in own_n
           and bcast.squash(NUDGE) in own_n and bcast.squash(pt) in own_n
           and own_n[bcast.squash(pt)][0] is True)
-    check("NEGATIVE: a line naming a sender the mail does not have is not the loop's own",
+    check("NEGATIVE: _own_texts, the exact set, does not hold a line naming a sender the mail does not have",
           bcast.squash(nudge_text(["mallory"])) not in own_n)
     check("pull nudge names this loop's own session_bus.py",
           os.path.realpath(os.path.expanduser(_BUS_CLI)) == os.path.join(BIN, "session_bus.py"))

@@ -91,6 +91,8 @@ check("stage film: the start card comes right after the install and the exit car
       < code.index("playStageScene(io, ui, EXIT") < code.index("playScene(io, ui, UNINSTALL)"))
 check("stage film: Codex's install, the render and Codex's uninstall are captioned on the codex side, Claude's on the claude side, and no status-row note is captioned",
       "codexSide" in film and "--codex|environment_render" in film and "note: undefined" in film)
+check("stage film: the environment render's caption sits ABOVE its line (it is the bottom line of the codex pane, no room below)",
+      "atBottom" in film and '"above" : "below"' in film)
 check("stage card: the first and last steps tell the person to type claude and codex, and /exit",
       "type claude in the claude tab and codex in the codex tab" in card and "type /exit in the claude tab and in the codex tab" in card)
 check("stage card: plain words, no codeword and no `run exactly`", "exactly" not in card.lower() and "READY" not in card and "marker" not in card.lower())
