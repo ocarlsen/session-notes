@@ -710,7 +710,12 @@ def global_store_findings():
             out.append(f"GLOBAL STORE: Claude's boot set does not import {_display(f)}. "
                        f"Run: rules_block.py global-import --file {_display(claude_md)}")
     old_home = os.path.join(cfg["paths"]["claude_global_store"], "MEMORY.md")
-    if is_auto_memory_enabled("~") and os.path.isfile(old_home):
+    # Claude reads the home store natively only at <config dir>/projects/<slug of ~>/memory, with
+    # no autoMemoryDirectory: a custom paths.global_store, or a config dir that differs from
+    # paths.claude_home, makes old_home a file Claude does not read.
+    native_home = os.path.join(_config_dir(cfg), "projects", scope_slug("~"), "memory", "MEMORY.md")
+    if (is_auto_memory_enabled("~") and os.path.isfile(old_home)
+            and os.path.realpath(old_home) == os.path.realpath(native_home)):
         got = _auto_memory_directory("~")
         if got is None or os.path.realpath(got) != os.path.realpath(store):
             out.append(f"GLOBAL STORE: auto memory is on at ~ and the old home store {_display(old_home)} still "
@@ -782,15 +787,25 @@ def _auto_memory_directory(root):
     """The `autoMemoryDirectory` that applies at `root` as an absolute path, or None. Honored
     only from the project's own .claude/settings.local.json, then user-level
     <config>/settings.json (never from a shared project settings file)."""
+    # Claude Code's own handling of a relative, empty or whitespace-only value was not measured;
+    # this is the conservative reading: a relative value is anchored (project root for the
+    # project file, home folder for the user file) and a blank project value defers to the user one.
+    proj_root = os.path.abspath(_tilde(root))
     val = None
-    data = _read_settings(os.path.join(_tilde(root), ".claude", "settings.local.json"), root)
-    if data is not None and "autoMemoryDirectory" in data:
+    base = HOME
+    data = _read_settings(os.path.join(proj_root, ".claude", "settings.local.json"), root)
+    if data is not None and isinstance(data.get("autoMemoryDirectory"), str) \
+            and data["autoMemoryDirectory"].strip():
         val = data["autoMemoryDirectory"]
+        base = proj_root
     else:
         val = _settings_value("autoMemoryDirectory")
     if not isinstance(val, str) or not val.strip():
         return None
-    return os.path.normpath(_tilde(val.strip()))
+    path = _tilde(val.strip())
+    if not os.path.isabs(path):
+        path = os.path.join(base, path)
+    return os.path.normpath(path)
 
 
 def budget_for(path, cfg=None):
@@ -2098,6 +2113,69 @@ def selftest():
                 _write(home_local, '{"autoMemoryEnabled": false}')
                 check(gs_lines() == [], "shared global: silent when auto memory is off at ~")
                 home_local.unlink()
+
+                # F1: the finding needs the old home store to be the file Claude reads natively at ~.
+                saved_override = CONFIG_DIR_OVERRIDE
+                try:
+                    alt_gs = Path(d) / "alt-gs-config"
+                    alt_native = alt_gs / "projects" / scope_slug("~") / "memory"
+                    check(str(alt_gs).startswith(d), "F1: fixture config dir sits under the sandbox")
+                    CONFIG_DIR_OVERRIDE = str(alt_gs)
+                    check(gs_lines() == [],
+                          "F1: a config dir whose native home file is absent: silent")
+                    _write(alt_native / "MEMORY.md", "- some other native index\n")
+                    check(gs_lines() == [],
+                          "F1: a native home file that is not the old home store: silent")
+                    (alt_native / "MEMORY.md").unlink()
+                    alt_native.rmdir()
+                    os.symlink(os.path.dirname(str(gs_old)), str(alt_native))
+                    check(len(gs_lines()) == 1,
+                          "F1: the old home store reached as the native home file: still fires")
+                finally:
+                    CONFIG_DIR_OVERRIDE = saved_override
+                # A custom [paths] global_store with a MEMORY.md and nothing at the native home path.
+                custom_gs = Path(d) / "custom-global"
+                custom_cfg = Path(d) / "config-gcustom.toml"
+                custom_text = gs_cfg.read_text().replace(f'global_store = "{global_store_dir}"',
+                                                         f'global_store = "{custom_gs}"')
+                check(str(custom_gs) in custom_text, "F1: the custom global_store line was substituted")
+                _write(custom_cfg, custom_text)
+                _write(custom_gs / "MEMORY.md", "- custom store index\n")
+                native_aside = Path(str(global_mem) + ".aside")
+                global_mem.rename(native_aside)  # nothing at the native home path while this runs
+                try:
+                    os.environ["SESSION_NOTES_CONFIG"] = str(custom_cfg)
+                    reload_config()
+                    check(_cfg()["paths"]["claude_global_store"] == str(custom_gs)
+                          and not os.path.isfile(native_memory_path("~"))
+                          and gs_lines() == [],
+                          "F1: custom global_store with a MEMORY.md, nothing at the native home path: silent")
+                finally:
+                    native_aside.rename(global_mem)
+                    os.environ["SESSION_NOTES_CONFIG"] = str(gs_cfg)
+                    reload_config()
+
+                # F2: a relative autoMemoryDirectory is anchored; a blank project value defers to the user value.
+                _write(home_local, json.dumps({"autoMemoryDirectory": "rel/dir"}))
+                check(_auto_memory_directory("~") == os.path.join(HOME, "rel", "dir"),
+                      "F2: a relative project autoMemoryDirectory resolves against the project root")
+                home_local.unlink()
+                _write(Path(_config_dir()) / "settings.json", json.dumps({"autoMemoryDirectory": "rel/user"}))
+                check(_auto_memory_directory("~") == os.path.join(HOME, "rel", "user"),
+                      "F2: a relative user-level autoMemoryDirectory resolves against the home folder")
+                check(_auto_memory_directory(str(widget_root)) == os.path.join(HOME, "rel", "user"),
+                      "F2: the user-level relative value is anchored at home even for another root")
+                _write(widget_root / ".claude" / "settings.local.json", json.dumps({"autoMemoryDirectory": "p/dir"}))
+                check(_auto_memory_directory(str(widget_root)) == os.path.join(str(widget_root), "p", "dir"),
+                      "F2: a relative project value is anchored at that project's root")
+                _write(widget_root / ".claude" / "settings.local.json", json.dumps({"autoMemoryDirectory": "   "}))
+                check(_auto_memory_directory(str(widget_root)) == os.path.join(HOME, "rel", "user"),
+                      "F2: a whitespace-only project value falls through to the user value")
+                _write(widget_root / ".claude" / "settings.local.json", json.dumps({"autoMemoryDirectory": ""}))
+                check(_auto_memory_directory(str(widget_root)) == os.path.join(HOME, "rel", "user"),
+                      "F2: an empty project value falls through to the user value")
+                os.remove(widget_root / ".claude" / "settings.local.json")
+                _write(Path(_config_dir()) / "settings.json", "{}")
             finally:
                 if real_proc_home is None:
                     os.environ.pop("HOME", None)
