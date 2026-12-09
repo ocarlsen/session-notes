@@ -3860,7 +3860,7 @@ class Live:
                 raise ValueError("the control scope shares a store with the shared scope or between agents")
             nc = _notes_config()
             sh["old_codex"] = nc.codex_project_store(sh["root"], self.codex_dir)
-            sh["old_claude"] = os.path.join(self.claude_dir, "projects", nc.encode_project_dir(sh["root"]), "memory")
+            sh["old_claude"] = os.path.join(self.claude_dir, "projects", nc.claude_project_dir(sh["root"]), "memory")
             r = self.run([sys.executable, os.path.join(self.repo, "bin", "shared_store.py"), "settings-line", "--scope", "shared-scope"],
                          "shared-settings-line.txt", cwd=self.root, timeout=60)
             if r.returncode != 0:

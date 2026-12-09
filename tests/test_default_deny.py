@@ -36,7 +36,7 @@ def project_box(tmp, name, extra="", scope="pilot", seed=True):
     slug = notes_config.encode_project_dir(project)
     b.project = project
     b.pshared = os.path.join(os.path.dirname(b.shared), slug)
-    b.pold_claude = os.path.join(b.claude, "projects", slug, "memory")
+    b.pold_claude = os.path.join(b.claude, "projects", notes_config.claude_project_dir(project), "memory")
     b.pold_codex = os.path.join(b.codex, "session-notes", "projects", slug)
     if seed:
         w(os.path.join(b.pold_claude, "RESUME.md"), "# RESUME\n\n- claude project line\n")

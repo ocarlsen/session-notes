@@ -445,9 +445,9 @@ Experimental: opt-in, and not yet proven in daily use. The default is two separa
 
 By default each agent keeps its own store per scope (`<claude_home>/projects/<slug>/memory` for
 Claude, `<codex_home>/session-notes/projects/<slug>` for Codex), so a fact one learns never
-reaches the other. A scope that sets `shared_store = true` in its `[[scopes]]` entry keeps ONE
+reaches the other. Claude Code names its `<slug>` by replacing every character outside `[A-Za-z0-9-]` in the absolute path with `-` (measured on Claude Code 2.1.322); the shared and Codex slugs keep session-notes' older rule, which replaces only `/` and `.`. A scope that sets `shared_store = true` in its `[[scopes]]` entry keeps ONE
 store for both, at `<paths.shared_stores_dir>/<slug>` (default
-`~/.local/share/session-notes/stores/<slug>`; `<slug>` is the same encoded root Claude uses). It
+`~/.local/share/session-notes/stores/<slug>`; `<slug>` is the root encoded by that older rule). It
 holds RESUME.md, MEMORY.md and the memory files. It is data, not state: outside every agent's
 home, and outside the state dir, which holds no memory.
 

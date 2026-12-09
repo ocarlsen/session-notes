@@ -508,8 +508,8 @@ def _scope_roots_for_store(cfg, store_dir):
 
 
 def _decode_slug_dir(slug):
-    """The existing directory whose projects/ folder name (notes_config.encode_project_dir)
-    is `slug`, or None. The encoding is lossy ('/' and '.' both become '-'), so walk the
+    """The existing directory whose projects/ folder name (notes_config.claude_project_dir)
+    is `slug`, or None. The encoding is lossy (every non-alphanumeric character becomes '-'), so walk the
     filesystem instead of inverting it: descend only into a directory whose own encoding
     is a prefix of the slug."""
     def walk(dirpath, depth=0):
@@ -520,7 +520,7 @@ def _decode_slug_dir(slug):
         except OSError:
             return None
         for e in entries:
-            enc = notes_config.encode_project_dir(e.path)
+            enc = notes_config.claude_project_dir(e.path)
             if not e.is_dir():
                 continue
             if enc == slug:
@@ -1196,7 +1196,7 @@ def selftest():
         try:
             native_proj = os.path.join(d, "native-proj")
             os.makedirs(native_proj, exist_ok=True)
-            native_store = projects / notes_config.encode_project_dir(native_proj) / "memory"
+            native_store = projects / notes_config.claude_project_dir(native_proj) / "memory"
             _write(native_store / "MEMORY.md", "# Memory Index\n\n- [N](feedback_n.md) -- hook\n")
             _write(native_store / "feedback_n.md", _mem_file("n"))
             hit = [f for f in orphan_store_findings(cfg) if str(native_store) in f]

@@ -585,13 +585,13 @@ TRANSCRIPTS_ROOT = None  # None = <claude_home>/projects from the config; tests 
 
 def transcript_files(cwd, cfg=None):
     """(dir, [*.jsonl newest first]) for a cwd, or (None, []) with no cwd.
-    The folder name is notes_config.encode_project_dir, Claude Code's rule."""
+    The folder name is notes_config.claude_project_dir, Claude Code's rule."""
     if not cwd:
         return None, []
     import notes_config
     root = TRANSCRIPTS_ROOT or os.path.join(
         (cfg or notes_config.load())["paths"]["claude_home"], "projects")
-    d = os.path.join(root, notes_config.encode_project_dir(cwd))
+    d = os.path.join(root, notes_config.claude_project_dir(cwd))
     if not os.path.isdir(d):
         return d, []
     return d, sorted(glob.glob(os.path.join(d, "*.jsonl")), key=os.path.getmtime, reverse=True)

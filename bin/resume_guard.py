@@ -300,7 +300,7 @@ def selftest():
                   check_write(r, "", "y" * 99) is None)
             check("legacy RESUME of an opted-in scope is reported as migrated",
                   "migrated to a shared store" in (legacy_refusal(
-                      os.path.join(d, "claude", "projects", notes_config.encode_project_dir(d + "/sh"), "memory", "RESUME.md"),
+                      os.path.join(d, "claude", "projects", notes_config.claude_project_dir(d + "/sh"), "memory", "RESUME.md"),
                       sh) or "")
                   and legacy_refusal(r, sh) is None)
             os.environ["SESSION_NOTES_CONFIG"] = os.path.join(d, "missing.toml")

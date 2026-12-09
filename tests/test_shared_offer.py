@@ -32,7 +32,7 @@ def scope_box(tmp, name, scope_extra="", cfg_extra="", seed=True, scope="pilot",
     w(b.cfg, '%s[[scopes]]\nname = "%s"\nroot = "%s"\n%s' % (cfg_extra, scope, project, scope_extra))
     slug = notes_config.encode_project_dir(project)
     b.project = project
-    b.pold_claude = os.path.join(b.claude, "projects", slug, "memory")
+    b.pold_claude = os.path.join(b.claude, "projects", notes_config.claude_project_dir(project), "memory")
     b.pold_codex = os.path.join(b.codex, "session-notes", "projects", slug)
     if seed:
         w(os.path.join(b.pold_claude, "RESUME.md"), "# RESUME\n\n- claude project line\n")

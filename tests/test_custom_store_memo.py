@@ -303,7 +303,7 @@ def test_stage_survives_dir_removal(tmp):
 def default_store(b):
     """The scope's default Claude store (what it used before a custom `store` key)."""
     import notes_config
-    return os.path.join(b.claude, "projects", notes_config.encode_project_dir(b.project), "memory")
+    return os.path.join(b.claude, "projects", notes_config.claude_project_dir(b.project), "memory")
 
 
 def test_default_store_left_behind(tmp):
