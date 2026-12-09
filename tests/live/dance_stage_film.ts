@@ -43,15 +43,26 @@ const REPO = process.env.SESSION_NOTES_REPO ?? join(import.meta.dirname, "..", "
 const LEAK_TERMS = join(homedir(), ".config", "session-notes", "leak-terms.txt");
 const CARD_FILE = join(REPO, "tests/live/dance_stage_card.txt");
 
-/** A caption on a command line sits BELOW it (the line is held on screen before it runs, and the caption must not cover it). */
-function belowCommands(sc: Scene): Scene {
-  return { ...sc, says: sc.says?.map((c) => (/\\\$ /.test(c.at.source) ? { ...c, place: "below" as const } : c)) };
+/** In the stage each agent's install and uninstall run in its OWN pane: the claude pane's commands are Claude's, the codex pane's are
+ *  Codex's (the install of Codex and the environment render, the uninstall of Codex). A caption on a command line sits BELOW it (the
+ *  line is held on screen before it runs, and the caption must not cover it). The status row note is not captioned here: the
+ *  commands themselves are what is on screen, and every caption is anchored to one of them. */
+function perAgent(sc: Scene): Scene {
+  const onCommand = (c: { at: RegExp }) => /\\\$ /.test(c.at.source);
+  const codexSide = (c: { at: RegExp }) => /--codex|environment_render/.test(c.at.source);
+  return { ...sc, note: undefined,
+    says: sc.says?.map((c) => ({ ...c, ...(onCommand(c) ? { place: "below" as const } : {}), ...(codexSide(c) ? { side: "codex" as const } : {}) })) };
 }
 
 /** The install is the dance's own scene (its captions are on its command lines, which the runner gates the same way). */
-const INSTALL = belowCommands(SCENES.find((s) => s.id === "install")!);
+const INSTALL = perAgent(SCENES.find((s) => s.id === "install")!);
 /** The film ends with the dance's own uninstall (the runner runs it when the person advances past the last scene). */
-const UNINSTALL = belowCommands(SCENES.find((s) => s.id === "uninstall")!);
+const UNINSTALL = perAgent(SCENES.find((s) => s.id === "uninstall")!);
+/** The two steps the person types in: after the install and before the uninstall. Their titles are the runner's (dance.py STAGE_EXTRA_CHAPTERS). */
+const START_LINE = "Type claude in the claude tab and codex in the codex tab.";
+const EXIT_LINE = "Type /exit in each agent. Then each pane takes its own setup back out.";
+const START: StageCard = { id: "start", title: "Start both agents", sub: START_LINE };
+const EXIT: StageCard = { id: "exit", title: "Leave both agents", sub: EXIT_LINE };
 /** The first bus_nudge wake line in a pane gets one caption, anchored to the line itself. */
 const WAKE = { at: /\[bus-nudge\] You have session-bus mail/, text: "bus_nudge, a background loop, wakes the agent when mail arrives." };
 /** The kept scenes, with the dance film's own titles and card lines (one source for the words). */
@@ -187,7 +198,9 @@ const sb: TerminalStoryboard = {
       console.log(`  ${INSTALL.id}\n    ${INSTALL.title} | ${INSTALL.sub}`);
       if (INSTALL.note) console.log(`    status | status line ${INSTALL.note.match} | ${INSTALL.note.text}`);
       for (const c of INSTALL.says ?? []) console.log(`    ${c.side} | ${c.at} | ${c.text}`);
+      console.log(`  ${START.id}\n    ${START.title} | ${START.sub}`);
       for (const c of CARDS) console.log(`  ${c.id}\n    ${c.title} | ${c.sub}`);
+      console.log(`  ${EXIT.id}\n    ${EXIT.title} | ${EXIT.sub}`);
       console.log(`  ${UNINSTALL.id}\n    ${UNINSTALL.title} | ${UNINSTALL.sub}`);
       if (UNINSTALL.note) console.log(`    status | status line ${UNINSTALL.note.match} | ${UNINSTALL.note.text}`);
       for (const c of UNINSTALL.says ?? []) console.log(`    ${c.side} | ${c.at} | ${c.text}`);
@@ -199,11 +212,9 @@ const sb: TerminalStoryboard = {
     if (real) {
       await playScene(io, ui, INSTALL);
       // The sessions boot (and the person attaches) before the first card: that wait plays at speed.
-      let first = true;
-      for (const c of CARDS) {
-        await playStageScene(io, ui, c, first ? (fn) => ui.fast(6, fn) : undefined);
-        first = false;
-      }
+      await playStageScene(io, ui, START, (fn) => ui.fast(6, fn));
+      for (const c of CARDS) await playStageScene(io, ui, c);
+      await playStageScene(io, ui, EXIT);
       await playScene(io, ui, UNINSTALL);
       await playStageEnd(io, ui);
     } else {
@@ -211,11 +222,15 @@ const sb: TerminalStoryboard = {
       await t.showPanes();
       if (INSTALL.note) await ui.sayNote(INSTALL.note.text, INSTALL.note.match);
       for (const c of INSTALL.says ?? []) await ui.sayAt!(c, INSTALL);
+      await t.chapter(START.title, START.sub);
+      await t.showPanes();
       for (const c of CARDS) {
         await t.chapter(c.title, c.sub);
         await t.showPanes();
         if (c.wake) await ui.sayAt!({ side: "codex", at: c.wake.at, text: c.wake.text, place: "below" }, INSTALL);
       }
+      await t.chapter(EXIT.title, EXIT.sub);
+      await t.showPanes();
       await t.chapter(UNINSTALL.title, UNINSTALL.sub);
       await t.showPanes();
       if (UNINSTALL.note) await ui.sayNote(UNINSTALL.note.text, UNINSTALL.note.match);

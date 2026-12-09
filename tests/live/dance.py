@@ -111,6 +111,10 @@ PANE_ROWS = ()
 # scenes; the install is the one the dance runs (and films) as it does. Titles: no dashes, at most 8 words.
 STAGE_SCENES = ("install", "setup", "poem", "memory", "uninstall")  # the film starts with the install and ENDS with the uninstall
 STAGE_KEPT = STAGE_SCENES[1:-1]  # the scenes the viewer plays
+STAGE_EXTRA_CHAPTERS = {  # two steps the person types in, kept out of STAGE_SCENES: they are not dance scenes
+    "start": "Start both agents",
+    "exit": "Leave both agents",
+}
 STAGE_FEATURES = [FEATURES[0], FEATURES[-2], FEATURES[-1]]  # the only rows a stage records: install, uninstall, isolation
 STAGE_CHAPTERS = {
     "install": CHAPTERS["install"],
@@ -501,7 +505,7 @@ class Dance(sl.Live):
             # The stage's agents run in the shared scope seed_shared makes, so one save in Claude and a fresh Codex
             # session in the same folder is the memory scene (the viewer types it; nothing is checked).
             self.proj = os.path.join(self.home, "scopes", "shared-app")
-            self.FEATURES, self.CHAPTERS = STAGE_FEATURES, STAGE_CHAPTERS
+            self.FEATURES, self.CHAPTERS = STAGE_FEATURES, dict(STAGE_CHAPTERS, **STAGE_EXTRA_CHAPTERS)
         self.wts = os.path.join(self.root, "wts")
         self.consent_dir = os.path.join(self.root, "consent")
         self.grants = os.path.join(self.consent_dir, "grants.json")
@@ -511,8 +515,8 @@ class Dance(sl.Live):
     def build_plan(self):
         """The 10 scenes in order (scene 0 is the install, scene 9 the uninstall), then the isolation check.
         The stage: the install, the kept scenes the viewer plays, the uninstall, then the isolation check."""
-        if self.stage:
-            return [(f, "both") for f in STAGE_SCENES + ("realdirs",)]
+        if self.stage:  # the person starts both agents after the install and leaves both before the uninstall
+            return [(f, "both") for f in (STAGE_SCENES[:1] + ("start",) + STAGE_KEPT + ("exit",) + STAGE_SCENES[-1:] + ("realdirs",))]
         return [(fid, "both") for fid, _t, _s in self.FEATURES]
 
     def pane_pair(self, cli):
@@ -877,57 +881,69 @@ class Dance(sl.Live):
         """True while both agent sessions exist (after the launch, before the uninstall ends them)."""
         return self.CLAUDE_PANE in self.panes and self.CODEX_PANE in self.panes
 
+    def stage_env_cmd(self, final):
+        """One sh line that runs `final` (an argv) the way every stage pane runs things: `env -i` with the sandbox env (plus
+        ZDOTDIR for the shell's rc), the pane's own TMUX and TMUX_PANE kept."""
+        zdot = os.path.join(self.root, "stage-zdot")
+        e = self.env(ZDOTDIR=zdot)
+        parts = ["exec", "env", "-i"] + [shlex.quote("%s=%s" % kv) for kv in sorted(e.items())]
+        return " ".join(parts + ['TMUX="$TMUX"', 'TMUX_PANE="$TMUX_PANE"'] + [shlex.quote(x) for x in final])
+
     def stage_shell_script(self):
-        """The plain shell an exited agent's pane drops to, as a sh script (written once per run): the same sandbox env the agent
-        started under (`env -i`, the pane's TMUX and TMUX_PANE kept), zsh with no global rc files and its own rc in a dir of the
-        sandbox (ZDOTDIR). That rc defines `claude` and `codex` as functions that run the SAME argv the stage started them with
-        (same flags, model, effort, CODEX_HOME through the env), so typing either one on camera starts the same sandboxed
-        agent. Nothing starts on its own."""
+        """The plain shell a stage pane is (at the start, and again whenever what ran in it ends), as a sh script written once
+        per run: the sandbox env, zsh with no global rc files and its own rc in a dir of the sandbox (ZDOTDIR). That rc defines
+        `claude` and `codex` as functions that run the SAME argv the stage always started them with (same flags, model, effort,
+        CODEX_HOME through the env), in the scope folder, so typing either one on camera starts the same sandboxed agent.
+        Nothing starts on its own."""
         zdot = os.path.join(self.root, "stage-zdot")
         os.makedirs(zdot, exist_ok=True)
         q = lambda argv: " ".join(shlex.quote(x) for x in argv)
         with open(os.path.join(zdot, ".zshrc"), "w") as fh:
             fh.write("PS1='$ '\nHISTFILE=/dev/null\nunsetopt BEEP\n"
-                     "claude() { %s \"$@\"; }\ncodex() { %s \"$@\"; }\n"
-                     % (q(self.claude_pane_argv(None, self.CLAUDE_PANE)), q(self.codex_pane_argv())))
-        e = self.env(ZDOTDIR=zdot)
-        parts = ["exec", "env", "-i"] + [shlex.quote("%s=%s" % kv) for kv in sorted(e.items())]
-        parts += ['TMUX="$TMUX"', 'TMUX_PANE="$TMUX_PANE"', "/bin/zsh", "-d", "-i"]
+                     "claude() { ( cd %s && %s \"$@\" ); }\ncodex() { ( cd %s && %s \"$@\" ); }\n"
+                     % (shlex.quote(self.proj), q(self.claude_pane_argv(None, self.CLAUDE_PANE)),
+                        shlex.quote(self.proj), q(self.codex_pane_argv())))
         path = os.path.join(self.root, "stage-shell.sh")
         with open(path, "w") as fh:
-            fh.write(" ".join(parts) + "\n")
+            fh.write(self.stage_env_cmd(["/bin/zsh", "-d", "-i"]) + "\n")
         return path
 
-    def stage_agent(self, name, argv):
-        """One idle agent session. Three things beyond launch(): its window keeps the filmed size whatever size a
-        terminal attaches with (window-size manual: a smaller client sees a corner, none resizes it); and an agent
-        that exits (/exit) is NOT started again: after half a second its pane drops to a plain sandbox shell
-        (stage_shell_script), where the person types `codex` (or `claude`) to start a fresh one on camera, as a user
-        would. Nothing happens behind the viewer's back."""
-        self.launch(name, argv, cwd=self.proj)
+    def stage_script_cmd(self, script):
+        """The wrapper that runs a scene's own sh script in a stage pane, under the same sandbox env (written beside it)."""
+        path = script + ".run.sh"
+        with open(path, "w") as fh:
+            fh.write(self.stage_env_cmd(["sh", script]) + "\n")
+        return path
+
+    def stage_agent(self, name):
+        """One stage pane: a plain sandbox shell (stage_shell_script) in the scope folder; no agent runs in it until the person
+        types `claude` or `codex`. Two things beyond launch(): its window keeps the filmed size whatever size a terminal attaches
+        with (window-size manual: a smaller client sees a corner, none resizes it); and whatever runs in it (an install script,
+        an agent the person /exits) is NOT started again when it ends: after half a second the pane drops back to the plain
+        shell. Nothing happens behind the viewer's back, and the runner types nothing."""
+        script = self.stage_shell_script()
+        self.launch(name, ["sh", script], cwd=self.proj)
         tgt = "=%s:" % name
         self.tmux("set", "-w", "-t", tgt, "window-size", "manual")
         self.tmux("resize-window", "-t", tgt, "-x", str(sl.INNER_W), "-y", str(sl.INNER_H))
         self.tmux("set", "-w", "-t", tgt, "remain-on-exit", "on")
         self.tmux("set-hook", "-p", "-t", tgt, "pane-died",
                   'run-shell -b "sleep 0.5; %s respawn-pane -t #{hook_pane} -c %s sh %s"'
-                  % (shlex.quote(self.tmux_bin), shlex.quote(self.proj), shlex.quote(self.stage_shell_script())))
+                  % (shlex.quote(self.tmux_bin), shlex.quote(self.proj), shlex.quote(script)))
 
     def launch_stage(self):
-        """The two sessions, idle (no first prompt, so nothing of the runner's is on screen), then the real loop."""
-        sh = self.shared
-        if not sh or sh.get("err"):
-            raise sl.Abort("the stage needs the shared scope for its memory scene: %s" % ((sh or {}).get("err") or "not seeded"))
-        self.stage_agent(self.CLAUDE_PANE, self.claude_pane_argv(None, self.CLAUDE_PANE))
-        self.stage_agent(self.CODEX_PANE, self.codex_pane_argv())
+        """The two sessions, as plain sandbox shells in the scope folder, before the install: each agent's install runs in its own
+        pane, and the person types the agents in afterwards. No keys, no agent, no loop yet (the loop needs the install)."""
+        sh = self.shared  # None before the install seeds it: run_stage looks again after
+        if sh and sh.get("err"):
+            raise sl.Abort("the stage needs the shared scope for its memory scene: %s" % sh["err"])
+        os.makedirs(self.proj, exist_ok=True)  # seed_shared makes it with exist_ok: the shells start in it
+        self.stage_agent(self.CLAUDE_PANE)
+        self.stage_agent(self.CODEX_PANE)
         self.default_focus()
         self.panes_up = True
         # the status pane takes the keys: a bare `attach` to the watch window lands there
         self.tmux("select-pane", "-t", self.panes_of["status"])
-        for n in (self.CLAUDE_PANE, self.CODEX_PANE):
-            if not self.wait_idle(n, 150):
-                raise sl.Abort("the %s session never showed its input box" % n)
-        self.start_nudge()
         self.write_status(note=self.stage_note())
         print("stage: type in the two sessions from two terminal tabs, and move on from a third:\n"
               "stage:   %s -t %s\nstage:   %s -t %s\nstage:   %s    (Enter: next scene, q: quit and clean up)\n"
@@ -1033,17 +1049,23 @@ class Dance(sl.Live):
 
     def run_stage(self):
         self.need_both()
+        self.launch_stage()
         self.do("install", "both", self.scene_install)
         if any(r["feature"] == "install" and r["status"] != PASS for r in self.results):
             raise sl.Abort("the install failed; the stage cannot start (see the install row's log)")
         self.need_both()
         self.prepare()
+        sh = self.shared
+        if not sh or sh.get("err"):
+            raise sl.Abort("the stage needs the shared scope for its memory scene: %s" % ((sh or {}).get("err") or "not seeded"))
+        self.start_nudge()
         try:
-            self.launch_stage()
+            self.stage_scene("start")  # the person types claude and codex, one in each tab
             for fid in STAGE_KEPT:
                 self.stage_scene(fid)
-            # Advancing past the last scene is the trigger: the loop ends first (as the dance's does after the poem), then
-            # the dance's own uninstall runs on screen. It is the only scene the runner checks (it hashes the data just before).
+            self.stage_scene("exit")  # and /exit in each agent
+            # Advancing past the last step is the trigger: the loop ends first (as the dance's does after the poem), then the
+            # uninstall runs in each pane. It is the only scene the runner checks (it hashes the data just before).
             self.await_clean()
             self.stop_nudge()
             self.step_mode = False
@@ -1175,11 +1197,11 @@ class Dance(sl.Live):
         for _ in range(int(secs / 0.25 + 0.999)):
             self.nap(0.25)
 
-    def drive_script(self, name, rcdir, n, timeout):
+    def drive_script(self, name, rcdir, n, timeout, ended=None):
         """The runner's half of a gated install_script: open each step's gate a moment after its command line
         is on screen, then, once the script is done, hold the finished output and release the pane. Ends when the
         pane's session is gone (or `timeout`); returns whether it went."""
-        gone = lambda: self.tmux("has-session", "-t", "=" + name).returncode != 0
+        gone = ended or (lambda: self.tmux("has-session", "-t", "=" + name).returncode != 0)  # `ended`: a stage pane outlives its script
         end = time.time() + timeout  # one deadline for the whole script, so the caller's message names the real bound
         left = lambda: max(0.0, end - time.time())
         # wait_for never looks at its condition once the time is up: look once more, so a script that ended right
@@ -1205,9 +1227,128 @@ class Dance(sl.Live):
         """Scene 0's commands: the suite's two installs, then the render env_apply runs (same script, same args)."""
         return self.install_commands() + [("env-apply.txt", ["python3"] + sl.Live.ENV_RENDER_ARGS)]
 
+    def stage_pane_script(self, pane, cmds, tag, silent=None, timeout=600):
+        """Runs a gated install or uninstall script (install_script, the same one the dance shows) IN the stage pane `pane`: the
+        pane's shell is replaced by the script (respawn-pane, no keystrokes), each command's `$` line is held STAGE_CMD_HOLD
+        before it runs, and when the script ends the pane's hook drops it back to the plain shell. -> (rcdir, finished)."""
+        rcdir = os.path.join(self.root, tag + "-rc")
+        os.makedirs(rcdir, exist_ok=True)
+        script = os.path.join(self.root, tag + "-scene.sh")
+        exited = os.path.join(rcdir, "exited")
+        with open(script, "w") as fh:  # the script's own cd: the shell it replaces sits in the scope folder
+            fh.write("cd %s\n" % shlex.quote(self.repo) + self.install_script(cmds, rcdir, silent, gated=True)
+                     + ": > %s\n" % shlex.quote(exited))
+        self.tmux("respawn-pane", "-k", "-t", "=%s:" % pane, "-c", self.repo, "sh", self.stage_script_cmd(script))
+        ok = self.drive_script(pane, rcdir, len(cmds), timeout, ended=lambda: os.path.exists(exited))
+        return rcdir, ok
+
+    def stage_redact(self, cmds):
+        for log, _argv in cmds:  # tee wrote them raw: the same redaction the suite's logs get
+            path = os.path.join(self.logs, log)
+            try:
+                with open(path, encoding="utf-8", errors="replace") as fh:
+                    text = fh.read()
+                with open(path, "w") as fh:
+                    fh.write(sl.redact(text))
+            except OSError:
+                pass
+
+    def stage_rc_problem(self, results):
+        """(detail, log) of the first command that did not finish or did not exit 0, else None. `results`: [(cmds, rcdir, finished)]."""
+        for cmds, rcdir, ok in results:
+            if not ok:
+                return "the commands did not finish in their pane", cmds[0][0]
+            for i, (log, argv) in enumerate(cmds):
+                try:
+                    with open(os.path.join(rcdir, str(i))) as fh:
+                        rc = fh.read().strip()
+                except OSError:
+                    rc = ""
+                if rc != "0":
+                    return "`%s` %s" % (" ".join(argv[:4]), "exited rc=%s" % rc if rc else "did not run or end"), log
+        return None
+
+    def scene_install_stage(self):
+        """The stage's install: the Claude install runs in the claude pane and the Codex install (then the environment render) in
+        the codex pane, each as the gated script run in that pane, then each pane is its plain shell again. The same argv and
+        log files as the dance's install."""
+        cmds = self.scene_install_commands()
+        envdir = os.path.join(self.root, "install-rc")
+        os.makedirs(envdir, exist_ok=True)
+        staged = os.path.join(envdir, "environment.md")
+        self.env_write_source(staged)
+        fill = "cp %s %s" % (shlex.quote(staged), shlex.quote(os.path.join(self.root, "environment.md")))
+        groups = [(self.CLAUDE_PANE, cmds[:1], None, "install-claude"),
+                  (self.CODEX_PANE, cmds[1:], {len(cmds) - 2: fill}, "install-codex")]
+        self.write_status(note="the install a new user runs")
+        self.hold(sl.TITLE_HOLD)
+        results = []
+        try:
+            for pane, grp, silent, tag in groups:
+                rcdir, ok = self.stage_pane_script(pane, grp, tag, silent, 600)
+                results.append((grp, rcdir, ok))
+                if not ok:
+                    break
+        finally:  # an abort or quit mid-install still leaves redacted logs in a kept sandbox
+            self.write_status(note="")
+            self.stage_redact(cmds)
+        bad = self.stage_rc_problem(results)
+        if bad:
+            return FAIL, bad[0], bad[1]
+        self._env_applied = ""  # the shown render is the one prepare() would run: do not apply twice
+        key, self.deferred_key = self.deferred_key, None
+        self.seed_and_login(key)
+        return PASS, ("the Claude install ran in the claude pane, the Codex install and the environment render in the codex pane, "
+                      "all exited 0; the stores were seeded after"), None
+
+    def scene_uninstall_stage(self):
+        """The stage's uninstall, after the person /exited both agents: the Claude uninstall runs in the claude pane, the Codex one
+        in the codex pane (held commands, as the install), then the sessions end. Judged as the dance's: every link, hook entry,
+        launcher and marked block gone, and the data byte for byte as before."""
+        for p in (self.repo, self.bin, self.home, self.claude_dir, self.codex_dir):
+            if not os.path.realpath(p).startswith(self.root + os.sep):
+                raise sl.Abort("refusing to uninstall: %s is outside the sandbox" % p)
+        # an agent the person did not /exit still runs under its pane's shell: a live hook would write the state home while it is hashed
+        pids = []
+        for name in (self.CLAUDE_PANE, self.CODEX_PANE):
+            r = self.tmux("list-panes", "-t", "=" + name, "-F", "#{pane_pid}")
+            for line in (r.stdout.split() if r.returncode == 0 else []):
+                pids += [x for x in descendants(int(line)) if x != int(line)]
+        alive = procs_gone(pids, 30)
+        if alive:
+            return FAIL, "%d process(es) are still running under the two panes 30s after the last step (an agent not /exited? pids %s)" % (
+                len(alive), alive[:5]), None
+        before, n_calls = self.uninstall_state(), len(self.launchctl_lines())
+        cmds = self.uninstall_commands()
+        groups = [(self.CLAUDE_PANE, cmds[:1], "uninstall-claude"), (self.CODEX_PANE, cmds[1:], "uninstall-codex")]
+        self.write_status(note="the uninstall a user runs, once per agent")
+        self.hold(sl.TITLE_HOLD)
+        results = []
+        try:
+            for pane, grp, tag in groups:
+                rcdir, ok = self.stage_pane_script(pane, grp, tag, None, 300)
+                results.append((grp, rcdir, ok))
+                if not ok:
+                    break
+        finally:
+            self.write_status(note="")
+            self.stage_redact(cmds)
+            self.stop_inner()
+        bad = self.stage_rc_problem(results)
+        if bad:
+            return FAIL, bad[0], bad[1]
+        bad = uninstall_problems(before, self.uninstall_state(), self.launchctl_lines()[n_calls:])
+        if bad:
+            return FAIL, "; ".join(bad), cmds[0][0]
+        return PASS, ("one uninstall per agent, each in its own pane, removed %d links, the launcher, the hook entries and the marked "
+                      "blocks; the memory stores (the shared one included) and the state home are byte for byte as before"
+                      % len(before["links"])), None
+
     def scene_install(self):
         """What a new user runs, on screen: both installs, then the environment render. The same argv and
         log files as the suite's off-screen install; the exit codes are the commands' own."""
+        if self.stage:
+            return self.scene_install_stage()
         cmds = self.scene_install_commands()
         rcdir = os.path.join(self.root, "install-rc")
         os.makedirs(rcdir, exist_ok=True)
@@ -1619,6 +1760,8 @@ class Dance(sl.Live):
         """What a user runs to take it all back, on screen: one uninstall per agent, as install ran one per agent. Then, in Python:
         every link install made is gone, so are the hook entries, the launcher and the marked blocks, and
         the memory stores (scene 7's shared store included) and the state home are byte for byte what they were just before."""
+        if self.stage:
+            return self.scene_uninstall_stage()
         for p in (self.repo, self.bin, self.home, self.claude_dir, self.codex_dir):
             if not os.path.realpath(p).startswith(self.root + os.sep):
                 raise sl.Abort("refusing to uninstall: %s is outside the sandbox" % p)
@@ -2804,8 +2947,8 @@ def stage_offline_checks(check, ns):
     # -- the plan and the tables
     d, calls, sends, launches, nudged = rig()
     try:
-        check("stage: the plan is the install, the three kept scenes, the uninstall, then the isolation check",
-              d.build_plan() == [(f, "both") for f in ("install", "setup", "poem", "memory", "uninstall", "realdirs")], str(d.build_plan()))
+        check("stage: the plan is the install, the start step, the three kept scenes, the exit step, the uninstall, then the isolation check",
+              d.build_plan() == [(f, "both") for f in ("install", "start", "setup", "poem", "memory", "exit", "uninstall", "realdirs")], str(d.build_plan()))
         check("stage: every stage scene has a card title with no dash, no jargon and at most 8 words (sl.title_problems), the dance's own",
               all(not sl.title_problems(v) for v in STAGE_CHAPTERS.values()) and d.CHAPTERS["poem"] == CHAPTERS["poem"]
               and set(STAGE_SCENES + ("realdirs",)) == set(STAGE_CHAPTERS), str(STAGE_CHAPTERS))
@@ -2821,12 +2964,18 @@ def stage_offline_checks(check, ns):
         cx = next(l for l in launches if l[0] == "codex")
         check("stage: launch_stage starts exactly the two sessions, in the project folder", names == ["claude", "codex"]
               and cl[2] == d.proj and cx[2] == d.proj, str(names))
-        check("stage: NO first prompt is typed by the runner (no `Reply with only the word READY`, no `--` prompt, argv ends on its flags)",
-              not any("READY" in a for l in launches for a in l[1]) and "--" not in cl[1] and cl[1][-1] == "Skill"
-              and cx[1][-2:] == ["-c", "model_reasoning_effort=low"], "%s | %s" % (cl[1], cx[1]))
-        check("stage: the Claude session carries its readable name", cl[1][cl[1].index("-n") + 1] == "claude")
+        shell_rc = open(os.path.join(d.root, "stage-zdot", ".zshrc")).read()
+        check("stage: NO first prompt is typed by the runner and no agent is launched (each session is the plain sandbox shell script; "
+              "the agent functions in its rc carry no `--` prompt, argv ends on its flags)",
+              all(l[1] == ["sh", d.stage_shell_script()] for l in launches) and not any("READY" in a for l in launches for a in l[1])
+              and "--" not in d.claude_pane_argv(None, "claude") and d.claude_pane_argv(None, "claude")[-1] == "Skill"
+              and d.codex_pane_argv()[-2:] == ["-c", "model_reasoning_effort=low"] and "READY" not in shell_rc,
+              "%s | %s" % (launches, shell_rc))
+        check("stage: the claude function in the shell carries the Claude session's readable name",
+              "-n claude" in shell_rc.split("claude() {")[1].split("\n")[0])
         check("stage: the runner sends no keys at all while launching", not sends and not any(c[0] == "send-keys" for c in calls), str(calls))
-        check("stage: the real bus_nudge loop starts with the sessions", nudged == [1] and d.nudge_up)
+        check("stage: launch_stage starts no bus_nudge loop and no agent (the loop starts after the install, in run_stage)",
+              nudged == [] and not d.nudge_up and not any("/x/codex" in " ".join(l[1]) or "/x/claude" in " ".join(l[1]) for l in launches))
         for n in ("claude", "codex"):
             tgt = "=%s:" % n
             check("stage: %s's window keeps its size whatever size a terminal attaches with" % n,
@@ -2842,9 +2991,9 @@ def stage_offline_checks(check, ns):
         check("stage: an exited agent's pane drops to a plain shell, never to the agent again (the hook names the shell script, no agent argv)",
               all(shsh in h[5] and "/x/codex" not in h[5] and "/x/claude" not in h[5] and "respawn-pane -t #{hook_pane}" in h[5] for h in hooks),
               str([h[5] for h in hooks]))
-        check("stage: that shell's rc defines `claude` and `codex` as the SAME argv the stage started them with",
-              ("codex() { %s \"$@\"; }" % " ".join(shlex.quote(x) for x in d.codex_pane_argv())) in zrc
-              and ("claude() { %s \"$@\"; }" % " ".join(shlex.quote(x) for x in d.claude_pane_argv(None, "claude"))) in zrc
+        check("stage: that shell's rc defines `claude` and `codex` as the SAME argv the stage started them with, run in the scope folder",
+              ("codex() { ( cd %s && %s \"$@\" ); }" % (shlex.quote(d.proj), " ".join(shlex.quote(x) for x in d.codex_pane_argv()))) in zrc
+              and ("claude() { ( cd %s && %s \"$@\" ); }" % (shlex.quote(d.proj), " ".join(shlex.quote(x) for x in d.claude_pane_argv(None, "claude")))) in zrc
               and "-m" in d.codex_pane_argv() and "model_reasoning_effort=low" in zrc, zrc)
         with open(shsh) as fh:
             shtext = fh.read()
@@ -2883,6 +3032,61 @@ def stage_offline_checks(check, ns):
               "STAGE" in n_note and "attach -t claude" in n_note and "attach -t codex" in n_note and "tmux -L sn-watch" in n_note
               and "q: quit" in n_note and len(STAGE_RETAKE) + len(" (username, home). ") + len(n_note) <= sl.WATCH_W, "%d %s" % (len(n_note), n_note))
         check("stage: the status note is set when the sessions are up", d.status_log and d.status_log[-1].get("note") == n_note)
+        # -- F: each agent's install and uninstall run in ITS OWN pane, as a script, never as keystrokes
+        def fake_drive(pane, rcdir, n, timeout, ended=None):
+            for i in range(n):
+                with open(os.path.join(rcdir, str(i)), "w") as fh:
+                    fh.write("0\n")
+            return True
+        d.drive_script, d.hold, d.seed_and_login = fake_drive, (lambda *a, **k: None), (lambda key: None)
+        d.env_write_source = lambda path: open(path, "w").close()
+        d.deferred_key = None
+        del calls[:]
+        inst = quiet(d.scene_install_stage)
+        resp = [c for c in calls if c[0] == "respawn-pane"]
+        texts = []
+        for c in resp:
+            wrapper = c[-1]
+            texts.append(open(wrapper[:-len(".run.sh")]).read())
+        check("stage: the install runs as two scripts respawned into the two panes, Claude's in the claude pane, Codex's in the codex pane",
+              inst[0] == PASS and [c[3] for c in resp] == ["=claude:", "=codex:"] and all(c[:3] == ("respawn-pane", "-k", "-t") for c in resp)
+              and all(c[-1].endswith(".run.sh") for c in resp), str((inst, resp)))
+        check("stage: the claude pane's install script holds only the Claude install (--all), the codex pane's the Codex install and the render",
+              len(texts) == 2 and "--all" in texts[0] and "--codex" not in texts[0] and "environment_render" not in texts[0]
+              and "--codex" in texts[1] and "--all" not in texts[1] and "environment_render" in texts[1], str(texts))
+        check("stage: both scripts are the gated ones (each command waits for its .go) and the shell they replace is not typed into",
+              all(".go" in t for t in texts) and not any(c[0] == "send-keys" for c in calls) and not sends, str(calls))
+        del calls[:]
+        d.uninstall_state = lambda: {"links": ["x"], "launcher": True, "hooks": 1, "blocks": 1, "data": "h"}
+        d.stop_inner = lambda: calls.append(("stop_inner",))
+        states = iter([{"links": ["x"], "launcher": True, "hooks": 1, "blocks": 1, "data": "h"},
+                       {"links": [], "launcher": False, "hooks": 0, "blocks": 0, "data": "h"}])
+        d.uninstall_state = lambda: next(states)
+        d.launchctl_lines = lambda: []
+        real_repo_kept, d.repo = d.repo, os.path.join(d.root, "repo")
+        os.makedirs(d.repo, exist_ok=True)
+        uni = quiet(d.scene_uninstall_stage)
+        d.repo = real_repo_kept
+        resp = [c for c in calls if c[0] == "respawn-pane"]
+        utexts = [open(c[-1][:-len(".run.sh")]).read() for c in resp]
+        import inspect
+        stage_src = "".join(inspect.getsource(getattr(Dance, n)) for n in (
+            "run_stage", "launch_stage", "stage_agent", "stage_scene", "stage_pane_script", "scene_install_stage",
+            "scene_uninstall_stage", "stage_shell_script", "stage_script_cmd", "stage_poll_busy", "stage_busy", "trip_guard", "await_clean"))
+        check("stage: NO key is sent by any code the stage runs (no send-keys, no send(), no typed text anywhere in it)",
+              "send-keys" not in stage_src and ".send(" not in stage_src and "send_keys" not in stage_src)
+        gd = tempfile.mkdtemp(prefix="sn-end-", dir=d.root)
+        open(os.path.join(gd, "done"), "w").close()
+        gsv2 = (d.tmux, d.hold, d.nap)
+        d.tmux, d.hold, d.nap = (lambda *a, **k: subprocess.CompletedProcess(a, 0, "", "")), (lambda *a, **k: None), (lambda *a, **k: None)
+        alive_ret = d.drive_script("claude", gd, 0, 5, ended=lambda: True)
+        d.tmux, d.hold, d.nap = gsv2
+        check("stage: a script that ends in a pane that outlives it is seen as ended by its own marker (the session is still there)", alive_ret is True)
+        check("stage: after the agents exit, the uninstall runs the same way, the Claude uninstall in the claude pane and the Codex one in the codex pane, then the sessions end",
+              uni[0] == PASS and [c[3] for c in resp] == ["=claude:", "=codex:"] and len(utexts) == 2
+              and "--uninstall" in utexts[0] and "--all" in utexts[0] and "--codex" not in utexts[0]
+              and "--uninstall" in utexts[1] and "--codex" in utexts[1] and "--all" not in utexts[1]
+              and calls[-1] == ("stop_inner",) and not any(c[0] == "send-keys" for c in calls) and not sends, str((uni, calls)))
 
         # -- a scene: the card, Enter, the viewer types, Enter; nothing sent, read or checked
         d.panes_of = {}  # the guard and focus are not what this part is about
@@ -3097,7 +3301,7 @@ def stage_offline_checks(check, ns):
             d.stage_scene = stage_scene
             quiet(d.run_stage)
             check("stage: %s in the middle of a scene ends the stage normally (no abort, no failed row), quit marked" % label,
-                  seen_scenes == ["setup", "poem"] and d.quit and not d.aborted and all(r["status"] == PASS for r in d.results)
+                  seen_scenes == ["start", "setup"] and d.quit and not d.aborted and all(r["status"] == PASS for r in d.results)
                   and not any(r["feature"] == "uninstall" for r in d.results) and not d.stopped_nudge, str(seen_scenes))
             root = d.root
             kept = quiet(d.teardown, False)
@@ -3117,7 +3321,7 @@ def stage_offline_checks(check, ns):
         d.stop_nudge = lambda: order.append("stop_nudge")
         quiet(d.run_stage)
         check("stage: after the kept scenes (the advance past the last), bus_nudge stops and then the uninstall runs, last of all",
-              order == ["do:install", "launch", "scene:setup", "scene:poem", "scene:memory", "stop_nudge", "do:uninstall"], str(order))
+              order == ["launch", "do:install", "scene:start", "scene:setup", "scene:poem", "scene:memory", "scene:exit", "stop_nudge", "do:uninstall"], str(order))
         check("stage: the uninstall is the dance's own scene (scene_uninstall), run through do() so it is a recorded row",
               d.step_mode is False)
     finally:
@@ -3131,7 +3335,8 @@ def stage_offline_checks(check, ns):
             refused = False
         except sl.Abort:
             refused = True
-        check("stage: NEGATIVE control, a failed install stops the stage (nothing is launched)", refused and not launches)
+        check("stage: NEGATIVE control, a failed install stops the stage (no agent is started, no loop; only the two plain shells exist)",
+              refused and nudged == [] and all(l[1][0] == "sh" for l in launches))
     finally:
         shutil.rmtree(d.root, ignore_errors=True)
     d, calls, sends, launches, nudged = rig()

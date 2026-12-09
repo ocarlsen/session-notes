@@ -2,9 +2,14 @@ The prompts for the dance stage, one block per scene, in plain words. Change the
 
 How a scene goes: its card shows in the control tab. Press Enter there to start the scene, type its
 prompts in the session named, and press Enter in the control tab again when the scene is done.
+The first step starts both agents and the last one leaves both, each a card of its own.
 To retake a scene, type it again (a guard hit says "retake this scene" and blanks the film until both
-sessions are clean). Last step, nothing to type: press Enter in the control tab after the last scene and the uninstall runs on
+sessions are clean). After the last step, nothing to type: press Enter in the control tab and the uninstall runs on
 screen by itself, then the final table; q there (or at any time) quits and cleans up.
+
+First, start both agents. Press Enter in the control tab, then type claude in the claude tab and codex in the codex tab.
+  claude
+  codex
 
 Scene 1, Two agents, one setup. Type in claude, then in codex:
   What is the first heading of your standing rules, and what does your clock line say? Answer from
@@ -20,3 +25,6 @@ Scene 3, One memory, both agents.
     /reflect
   In codex: type /exit, then type codex to start a fresh one, then ask:
     Where were we?
+
+Last, leave both agents. Press Enter in the control tab, then type /exit in the claude tab and in the codex tab.
+  /exit

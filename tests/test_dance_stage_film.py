@@ -81,6 +81,18 @@ check("stage card: the poem prompt names the bus, for every hop, in plain words"
       and "send the next one" in card)
 check("stage card: scene 3 tells the person to type /exit and then codex, so a fresh Codex starts by hand",
       "type /exit, then type codex to start a fresh one" in card and "starts in the same tab" not in card)
+start_t = re.search(r'START: StageCard = \{ id: "start", title: "([^"]+)"', film)
+exit_t = re.search(r'EXIT: StageCard = \{ id: "exit", title: "([^"]+)"', film)
+check("stage film: the start and exit cards carry the runner's own titles (dance.py STAGE_EXTRA_CHAPTERS), and they pass the title rules",
+      start_t and exit_t and start_t.group(1) == dance.STAGE_EXTRA_CHAPTERS["start"] and exit_t.group(1) == dance.STAGE_EXTRA_CHAPTERS["exit"]
+      and not any(dance.sl.title_problems(v) for v in dance.STAGE_EXTRA_CHAPTERS.values()), str(dance.STAGE_EXTRA_CHAPTERS))
+check("stage film: the start card comes right after the install and the exit card right before the uninstall",
+      code.index("playScene(io, ui, INSTALL)") < code.index("playStageScene(io, ui, START") < code.index("for (const c of CARDS) await playStageScene")
+      < code.index("playStageScene(io, ui, EXIT") < code.index("playScene(io, ui, UNINSTALL)"))
+check("stage film: Codex's install, the render and Codex's uninstall are captioned on the codex side, Claude's on the claude side, and no status-row note is captioned",
+      "codexSide" in film and "--codex|environment_render" in film and "note: undefined" in film)
+check("stage card: the first and last steps tell the person to type claude and codex, and /exit",
+      "type claude in the claude tab and codex in the codex tab" in card and "type /exit in the claude tab and in the codex tab" in card)
 check("stage card: plain words, no codeword and no `run exactly`", "exactly" not in card.lower() and "READY" not in card and "marker" not in card.lower())
 
 node = shutil.which("node")
