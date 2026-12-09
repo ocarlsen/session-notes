@@ -1264,6 +1264,35 @@ def selftest():
             if settings_path.exists():
                 settings_path.unlink()
 
+        # Default auto memory (no user-level key, no project setting): a scope whose store sits at
+        # its native path, and a scope root that is itself a git repo root, are reached natively
+        # and not reported; the imported global store is not reported either.
+        import boot_budget as _bd
+        _ovr, _dis, _hm = _bd.CONFIG_DIR_OVERRIDE, os.environ.pop("CLAUDE_CODE_DISABLE_AUTO_MEMORY", None), _bd.HOME
+        _bd.CONFIG_DIR_OVERRIDE = cfg["paths"]["claude_home"]
+        _bd.HOME = d
+        try:
+            if os.path.exists(os.path.join(cfg["paths"]["claude_home"], "settings.json")):
+                os.remove(os.path.join(cfg["paths"]["claude_home"], "settings.json"))
+            repo_root = os.path.join(d, "repo-scope")
+            os.makedirs(os.path.join(repo_root, ".git"), exist_ok=True)
+            repo_native = Path(_bd.native_memory_path(repo_root))
+            _write(repo_native, "# Memory Index\n\n- [R](reference_repo.md) -- hook\n")
+            _write(repo_native.parent / "reference_repo.md", _mem_file("repo"))
+            cfg["scopes"].append({"name": "repo", "root": repo_root, "store": str(repo_native.parent)})
+            try:
+                found = orphan_store_findings(cfg)
+                check(not any(str(repo_native.parent) in f for f in found),
+                      "default auto memory: a repo-root scope's store at its native path is not an orphan")
+                check(not any(str(g_store) in f for f in found),
+                      "default auto memory: the imported global store is not reported")
+            finally:
+                cfg["scopes"].pop()
+        finally:
+            _bd.CONFIG_DIR_OVERRIDE, _bd.HOME = _ovr, _hm
+            if _dis is not None:
+                os.environ["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = _dis
+
         cap = _Capture()
         check(report_mode(cfg, cap) == EXIT_FINDINGS and "Orphan STOREs" in cap.text(),
               "report_mode(): orphan-store findings alone trip exit %d" % EXIT_FINDINGS)
