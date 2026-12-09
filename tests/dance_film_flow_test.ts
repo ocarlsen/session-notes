@@ -370,4 +370,20 @@ const screenOf = (rows: number, border: number, boxRows = 0) =>
   await u.sayAt!({ text: "no divider", side: "claude", at: /on screen/ }, { id: "x", title: "T", sub: "", caps: [] });
   check("UI: with no divider on screen a half caption is a failure, and shows is false", probs.length === 1 && !calls.some((c) => c.say) && u.shows!(/on screen/, "claude") === false, `${probs}`);
 }
+// ---- a stage's command hold (status cmd_hold) plays at 1x: no fast span runs while it is on, and one that was running ends when it starts
+{
+  const sc: Scene = { id: "h", title: "T", sub: "x", script: { lead: 0.05, speed: 8 }, note: { match: /the h note/, text: "h" }, caps: [] };
+  let phase = "running", hold = false;
+  const ev: string[] = [];
+  const io4: IO = { status: () => ({ id: "h", phase, note: "the h note", cmd_hold: hold }), freeze: () => {}, sleep, until: async (ok, ms) => { const e = Date.now() + ms; while (!ok()) { if (Date.now() > e) return false; await sleep(10); } return true; }, logFilled: () => true };
+  const ui4: UI = { ...ui, sayNote: async () => {}, fast: async (x, fn) => { ev.push("fast:" + (hold ? "during-hold" : "free")); const r = await fn(); ev.push("fast-end:" + (hold ? "hold" : "nohold")); return r; }, must: () => {} };
+  setTimeout(() => { hold = true; }, 500);
+  setTimeout(() => { hold = false; }, 900);
+  setTimeout(() => { phase = "result"; }, 1300);
+  await runPhase(io4, ui4, sc);
+  const iHold = ev.indexOf("fast-end:hold");
+  check("cmd_hold: a fast span that was running ends the moment a hold starts", iHold >= 0, ev.join());
+  check("cmd_hold: NO span starts while the hold is on (the hold plays at 1x)", !ev.includes("fast:during-hold"), ev.join());
+  check("cmd_hold: positive control, the fast span comes back after the hold", ev.slice(iHold + 1).includes("fast:free"), ev.join());
+}
 process.exit(bad ? 1 : 0);

@@ -32,7 +32,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { closeSync, existsSync, lstatSync, mkdtempSync, openSync, readFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { guardSignals, makeEnder, makeUi, playScene, playStageEnd, playStageScene, REALDIRS, REALDIRS_SUB, type IO, type StageCard } from "./dance_film_flow.ts";
+import { guardSignals, makeEnder, makeUi, playScene, playStageEnd, playStageScene, REALDIRS, REALDIRS_SUB, type IO, type Scene, type StageCard } from "./dance_film_flow.ts";
 import { SCENES } from "./dance_film.ts";
 
 type TermTour = any;
@@ -43,14 +43,21 @@ const REPO = process.env.SESSION_NOTES_REPO ?? join(import.meta.dirname, "..", "
 const LEAK_TERMS = join(homedir(), ".config", "session-notes", "leak-terms.txt");
 const CARD_FILE = join(REPO, "tests/live/dance_stage_card.txt");
 
+/** A caption on a command line sits BELOW it (the line is held on screen before it runs, and the caption must not cover it). */
+function belowCommands(sc: Scene): Scene {
+  return { ...sc, says: sc.says?.map((c) => (/\\\$ /.test(c.at.source) ? { ...c, place: "below" as const } : c)) };
+}
+
 /** The install is the dance's own scene (its captions are on its command lines, which the runner gates the same way). */
-const INSTALL = SCENES.find((s) => s.id === "install")!;
+const INSTALL = belowCommands(SCENES.find((s) => s.id === "install")!);
 /** The film ends with the dance's own uninstall (the runner runs it when the person advances past the last scene). */
-const UNINSTALL = SCENES.find((s) => s.id === "uninstall")!;
+const UNINSTALL = belowCommands(SCENES.find((s) => s.id === "uninstall")!);
+/** The first bus_nudge wake line in a pane gets one caption, anchored to the line itself. */
+const WAKE = { at: /\[bus-nudge\] You have session-bus mail/, text: "bus_nudge, a background loop, wakes the agent when mail arrives." };
 /** The kept scenes, with the dance film's own titles and card lines (one source for the words). */
-const CARDS: StageCard[] = ["setup", "poem", "guard", "memory"].map((id) => {
+const CARDS: StageCard[] = ["setup", "poem", "memory"].map((id) => {
   const s = SCENES.find((x) => x.id === id)!;
-  return { id: s.id, title: s.title, sub: s.sub };
+  return { id: s.id, title: s.title, sub: s.sub, ...(id === "poem" ? { wake: WAKE } : {}) };
 });
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -207,6 +214,7 @@ const sb: TerminalStoryboard = {
       for (const c of CARDS) {
         await t.chapter(c.title, c.sub);
         await t.showPanes();
+        if (c.wake) await ui.sayAt!({ side: "codex", at: c.wake.at, text: c.wake.text, place: "below" }, INSTALL);
       }
       await t.chapter(UNINSTALL.title, UNINSTALL.sub);
       await t.showPanes();

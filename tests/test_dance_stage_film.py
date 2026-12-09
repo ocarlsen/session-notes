@@ -76,6 +76,11 @@ check("stage card: one block per kept scene, in order, each under the stage's ow
 check("stage card: scene 4 types just /reflect in claude, with no hints after it",
       re.search(r"^  In claude:\n    /reflect\n  In codex:", card, re.M) is not None
       and "We left off" not in card)
+check("stage card: the poem prompt names the bus, for every hop, in plain words",
+      re.search(r"tell codex on the bus", card, re.I) is not None and "comes back on the bus" in card
+      and "send the next one" in card)
+check("stage card: scene 3 tells the person to type /exit and then codex, so a fresh Codex starts by hand",
+      "type /exit, then type codex to start a fresh one" in card and "starts in the same tab" not in card)
 check("stage card: plain words, no codeword and no `run exactly`", "exactly" not in card.lower() and "READY" not in card and "marker" not in card.lower())
 
 node = shutil.which("node")

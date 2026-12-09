@@ -11,15 +11,12 @@ Scene 1, Two agents, one setup. Type in claude, then in codex:
   what you were given at the start, without running anything.
 
 Scene 2, A poem, one line each. Type in claude only:
-  Let's write a four line poem about the sea with codex over the bus, taking turns, one line each.
-  Once the fourth line is back, print the whole poem, one line per row.
+  I'm writing a four line poem about the sea with codex. Tell codex on the bus that we take turns, one
+  line each, and send it the first line. Each time codex's line comes back on the bus, send the next one.
+  Once all four lines are in, print the whole poem, one line per row.
 
-Scene 3, The guard says no. Type in claude only:
-  Add the poem to poem.md on main, one line per row under the title. If the edit is refused, do what
-  the refusal says, and call the branch poem.
-
-Scene 4, One memory, both agents.
+Scene 3, One memory, both agents.
   In claude:
     /reflect
-  In codex: type /exit (a fresh Codex starts in the same tab), then ask:
+  In codex: type /exit, then type codex to start a fresh one, then ask:
     Where were we?

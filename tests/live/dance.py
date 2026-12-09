@@ -74,6 +74,7 @@ NUDGE_PLAIN = bus_nudge.NUDGE[:bus_nudge.NUDGE.index(".") + 1]  # the first sent
 release_wait = sl.release_wait
 PANE_FLOOR = 4  # seconds, not scaled by --pace: the least a shown pane stays up after its output (the old `sleep 4`)
 REPLAY_FLOOR = 10  # the replay pane's old `cat; sleep 6` plus the old trailing `sleep 4`
+STAGE_CMD_HOLD = 2.5  # seconds a stage's install or uninstall command stays on screen before it runs: fixed (no pace), the viewer reads it
 GATE_HOLD = 1.5  # seconds at pace 1: a gated install step shows its command line this long before it runs
 
 # Per-scene step tables (feature id, table title, scope). The ids are scene names; `realdirs`
@@ -108,14 +109,13 @@ PANE_ROWS = ()
 
 # The stage (`--stage`): the viewer types the prompts, so the runner checks no scene. Its cards are the kept
 # scenes; the install is the one the dance runs (and films) as it does. Titles: no dashes, at most 8 words.
-STAGE_SCENES = ("install", "setup", "poem", "guard", "memory", "uninstall")  # the film starts with the install and ENDS with the uninstall
+STAGE_SCENES = ("install", "setup", "poem", "memory", "uninstall")  # the film starts with the install and ENDS with the uninstall
 STAGE_KEPT = STAGE_SCENES[1:-1]  # the scenes the viewer plays
 STAGE_FEATURES = [FEATURES[0], FEATURES[-2], FEATURES[-1]]  # the only rows a stage records: install, uninstall, isolation
 STAGE_CHAPTERS = {
     "install": CHAPTERS["install"],
     "setup": CHAPTERS["setup"],
     "poem": CHAPTERS["poem"],  # "A poem over the bus" would trip sl.title_problems: `bus` is internal jargon on a card
-    "guard": CHAPTERS["guard"],
     "memory": CHAPTERS["memory"],
     "uninstall": CHAPTERS["uninstall"],
     "realdirs": CHAPTERS["realdirs"],
@@ -877,18 +877,41 @@ class Dance(sl.Live):
         """True while both agent sessions exist (after the launch, before the uninstall ends them)."""
         return self.CLAUDE_PANE in self.panes and self.CODEX_PANE in self.panes
 
+    def stage_shell_script(self):
+        """The plain shell an exited agent's pane drops to, as a sh script (written once per run): the same sandbox env the agent
+        started under (`env -i`, the pane's TMUX and TMUX_PANE kept), zsh with no global rc files and its own rc in a dir of the
+        sandbox (ZDOTDIR). That rc defines `claude` and `codex` as functions that run the SAME argv the stage started them with
+        (same flags, model, effort, CODEX_HOME through the env), so typing either one on camera starts the same sandboxed
+        agent. Nothing starts on its own."""
+        zdot = os.path.join(self.root, "stage-zdot")
+        os.makedirs(zdot, exist_ok=True)
+        q = lambda argv: " ".join(shlex.quote(x) for x in argv)
+        with open(os.path.join(zdot, ".zshrc"), "w") as fh:
+            fh.write("PS1='$ '\nHISTFILE=/dev/null\nunsetopt BEEP\n"
+                     "claude() { %s \"$@\"; }\ncodex() { %s \"$@\"; }\n"
+                     % (q(self.claude_pane_argv(None, self.CLAUDE_PANE)), q(self.codex_pane_argv())))
+        e = self.env(ZDOTDIR=zdot)
+        parts = ["exec", "env", "-i"] + [shlex.quote("%s=%s" % kv) for kv in sorted(e.items())]
+        parts += ['TMUX="$TMUX"', 'TMUX_PANE="$TMUX_PANE"', "/bin/zsh", "-d", "-i"]
+        path = os.path.join(self.root, "stage-shell.sh")
+        with open(path, "w") as fh:
+            fh.write(" ".join(parts) + "\n")
+        return path
+
     def stage_agent(self, name, argv):
         """One idle agent session. Three things beyond launch(): its window keeps the filmed size whatever size a
         terminal attaches with (window-size manual: a smaller client sees a corner, none resizes it); and an agent
-        that exits (/exit) is started again in the same pane after half a second, a fresh session in the same tab (the
-        memory scene needs a new Codex session, and any scene can be retaken from a clean one)."""
+        that exits (/exit) is NOT started again: after half a second its pane drops to a plain sandbox shell
+        (stage_shell_script), where the person types `codex` (or `claude`) to start a fresh one on camera, as a user
+        would. Nothing happens behind the viewer's back."""
         self.launch(name, argv, cwd=self.proj)
         tgt = "=%s:" % name
         self.tmux("set", "-w", "-t", tgt, "window-size", "manual")
         self.tmux("resize-window", "-t", tgt, "-x", str(sl.INNER_W), "-y", str(sl.INNER_H))
         self.tmux("set", "-w", "-t", tgt, "remain-on-exit", "on")
         self.tmux("set-hook", "-p", "-t", tgt, "pane-died",
-                  'run-shell -b "sleep 0.5; %s respawn-pane -t #{hook_pane}"' % shlex.quote(self.tmux_bin))
+                  'run-shell -b "sleep 0.5; %s respawn-pane -t #{hook_pane} -c %s sh %s"'
+                  % (shlex.quote(self.tmux_bin), shlex.quote(self.proj), shlex.quote(self.stage_shell_script())))
 
     def launch_stage(self):
         """The two sessions, idle (no first prompt, so nothing of the runner's is on screen), then the real loop."""
@@ -1137,6 +1160,17 @@ class Dance(sl.Live):
         stops the runner (SIGSTOP) for a caption on the command line, and a wall-clock hold would be used up by then,
         so the gate would open the moment the runner continues and the command would run under its own caption.
         A stop costs at most the nap it lands in; the rest of the hold is still owed."""
+        if self.stage:
+            # The stage hides nothing: the command is read before it runs, whatever the pace. The status says the hold is on
+            # (`cmd_hold`), so the film plays it at 1x, never in a fast span.
+            secs = 0.0 if self.stopping else STAGE_CMD_HOLD
+            self.write_status(cmd_hold=True)
+            try:
+                for _ in range(int(secs / 0.25 + 0.999)):
+                    self.nap(0.25)
+            finally:
+                self.write_status(cmd_hold=False)
+            return
         secs = 0.0 if self.stopping else GATE_HOLD * self.pace
         for _ in range(int(secs / 0.25 + 0.999)):
             self.nap(0.25)
@@ -2770,8 +2804,8 @@ def stage_offline_checks(check, ns):
     # -- the plan and the tables
     d, calls, sends, launches, nudged = rig()
     try:
-        check("stage: the plan is the install, the four kept scenes, the uninstall, then the isolation check",
-              d.build_plan() == [(f, "both") for f in ("install", "setup", "poem", "guard", "memory", "uninstall", "realdirs")], str(d.build_plan()))
+        check("stage: the plan is the install, the three kept scenes, the uninstall, then the isolation check",
+              d.build_plan() == [(f, "both") for f in ("install", "setup", "poem", "memory", "uninstall", "realdirs")], str(d.build_plan()))
         check("stage: every stage scene has a card title with no dash, no jargon and at most 8 words (sl.title_problems), the dance's own",
               all(not sl.title_problems(v) for v in STAGE_CHAPTERS.values()) and d.CHAPTERS["poem"] == CHAPTERS["poem"]
               and set(STAGE_SCENES + ("realdirs",)) == set(STAGE_CHAPTERS), str(STAGE_CHAPTERS))
@@ -2803,6 +2837,46 @@ def stage_offline_checks(check, ns):
               len(hooks) == 2 and all(h[1] == "-p" and h[4] == "pane-died" and "respawn-pane -t #{hook_pane}" in h[5] for h in hooks)
               and {h[3] for h in hooks} == {"=claude:", "=codex:"}
               and ("set", "-w", "-t", "=claude:", "remain-on-exit", "on") in calls, str(hooks))
+        shsh = d.stage_shell_script()
+        zrc = open(os.path.join(d.root, "stage-zdot", ".zshrc")).read()
+        check("stage: an exited agent's pane drops to a plain shell, never to the agent again (the hook names the shell script, no agent argv)",
+              all(shsh in h[5] and "/x/codex" not in h[5] and "/x/claude" not in h[5] and "respawn-pane -t #{hook_pane}" in h[5] for h in hooks),
+              str([h[5] for h in hooks]))
+        check("stage: that shell's rc defines `claude` and `codex` as the SAME argv the stage started them with",
+              ("codex() { %s \"$@\"; }" % " ".join(shlex.quote(x) for x in d.codex_pane_argv())) in zrc
+              and ("claude() { %s \"$@\"; }" % " ".join(shlex.quote(x) for x in d.claude_pane_argv(None, "claude"))) in zrc
+              and "-m" in d.codex_pane_argv() and "model_reasoning_effort=low" in zrc, zrc)
+        with open(shsh) as fh:
+            shtext = fh.read()
+        check("stage: the shell runs under the agent's own sandbox env (env -i, ZDOTDIR, CODEX_HOME), with the pane's TMUX kept",
+              "env -i" in shtext and "ZDOTDIR=" in shtext and "CODEX_HOME=" in shtext and 'TMUX_PANE="$TMUX_PANE"' in shtext
+              and "/bin/zsh -d -i" in shtext, shtext)
+        fk = tempfile.mkdtemp(prefix="sn-fk-", dir=d.root)
+        fakes = {}
+        for n in ("claude", "codex"):
+            fakes[n] = os.path.join(fk, n)
+            with open(fakes[n], "w") as fh:
+                fh.write("#!/bin/sh\necho FAKE-%s-RAN \"$CODEX_HOME\" \"$@\"\n" % n)
+            os.chmod(fakes[n], 0o755)
+        d.claude_bin, d.codex_bin = fakes["claude"], fakes["codex"]
+        shsh = d.stage_shell_script()
+        if os.path.exists("/bin/zsh"):
+            r = subprocess.run(["sh", shsh], input="codex\nclaude\nexit\n", capture_output=True, text=True, timeout=60, cwd=fk)
+            check("stage: typing `codex` in that shell starts the same sandboxed Codex (its CODEX_HOME and flags), and `claude` the Claude",
+                  "FAKE-codex-RAN %s --no-daemon" % d.codex_dir in r.stdout and "model_reasoning_effort=low" in r.stdout
+                  and "FAKE-claude-RAN" in r.stdout and "--add-dir" in r.stdout, r.stdout + r.stderr)
+            r2 = subprocess.run(["sh", shsh], input="exit\n", capture_output=True, text=True, timeout=60, cwd=fk)
+            check("stage: NEGATIVE control, the shell starts no agent by itself", "FAKE-" not in r2.stdout, r2.stdout)
+        d.claude_bin, d.codex_bin = "/x/claude", "/x/codex"
+        gnaps, gstat = [], []
+        gsv = (d.nap, d.write_status, d.pace)
+        d.nap = lambda secs: gnaps.append(secs)
+        d.write_status = lambda **kw: gstat.append(kw)
+        d.pace = 0.0
+        d.gate_hold()
+        d.nap, d.write_status, d.pace = gsv
+        check("stage: a command is held STAGE_CMD_HOLD (10 naps of 0.25 s = 2.5 s) before its gate opens, even at pace 0, with cmd_hold on in the status and off after",
+              STAGE_CMD_HOLD == 2.5 and gnaps == [0.25] * 10 and gstat == [{"cmd_hold": True}, {"cmd_hold": False}], str((gnaps, gstat)))
         check("stage: the status pane takes the keys (a bare attach lands there)", ("select-pane", "-t", "%1") in calls)
         n_note = d.stage_note()
         check("stage: the status line names the stage, both attach lines and how to quit, in the 180 columns it has",
@@ -3043,7 +3117,7 @@ def stage_offline_checks(check, ns):
         d.stop_nudge = lambda: order.append("stop_nudge")
         quiet(d.run_stage)
         check("stage: after the kept scenes (the advance past the last), bus_nudge stops and then the uninstall runs, last of all",
-              order == ["do:install", "launch", "scene:setup", "scene:poem", "scene:guard", "scene:memory", "stop_nudge", "do:uninstall"], str(order))
+              order == ["do:install", "launch", "scene:setup", "scene:poem", "scene:memory", "stop_nudge", "do:uninstall"], str(order))
         check("stage: the uninstall is the dance's own scene (scene_uninstall), run through do() so it is a recorded row",
               d.step_mode is False)
     finally:
@@ -3256,8 +3330,8 @@ def stage_offline_checks(check, ns):
     # -- the card
     card = stage_card_text()
     check("stage: the prompt card names every kept scene, its session, and has no dash character or codeword",
-          all(t in card for t in ("Scene 1, Two agents, one setup", "Scene 2, A poem, one line each", "Scene 3, The guard says no",
-                                  "Scene 4, One memory, both agents", "Type in claude only", "then in codex", "/reflect", "Where were we?"))
+          all(t in card for t in ("Scene 1, Two agents, one setup", "Scene 2, A poem, one line each",
+                                  "Scene 3, One memory, both agents", "Type in claude only", "then in codex", "/reflect", "Where were we?"))
           and not _re.search("[\u2010-\u2015\u2212\u2e3a\u2e3b]", card) and "exactly" not in card.lower() and "READY" not in card, card[:80])
     check("stage: the card's scene titles are the stage's card titles",
           all(("Scene %d, %s" % (i, STAGE_CHAPTERS[f])) in card for i, f in enumerate(STAGE_KEPT, 1)))

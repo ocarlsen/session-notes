@@ -278,6 +278,7 @@ export async function runPhase(io: IO, ui: UI, sc: Scene): Promise<Say[]> {
     return -1;
   };
   const every = pending.length ? 200 : 400;
+  const held = () => io.status()?.cmd_hold === true;
   while (running()) {
     if (fresh()) {  // the runner holds its note a couple of seconds before it acts: stop it while the caption plays
       io.freeze(true);
@@ -297,8 +298,11 @@ export async function runPhase(io: IO, ui: UI, sc: Scene): Promise<Say[]> {
       continue;
     }
     if (sc.script) {
+      // A stage holds each command on screen before it runs (status `cmd_hold`, dance.py STAGE_CMD_HOLD): the viewer
+      // reads it, so the hold plays at 1x, never in a fast span (and a span ends the moment a hold starts).
+      if (held()) { await io.sleep(100); continue; }
       if (Date.now() - began >= sc.script.lead * 1000 && noted) {
-        await ui.fast(sc.script.speed, () => io.until(() => !running() || fresh() || due() >= 0, 900000, every));
+        await ui.fast(sc.script.speed, () => io.until(() => !running() || fresh() || due() >= 0 || held(), 900000, every));
       } else await io.sleep(250);
       continue;
     }
@@ -344,7 +348,10 @@ export function checkGuardHits(io: IO, ui: UI, only?: string) {
 }
 
 /** A card of the stage film: a kept scene the viewer plays (tests/live/dance_stage_film.ts). */
-export type StageCard = { id: string; title: string; sub: string };
+export type StageCard = { id: string; title: string; sub: string;
+  /** A caption said once, the first time `at` is on screen in either pane (the poem's bus_nudge wake line): anchored to that
+   *  line, never to a time, and played outside any cut or fast span (the span ends when the line shows). */
+  wake?: { at: RegExp; text: string } };
 
 /** The idle rule of a stage scene's live window, while the viewer types and the agents answer at 1x.
  *  A stretch is STILL when the watch screen has not changed (stillSig) for `stillMs`. A still stretch is the AGENTS' time
@@ -377,8 +384,11 @@ export function stillSig(screen: string): string {
  *  stretch is one span that lasts until the screen changes, `over` is true, or the busy reading flips (then the other kind
  *  starts at once: the screen is still still). A span never holds a card or the scene's result: it ends the moment the
  *  runner writes the result. False when `rule.sceneMs` ran out first. */
-export async function watchLive(io: IO, ui: UI, over: () => boolean, rule: IdleRule = STAGE_IDLE): Promise<boolean> {
+export async function watchLive(io: IO, ui: UI, over: () => boolean, rule: IdleRule = STAGE_IDLE, wake?: StageCard["wake"]): Promise<boolean> {
   const end = Date.now() + rule.sceneMs;
+  let woke = !wake;
+  /** The side the wake line is on right now (claude's pane first), or undefined. */
+  const wakeSide = (): Side | undefined => (woke || !ui.shows ? undefined : (["claude", "codex"] as Side[]).find((sd) => ui.shows!(wake!.at, sd)));
   const sigNow = () => stillSig(ui.screen!());
   /** A cut only on a current, explicit `false` of a runner that is not paused; anything else is the agents' time. */
   const kind = () => {
@@ -390,13 +400,22 @@ export async function watchLive(io: IO, ui: UI, over: () => boolean, rule: IdleR
   let since = Date.now();
   while (!over()) {
     if (Date.now() > end) return false;
+    const sd = wakeSide();
+    if (sd && ui.sayAt) {  // the line is on screen now: stop the runner, say it at 1x, go on
+      woke = true;
+      io.freeze(true);
+      try { await ui.sayAt({ text: wake!.text, side: sd, at: wake!.at, place: "below" }, { id: "wake", title: "", sub: "", caps: [] }); } finally { io.freeze(false); }
+      sig = sigNow();
+      since = Date.now();
+      continue;
+    }
     const now = sigNow();
     if (now !== sig) {
       sig = now;
       since = Date.now();
     } else if (Date.now() - since >= rule.stillMs) {
       const k = kind();
-      const stretch = () => io.until(() => over() || sigNow() !== sig || kind() !== k, Math.max(1, end - Date.now()), rule.pollMs);
+      const stretch = () => io.until(() => over() || sigNow() !== sig || kind() !== k || !!wakeSide(), Math.max(1, end - Date.now()), rule.pollMs);
       await (k === "cut" ? ui.cut!(stretch) : ui.fast(rule.fastSpeed, stretch));
       continue;
     }
@@ -421,7 +440,7 @@ export async function playStageScene(io: IO, ui: UI, sc: StageCard, wait: <T>(fn
   await ui.showPanes();
   io.freeze(false);
   const over = () => !!here() && here().phase === "result";
-  const ended = ui.screen && ui.cut ? await watchLive(io, ui, over, idle) : await io.until(over, idle.sceneMs, 200);
+  const ended = ui.screen && ui.cut ? await watchLive(io, ui, over, idle, sc.wake) : await io.until(over, idle.sceneMs, 200);
   ui.must(ended, `${sc.id}: the scene never ended (no second Enter?)`);
   checkGuardHits(io, ui, sc.id);
 }
