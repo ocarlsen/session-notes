@@ -1767,16 +1767,24 @@ def selftest():
         ucl.guard_repo = os.path.join(ucl.root, "guardproj")
         ucl.seed_codex()
         ucfg = open(os.path.join(ucl.codex_dir, "config.toml")).read()
+        ucfg_first = ucfg
+        ucl.seed_codex()   # a second call must not write the key again (a duplicate top-level key is a TOML error)
+        check("codex sandbox config: a second seed_codex leaves exactly one update-check key",
+              open(os.path.join(ucl.codex_dir, "config.toml")).read().count("check_for_update_on_startup") == 1)
+        ucfg = ucfg_first
         check("codex sandbox config turns off the startup update check, above every table",
               "check_for_update_on_startup = false" in ucfg
               and ucfg.index("check_for_update_on_startup") < ucfg.index("[features]")
               and ucfg.count("check_for_update_on_startup") == 1)
+        first_cfg = os.path.join(ucl.root, "first-config.toml")   # the file after ONE call (a second adds its project tables again)
+        with open(first_cfg, "w") as fh:
+            fh.write(ucfg_first)
         for py in ("/usr/bin/python3", "/opt/homebrew/bin/python3.12"):
             if os.path.exists(py):
                 r = subprocess.run([py, "-c", "import sys\ntry:\n import tomllib\nexcept ImportError:\n sys.exit(0)\n"
                                     "d=tomllib.load(open(sys.argv[1], 'rb'))\n"
                                     "sys.exit(0 if d.get('check_for_update_on_startup') is False and 'features' in d else 5)",
-                                    os.path.join(ucl.codex_dir, "config.toml")], capture_output=True, text=True)
+                                    first_cfg], capture_output=True, text=True)
                 check("codex sandbox config parses with the key at the top (%s)" % os.path.basename(py), r.returncode == 0, r.stderr[-200:])
     finally:
         shutil.rmtree(ucl.root, ignore_errors=True)
@@ -3092,7 +3100,9 @@ class Live:
     def end_step(self, status, quick=False):
         if self.watch:
             for c in ("claude", "codex"):
-                if self.state[c] == "working" or (quick and self.cur.get("cli") in (c, "both")):
+                # a stage scene's states follow the screens, so an agent at its prompt reads idle: the result goes over that too
+                if (self.state[c] == "working" or (getattr(self, "stage", False) and self.state[c] == "idle")
+                        or (quick and self.cur.get("cli") in (c, "both"))):
                     self.state[c] = status.lower()
             self.write_status(phase="result", result=status)
             self.guard()
@@ -3256,8 +3266,10 @@ class Live:
                 old_cfg = fh.read()
         except OSError:
             old_cfg = ""
-        with open(cfgp, "w") as fh:
-            fh.write("check_for_update_on_startup = false\n\n" + old_cfg)
+        top = old_cfg.split("\n[", 1)[0] if not old_cfg.startswith("[") else ""   # the lines above the first table
+        if not re.search(r"^\s*check_for_update_on_startup\s*=", top, re.M):  # a second call or an install that set it: no duplicate key
+            with open(cfgp, "w") as fh:
+                fh.write("check_for_update_on_startup = false\n\n" + old_cfg)
         with open(os.path.join(self.codex_dir, "config.toml"), "a") as fh:
             # guard_repo too: the checkout row's Codex pane runs there and would stop at the trust prompt
             for p in sorted({self.work, os.path.realpath(self.work), self.guard_repo, os.path.realpath(self.guard_repo)}):

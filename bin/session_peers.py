@@ -423,11 +423,21 @@ def find_pane(panes, target):
         return claude[0] if len(claude) == 1 else None
 
     if ":" in target:
-        # The `session:window` form this tool's own table prints (claude:0): an agent pane in
-        # that window of that session.
-        sess, _, win = target.partition(":")
+        # The `session:window[.pane]` form this tool's own table prints (claude:0): an agent pane in
+        # that window of that session. The window is its INDEX (a window name is not matched), and a
+        # `.pane` index must match too, so `codex:0.1` never lands on window 0's other pane.
+        sess, _, rest = target.partition(":")
+        win, _, pidx = rest.partition(".")
         hits = [p for p in panes if p.get("is_agent", p["is_claude"])
-                and p["tmux_session"] == sess and p["window_index"] == win.split(".")[0]]
+                and p["tmux_session"] == sess and p["window_index"] == win]
+        if hits and pidx:
+            try:
+                r = subprocess.run(["tmux", "display-message", "-p", "-t", "=%s:%s.%s" % (sess, win, pidx),
+                                    "#{pane_id}"], capture_output=True, text=True, timeout=5)
+                want = r.stdout.strip() if r.returncode == 0 else ""
+            except Exception:
+                want = ""
+            hits = [p for p in hits if p["pane_id"] == want]
         if hits:
             hit = one(hits)
             return (hit, None) if hit else (None, hits)
@@ -1535,8 +1545,18 @@ def selftest():
     # The `session:window` form the table prints resolves too (bcast --to claude:0, --peek).
     chk(find_pane([cx, sh], "%s:%s" % (cx["tmux_session"], cx["window_index"]))[0] is cx,
         "find_pane resolves the session:window the table prints")
-    chk(find_pane([cx, sh], "%s:%s.0" % (cx["tmux_session"], cx["window_index"]))[0] is cx,
-        "find_pane resolves session:window.pane")
+    # session:window.pane asks tmux which pane that index is, and the agent pane must be THAT pane
+    real_run = subprocess.run
+    asked = []
+    try:
+        for ans, rc in ((cx["pane_id"], 0), ("%9999", 0), ("", 1)):
+            subprocess.run = lambda cmd, *a, _ans=ans, _rc=rc, **k: (asked.append(cmd), subprocess.CompletedProcess(cmd, _rc, _ans + "\n", ""))[1]
+            got = find_pane([cx, sh], "%s:%s.1" % (cx["tmux_session"], cx["window_index"]))[0]
+            chk((got is cx) == (ans == cx["pane_id"]) and (ans == cx["pane_id"] or got is None),
+                "find_pane session:window.pane honors the pane index (tmux says %r rc=%d)" % (ans, rc))
+        chk(any("=%s:%s.1" % (cx["tmux_session"], cx["window_index"]) in c for c in asked), "find_pane asks tmux with an exact =session target")
+    finally:
+        subprocess.run = real_run
     chk(find_pane([cx, sh], "%s:99" % cx["tmux_session"])[0] is None, "find_pane: unknown window is no match")
     # Tie between a Claude and a Codex pane in one session: a single Claude pane wins.
     cl = parse_pane_line(working)

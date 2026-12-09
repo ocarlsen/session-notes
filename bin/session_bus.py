@@ -256,21 +256,40 @@ def live_sessions():
 
 def resolve_target(to, alive):
     """The live tmux SESSION NAME a `--to` value addresses, or None. A bare session name is
-    itself; a `session:window`, `session:window.pane` or pane id (`%N`) is resolved through
-    tmux to the session that holds it. Mail is keyed by session name (+ created) alone, so
-    `codex:0` and `codex` are the same mailbox. Only a value with ':' or a leading '%' goes
-    to tmux: a bare word that is not a session must not prefix-match one."""
+    itself. `session:window` / `session:window.pane` must name a LIVE session EXACTLY (tmux
+    alone would prefix-match, glob-match, or default an empty session to the latest one, and the
+    mail would land in a different agent's mailbox); the rest is checked through tmux with an
+    exact `=session:rest` target. A pane id (`%N`) is exact already. Mail is keyed by session
+    name (+ created) alone, so `codex:0` and `codex` are the same mailbox."""
     if to in alive:
         return to
-    if not (to.startswith("%") or ":" in to) or to.startswith("-"):
+    if to.startswith("-") or "\n" in to:
         return None
+    if to.startswith("%"):
+        try:
+            out = subprocess.run(["tmux", "display-message", "-p", "-t", to, "#{session_name}"],
+                                 capture_output=True, text=True, timeout=5)
+        except Exception:
+            return None
+        name = out.stdout.strip() if out.returncode == 0 else ""
+        return name if name in alive else None
+    if ":" not in to:
+        return None
+    sess, _, rest = to.partition(":")
+    if not sess or sess not in alive:
+        return None
+    win, _, pane = rest.partition(".")
+    # list-panes of an exact `=session:window` fails for a window that does not exist
     try:
-        out = subprocess.run(["tmux", "display-message", "-p", "-t", to, "#{session_name}"],
+        out = subprocess.run(["tmux", "list-panes", "-t", "=%s:%s" % (sess, win), "-F", "#{pane_index}"],
                              capture_output=True, text=True, timeout=5)
     except Exception:
         return None
-    name = out.stdout.strip() if out.returncode == 0 else ""
-    return name if name in alive else None
+    if out.returncode != 0 or not out.stdout.strip():
+        return None
+    if pane and pane not in out.stdout.split():
+        return None
+    return sess
 
 
 def state_key(name, created):
@@ -653,7 +672,7 @@ def cmd_send(args):
             # sent and is never read, which is worse than not sending.
             print(f"session_bus: no live tmux session named '{to}'. "
                   f"Live: {', '.join(sorted(alive)) or '(none)'} "
-                  "(a session:window or %pane-id also works)", file=sys.stderr)
+                  "(a session:window or %pane-id of a live session also works)", file=sys.stderr)
             return 3
         to = resolved
         to_created = alive.get(to)
@@ -1196,6 +1215,10 @@ def selftest():
                           resolve_target("nope:0", alive_t) is None)
                     check("resolve_target: a bare non-session word is None, never a prefix match",
                           resolve_target("tgt", alive_t) is None)
+                    # F1: the session part must be a live session EXACTLY: no prefix, glob or empty match
+                    for form in ("tgt:0", ":0", ":", "t*A:0", "tgtA*:0", "tgtAx:0", "tgtA:9", "tgtA:nowin.2", "tgtA:0.7"):
+                        check("resolve_target(%r) is None (exact session, existing window)" % form,
+                              resolve_target(form, alive_t) is None)
                     check("resolve_target: an unknown pane id is None",
                           resolve_target("%9999", alive_t) is None)
                     check("resolve_target: a leading hyphen is never handed to tmux",

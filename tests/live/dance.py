@@ -3168,6 +3168,17 @@ def stage_offline_checks(check, ns):
         check("stage state: an unreadable screen leaves the state as it was, never invents one",
               d.status_log[-1]["claude"] == "working")
         shown["claude"] = "claude idle\n\u276f "
+        # N2: the scene's result goes over an idle state too (the agents sit at their prompts when Enter ends it)
+        d.stage, d.watch, d.pace = True, True, 0
+        d.state = {"claude": "idle", "codex": "idle"}
+        d.end_step("DONE", quick=True)
+        check("stage state: a scene ending with both agents idle reads done, not idle",
+              d.status_log[-1]["claude"] == "done" and d.status_log[-1]["codex"] == "done", str(d.status_log[-1]))
+        d.stage = False
+        d.state = {"claude": "idle", "codex": "idle"}
+        d.end_step("DONE", quick=False)
+        check("stage state: NEGATIVE control, outside a stage an idle state is left as it was",
+              d.status_log[-1]["claude"] == "idle", str(d.status_log[-1]))
         shown["codex"] = "\u203a old line from a long reply\n" + "\n".join("reply line %d" % i for i in range(12))
         check("agents_busy: a prompt glyph higher than the last eight lines is not an input box (None)", d.stage_busy() is None)
     finally:
