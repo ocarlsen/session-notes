@@ -1709,7 +1709,7 @@ class Dance(sl.Live):
     def uninstall_commands(self):
         """Scene 9's commands: one uninstall per agent, with the flags the installs used (Claude first: the
         shared links and jobs stay until the Codex run, which is the last one)."""
-        return [("uninstall-claude.txt", ["sh", "install.sh", "--uninstall", "--all", "--yes", "--bin-dir", self.bin]),
+        return [("uninstall-claude.txt", ["sh", "install.sh", "--uninstall", "--claude", "--yes", "--bin-dir", self.bin]),
                 ("uninstall-codex.txt", ["sh", "install.sh", "--uninstall", "--codex", "--yes", "--bin-dir", self.bin])]
 
     def uninstall_state(self):
@@ -1954,7 +1954,7 @@ def offline_checks(check):
               and cmds[0][1][-2:] == ["--bin-dir", d.bin], str(cmds))
         uc = d.uninstall_commands()
         check("dance: scene 9 runs one uninstall per agent, in the installs' order, with the install's own --bin-dir",
-              uc == [("uninstall-claude.txt", ["sh", "install.sh", "--uninstall", "--all", "--yes", "--bin-dir", d.bin]),
+              uc == [("uninstall-claude.txt", ["sh", "install.sh", "--uninstall", "--claude", "--yes", "--bin-dir", d.bin]),
                      ("uninstall-codex.txt", ["sh", "install.sh", "--uninstall", "--codex", "--yes", "--bin-dir", d.bin])]
               and cmds[0][1][-2:] == ["--bin-dir", d.bin], str(uc))
         sleeper = subprocess.Popen(["sleep", "60"])
@@ -3051,9 +3051,9 @@ def stage_offline_checks(check, ns):
         check("stage: the install runs as two scripts respawned into the two panes, Claude's in the claude pane, Codex's in the codex pane",
               inst[0] == PASS and [c[3] for c in resp] == ["=claude:", "=codex:"] and all(c[:3] == ("respawn-pane", "-k", "-t") for c in resp)
               and all(c[-1].endswith(".run.sh") for c in resp), str((inst, resp)))
-        check("stage: the claude pane's install script holds only the Claude install (--all), the codex pane's the Codex install and the render",
-              len(texts) == 2 and "--all" in texts[0] and "--codex" not in texts[0] and "environment_render" not in texts[0]
-              and "--codex" in texts[1] and "--all" not in texts[1] and "environment_render" in texts[1], str(texts))
+        check("stage: the claude pane's install script holds only the Claude install (--claude), the codex pane's the Codex install and the render",
+              len(texts) == 2 and "--claude" in texts[0] and "--codex" not in texts[0] and "environment_render" not in texts[0]
+              and "--codex" in texts[1] and "--claude" not in texts[1] and "environment_render" in texts[1], str(texts))
         check("stage: both scripts are the gated ones (each command waits for its .go) and the shell they replace is not typed into",
               all(".go" in t for t in texts) and not any(c[0] == "send-keys" for c in calls) and not sends, str(calls))
         del calls[:]
@@ -3084,8 +3084,8 @@ def stage_offline_checks(check, ns):
         check("stage: a script that ends in a pane that outlives it is seen as ended by its own marker (the session is still there)", alive_ret is True)
         check("stage: after the agents exit, the uninstall runs the same way, the Claude uninstall in the claude pane and the Codex one in the codex pane, then the sessions end",
               uni[0] == PASS and [c[3] for c in resp] == ["=claude:", "=codex:"] and len(utexts) == 2
-              and "--uninstall" in utexts[0] and "--all" in utexts[0] and "--codex" not in utexts[0]
-              and "--uninstall" in utexts[1] and "--codex" in utexts[1] and "--all" not in utexts[1]
+              and "--uninstall" in utexts[0] and "--claude" in utexts[0] and "--codex" not in utexts[0]
+              and "--uninstall" in utexts[1] and "--codex" in utexts[1] and "--claude" not in utexts[1]
               and calls[-1] == ("stop_inner",) and not any(c[0] == "send-keys" for c in calls) and not sends, str((uni, calls)))
 
         # -- a scene: the card, Enter, the viewer types, Enter; nothing sent, read or checked
