@@ -19,9 +19,9 @@ Scene 1, Two agents, one setup. Start both agents, then ask both the same questi
 Scene 2, One memory, both agents. Claude writes and saves, then Codex picks it up in its own session:
   [claude] Write hello_world.py that prints a greeting, and run it.
   [claude] /reflect
-  [codex] /refresh
+  [codex] $refresh
   [codex] Write a test for the hello_world.py claude just wrote, run it, then tell claude on the bus that it's done.
-  [codex] /reflect
+  [codex] $reflect
 The scene ends after Codex has saved and the background loop has woken Claude for Codex's message: nothing
 is typed into Claude for that.
 

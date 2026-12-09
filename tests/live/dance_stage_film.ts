@@ -239,7 +239,7 @@ const sb: TerminalStoryboard = {
       for (const c of CARDS) {
         await t.chapter(c.title, c.sub);
         await t.showPanes();
-        if (c.wake) await ui.sayAt!({ side: "codex", at: c.wake.at, text: c.wake.text, place: "below" }, INSTALL);
+        if (c.wake) await ui.sayAt!({ side: c.id === "memory" ? "claude" : "codex", at: c.wake.at, text: c.wake.text, place: "below" }, INSTALL);
         for (const b of c.bubbles ?? []) await ui.sayAt!({ ...b, place: "below" }, INSTALL);
       }
       await t.chapter(UNINSTALL.title, UNINSTALL.sub);
