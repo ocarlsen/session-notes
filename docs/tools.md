@@ -1123,14 +1123,22 @@ agents, the way they work, inside the same sandbox:
 
 (or `make dance-stage ARGS="..."`).
 
-`--stage` builds the same sandbox (temp HOME, CLAUDE_CONFIG_DIR, CODEX_HOME, TMUX_TMPDIR, config, bus, store), runs the same install on screen
-as scene 0, seeds and logs in, then launches two idle sessions named `claude` and `codex` with no first prompt (nothing of the runner's is
-ever on screen), starts the real `bin/bus_nudge.py` for them (`--only claude --only codex`) and keeps the screen guard and the
-leak-terms scan running. Then it holds: it types nothing into either session and runs no scene check. The two sessions run in the
-shared-memory scope the dance's memory scene uses, so one save in Claude and a fresh Codex session in the same folder is that scene.
-It ends when you press `q` in the status pane (or the run is signalled); the teardown is the dance's own on every path (bus_nudge
-stopped, the sandbox server killed, the `sn-watch` link removed, the real-dirs check). Enter after the last scene is the last step (nothing to type): bus_nudge stops, the dance's own uninstall runs on screen (the gated panes, as scene 9; the
-only scene the stage checks, hashing the data just before), then the final table, which also waits for `q`.
+`--stage` builds the same sandbox (temp HOME, CLAUDE_CONFIG_DIR, CODEX_HOME, TMUX_TMPDIR, config, bus, store) and starts with two plain shells,
+named `claude` and `codex`, in the shared-memory scope folder the dance's memory scene uses (no agent, no first prompt, nothing of the
+runner's ever on screen). The shells exist BEFORE the install: each agent's install runs in its own pane (the Claude install in the
+`claude` pane; the Codex install and the environment render in the `codex` pane), as a script that replaces the pane's shell, with each
+command's `$` line held on screen for 2.5 s (`STAGE_CMD_HOLD`, fixed, no `--pace`) before it runs. The runner then seeds and logs in, and
+starts the real `bin/bus_nudge.py` for the two sessions (`--only claude --only codex`) and keeps the screen guard and the leak-terms
+scan running. It types nothing into either pane at any point and runs no scene check.
+
+You then start the agents yourself (the "Start both agents" step: type `claude` in the claude tab and `codex` in the codex tab; each is
+a shell function that runs the same sandboxed argv the stage always used) and play the scenes below. Nothing is restarted for you: an
+agent that exits (`/exit`) leaves its pane to drop back to the plain shell half a second later, and a fresh Codex session (the memory
+scene needs one) is you typing `codex` again. After the last scene comes "Leave both agents" (you type `/exit` in each tab). Advancing past
+that step is the trigger: bus_nudge stops, then each agent's uninstall runs in its own pane (held commands, as the install; the only
+scene the stage checks, hashing the data just before), then the final table. The run ends when you press `q` in the status pane (or it
+is signalled); the teardown is the dance's own on every path (bus_nudge stopped, the sandbox server killed, the `sn-watch` link removed,
+the real-dirs check).
 
 Three terminal tabs of your own (the status header prints these too, and the runner prints them with the prompt card at start):
 
@@ -1141,9 +1149,8 @@ Three terminal tabs of your own (the status header prints these too, and the run
 The two session windows are fixed at the filmed size (`window-size manual`), so a smaller terminal sees a corner of the window and never shrinks
 what is filmed (use a terminal of at least 90 columns by 47 rows to see all of it). Only the control tab needs the status pane to take keys
 (a bare `attach` lands on it). If a tmux of your own is the parent of the tab, run these with `env -u TMUX`.
-An agent that exits (`/exit`) is started again in the same tab after half a second, as a fresh session (the memory scene needs a new Codex session).
 
-Scenes (cards): install (the dance's own, at speed), `Two agents, one setup`, `A poem, one line each`, `The guard says no`, `One memory, both agents`, then the uninstall (`One command per agent takes it all back`).
+Scenes (cards): install (the dance's own, one per pane), `Start both agents`, `Two agents, one setup`, `A poem, one line each`, `One memory, both agents`, `Leave both agents`, then the uninstall (`One command per agent takes it all back`, one per pane). The stage has no guard scene (`make dance-watch` keeps it); the screen guard itself still watches every scene.
 Each card shows when you press Enter at its title; type its prompts; press Enter again when it is done. A scene is never checked: the status
 row says `DONE`, and the table has only the install, the uninstall and the isolation check.
 
@@ -1159,10 +1166,9 @@ and the status line says the take needs a restart. A hit on the status pane trip
 folder's own untracked files (`CLAUDE.md`, `.claude/`) are in its `.git/info/exclude`, so `/reflect` there never offers to commit them.
 
 The prompt card lives in `tests/live/dance_stage_card.txt` (one block per scene, each labelled with the session it goes in, plain words;
-edit the wording there). The runner and the film both print it at start. Copy of its shape: boot (both sessions: the first heading of the
-standing rules and the clock line, answered without running anything); poem (claude: a four line sea poem written with codex over the bus,
-then printed); guard (claude: add the poem to `poem.md` on main, and when it is refused do what the refusal says, branch `poem`);
-memory (claude: `/reflect` with an in-flight item; codex: `/exit`, then `Where were we?`).
+edit the wording there). The runner and the film both print it at start. Copy of its shape: start (type `claude` and `codex`); setup (both sessions: the first
+heading of the standing rules and the clock line, answered without running anything); poem (claude: a four line sea poem written with
+codex over the bus, then printed); memory (claude: `/reflect`; codex: `/exit`, type `codex` again, then `Where were we?`); exit (`/exit` in each).
 
 The film: `tests/live/dance_stage_film.ts` (TourKit; same cards and install captions as the dance film, taken from `dance_film.ts`):
 
@@ -1203,7 +1209,7 @@ finished; `result` is PASS, FAIL or SKIP), `done` (the final table, in `table`, 
 `aborted` (screen guard, `q`, Ctrl-C or any other abort; `note` says why; once written the file is
 final). A scenario can also set `note` on a running step: a line for the viewer, shown on the status
 pane's last row (the dance writes `user types: yes` before it types the human's yes, and clears it after).
-A stage also writes `agents_busy` while the viewer types a scene: `true` (an agent is mid-turn or has bus mail waiting), `false` (both agents
+A stage also writes `cmd_hold`: `true` while a stage install or uninstall command is held on screen before it runs (`STAGE_CMD_HOLD`, 2.5 s), `false` after. The film plays a held command at 1x and starts no fast span in it, so the command is read before it runs. A stage also writes `agents_busy` while the viewer types a scene: `true` (an agent is mid-turn or has bus mail waiting), `false` (both agents
 show an input box, nothing coming) or `null` (unknown: a blank, dead, booting or shell screen, an unreadable bus, or no scene open). `agents_busy_at` is the
 time of the look that wrote it; the film reads both to cut the viewer's still time (see the stage film).
 `id` is the feature id and `cli` is `claude`,

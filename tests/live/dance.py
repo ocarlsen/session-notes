@@ -70,7 +70,8 @@ NUDGE_LOG = "bus-nudge.txt"  # its stdout, the run log
 NUDGE_INTERVAL = 2  # seconds between its looks (the real loop's default is 60)
 NUDGE_CAP = 30  # nudges per session per hour: far above the 2 per agent the scenes need
 NUDGE_MARK = "[bus-nudge] You have session-bus mail"  # the start of both of the loop's fixed lines
-NUDGE_PLAIN = bus_nudge.NUDGE[:bus_nudge.NUDGE.index(".") + 1]  # the first sentence of the PLAIN line only (the pull line differs)
+# What the plain line and the sender-naming line (nudge_text) share: bus_nudge's own text up to its anchor. The pull line differs.
+NUDGE_PLAIN = bus_nudge.NUDGE[:bus_nudge.NUDGE.index(bus_nudge._NUDGE_ANCHOR) + len(bus_nudge._NUDGE_ANCHOR) - 1]
 release_wait = sl.release_wait
 PANE_FLOOR = 4  # seconds, not scaled by --pace: the least a shown pane stays up after its output (the old `sleep 4`)
 REPLAY_FLOOR = 10  # the replay pane's old `cat; sleep 6` plus the old trailing `sleep 4`
@@ -1290,6 +1291,12 @@ class Dance(sl.Live):
                 if not ok:
                     break
         finally:  # an abort or quit mid-install still leaves redacted logs in a kept sandbox
+            if len(results) < len(groups) or not all(ok for _g, _r, ok in results):
+                for pane, _grp, _silent, _tag in groups:  # a script still running would tee raw output after the redaction below
+                    try:
+                        self.tmux("respawn-pane", "-k", "-t", "=%s:" % pane, "--", "sh", "-c", "exec sleep 86400")
+                    except (OSError, subprocess.SubprocessError):
+                        pass
             self.write_status(note="")
             self.stage_redact(cmds)
         bad = self.stage_rc_problem(results)
@@ -2156,6 +2163,21 @@ def offline_checks(check):
               "xA" in (pull_problem("16:03  xA: its hook did not run for the last nudge\n", ("xA",)) or ""))
         check("dance: NUDGE_PLAIN starts the plain line and not the pull line",
               bus_nudge.NUDGE.startswith(NUDGE_PLAIN) and not bus_nudge.PULL_NUDGE.startswith(NUDGE_PLAIN))
+        # the REAL nudge_typed over a temp transcript: the sender-naming line and the generic line count, the pull line does not
+        with tempfile.TemporaryDirectory() as tdir:
+            sess = os.path.join(tdir, "projects", "p")
+            os.makedirs(sess)
+            real_dirs = d.claude_dir
+            d.claude_dir = tdir
+            try:
+                lines = [bus_nudge.nudge_text(["claude"]), bus_nudge.NUDGE, bus_nudge.pull_text("1@2", ["claude"])]
+                with open(os.path.join(sess, "t.jsonl"), "w", encoding="utf-8") as fh:
+                    for ln in lines:
+                        fh.write(json.dumps({"type": "user", "message": {"content": ln}}) + "\n")
+                typed = Dance.nudge_typed(d, "claude")
+            finally:
+                d.claude_dir = real_dirs
+        check("dance: nudge_typed counts the sender-naming line and the generic line, not the pull line (2 of 3)", typed == 2)
         # the whole scene against fake agents: every keystroke goes to Claude, and the checks need the real loop's proof
         sent_to, bus = [], []
         t_now = time.time()
@@ -3056,6 +3078,16 @@ def stage_offline_checks(check, ns):
               and "--codex" in texts[1] and "--claude" not in texts[1] and "environment_render" in texts[1], str(texts))
         check("stage: both scripts are the gated ones (each command waits for its .go) and the shell they replace is not typed into",
               all(".go" in t for t in texts) and not any(c[0] == "send-keys" for c in calls) and not sends, str(calls))
+        check("stage: a finished install stops no script (nothing is killed after a pass)",
+              not any(c[0] == "respawn-pane" and c[-1] == "exec sleep 86400" for c in calls))
+        del calls[:]
+        real_drive = d.drive_script
+        d.drive_script = lambda pane, rcdir, n, timeout, ended=None: False  # the install timed out in the first pane
+        quiet(d.scene_install_stage)
+        d.drive_script = real_drive
+        kills = [c for c in calls if c[0] == "respawn-pane" and c[-1] == "exec sleep 86400"]
+        check("stage: an install that did not finish stops the script in BOTH panes (before the redaction, so tee cannot append raw output after it)",
+              [c[3] for c in kills] == ["=claude:", "=codex:"], str(calls))
         del calls[:]
         d.uninstall_state = lambda: {"links": ["x"], "launcher": True, "hooks": 1, "blocks": 1, "data": "h"}
         d.stop_inner = lambda: calls.append(("stop_inner",))
@@ -3319,9 +3351,10 @@ def stage_offline_checks(check, ns):
         d.launch_stage = lambda: order.append("launch")
         d.stage_scene = lambda fid: order.append("scene:" + fid)
         d.stop_nudge = lambda: order.append("stop_nudge")
+        d.start_nudge = lambda: order.append("start_nudge")
         quiet(d.run_stage)
-        check("stage: after the kept scenes (the advance past the last), bus_nudge stops and then the uninstall runs, last of all",
-              order == ["launch", "do:install", "scene:start", "scene:setup", "scene:poem", "scene:memory", "scene:exit", "stop_nudge", "do:uninstall"], str(order))
+        check("stage: bus_nudge starts after the install and before the start scene; after the kept scenes (the advance past the last) it stops and then the uninstall runs, last of all",
+              order == ["launch", "do:install", "start_nudge", "scene:start", "scene:setup", "scene:poem", "scene:memory", "scene:exit", "stop_nudge", "do:uninstall"], str(order))
         check("stage: the uninstall is the dance's own scene (scene_uninstall), run through do() so it is a recorded row",
               d.step_mode is False)
     finally:

@@ -123,9 +123,9 @@ _PULL_ANCHOR = "and read its output:"
 
 
 def senders_of(mail):
-    """Distinct, tmux-shaped sender names of the undelivered mail (each once, in order). A name
-    that is not plain (a job label with odd characters) is left out, never typed: the typed
-    line must not carry text a peer chose."""
+    """Distinct sender names of the undelivered mail (each once, in order). They are the senders'
+    own tmux session names, filtered to a plain shape (_SENDER_RE), not free text: a name that
+    is not plain (a job label with odd characters) is left out and never typed."""
     out = []
     for m in mail:
         if m.get("_offers", 0) != 0:
@@ -264,6 +264,28 @@ def _own_texts(name, created, senders=()):
     return out
 
 
+_SHAPE_MARK = "XNAMESX"
+_SHAPE_NAMES = r"[A-Za-z0-9._-]{1,40}(?:,[A-Za-z0-9._-]{1,40}){0,4}"
+
+
+def _own_shape(txt, addr):
+    """(is_pull, exact text) when the squashed box text `txt` has the SHAPE of this loop's own sender-naming
+    line: the fixed text with the anchor's stop replaced by "(from <names>)", the names _SENDER_RE-valid,
+    comma-separated, at most 5. Recognizes a line typed for an earlier sender list that has since changed.
+    A line whose names fail _SENDER_RE, or anything else, is None."""
+    shapes = [(False, bcast.squash(nudge_text([_SHAPE_MARK])), nudge_text)]
+    if addr is not None:
+        shapes.append((True, bcast.squash(pull_text(addr, [_SHAPE_MARK])), lambda names: pull_text(addr, names)))
+    for is_pull, tpl, build in shapes:
+        pre, post = tpl.split(_SHAPE_MARK)
+        m = re.fullmatch(re.escape(pre) + "(" + _SHAPE_NAMES + ")" + re.escape(post), txt)
+        if m:
+            exact = build(m.group(1).split(","))
+            if bcast.squash(exact) == txt:
+                return is_pull, exact
+    return None
+
+
 def _account(history, stamps, name, created, p, text, hookless, fresh, now, cap):
     """Bookkeeping for a nudge that was SUBMITTED (never for one still sitting in the box)."""
     if hookless:
@@ -311,12 +333,13 @@ def _press_own_text(history, stamps, name, created, mail, panes, now, cap, cappe
         key = "pressed:" + p["pane_id"]
         if txt is None:
             continue  # the composer is not identified this tick: no evidence the box changed, so the record stays
-        if not txt or txt not in own:
+        entry = own.get(txt) or (_own_shape(txt, session_bus.as_address(name, created)) if txt else None)
+        if entry is None:
             _forget_stuck(history, capped, p)  # a box that was read and no longer holds our line: a later one is new
             continue
         if history.get(key) == txt:
             continue  # already pressed for this stuck line; leave it alone
-        hookless, text = own[txt]
+        hookless, text = entry
         try:
             res = bcast.press_enter(p["pane_id"], text, harness=p.get("harness") or "")
         except Exception as exc:  # the pane closed between the read and the key: report it, keep the loop
@@ -805,6 +828,23 @@ def selftest():
         box["text"] = "[bus-nudge] a different bus line"
         h, out = run_tick()
         check("a near-miss of the loop's text is untouched", presses == [] and sends == [])
+
+        # a line typed for an earlier sender list (the mail's senders have changed since): same shape, still its own
+        del presses[:], sends[:]
+        box["text"] = nudge_text(["earlier-sender", "other.name"])
+        stuck_after["n"] = 0
+        h, out = run_tick()
+        check("a stuck sender-naming line is the loop's own after the sender list changed: one Enter",
+              presses == ["%1"] and "nudged alpha" in out)
+        del presses[:], sends[:]
+        for label, bad in (("a name outside the plain shape", NUDGE.replace(_NUDGE_ANCHOR, "in this turn's context (from bad name!).", 1)),
+                           ("six names", NUDGE.replace(_NUDGE_ANCHOR, "in this turn's context (from a, b, c, d, e, f).", 1)),
+                           ("a name over 40 characters", nudge_text(["x" * 41]))):
+            del presses[:], sends[:]
+            box["text"] = bad
+            h, out = run_tick()
+            check("NEGATIVE: %s in the sender-naming line is not the loop's own: untouched" % label,
+                  presses == [] and sends == [])
 
         box["text"] = NUDGE
         stuck_after["n"] = 5
