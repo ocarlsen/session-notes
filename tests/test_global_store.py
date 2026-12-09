@@ -314,6 +314,10 @@ def test_boot_budget_and_lock(tmp):
     check("boot_budget: a shared global store the CLAUDE.md chain does not import is a GLOBAL STORE finding",
           rc == 1 and out.count("GLOBAL STORE: Claude's boot set does not import") == 2, out)
     b.run(RB, "global-import", "--file", os.path.join(b.claude, "CLAUDE.md"))
+    # The full setup now includes the home autoMemoryDirectory line, because auto memory is on by default.
+    _rc, sl, _ = b.run(SS, "settings-line", "--scope", "global")
+    w(os.path.join(b.claude, "settings.local.json"), json.dumps(
+        {"autoMemoryDirectory": [ln for ln in sl.splitlines() if "autoMemoryDirectory" in ln][0].split('"')[3]}))
     rc, out, _ = b.run(BB, "check")
     check("boot_budget: after global-import the check is clean", rc == 0 and "GLOBAL STORE" not in out, out)
     w(os.path.join(b.claude, "CLAUDE.md"), r(os.path.join(b.claude, "CLAUDE.md")) + "@%s/MEMORY.md\n" % b.old_claude)
