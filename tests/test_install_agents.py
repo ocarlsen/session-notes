@@ -23,7 +23,6 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FAILS = []
-SKIPPED = False
 
 
 def check(name, ok, detail=""):
@@ -100,8 +99,20 @@ def diff_states(a, b):
     return [k for k in keys if a.get(k) != b.get(k)]
 
 
+def state_floor_problems(st):
+    """What a compared state must contain for an empty-vs-empty or half-vs-half match not to pass. Structural,
+    so it holds on macOS (with LaunchAgent plists) and on Linux (without)."""
+    out = []
+    if "home:.claude/settings.json" not in st:
+        out.append("no Claude settings.json")
+    if "home:.codex/hooks.json" not in st:
+        out.append("no Codex hooks.json")
+    if not any(k.startswith("bin:") and v.startswith("-> ") for k, v in st.items()):
+        out.append("no command link in the bin dir")
+    return out
+
+
 def main():
-    global SKIPPED
     tmp = os.path.realpath(tempfile.mkdtemp(prefix="sn-install-agents-"))
     try:
         repo = os.path.join(tmp, "repo")
@@ -155,8 +166,11 @@ def main():
         check("both install orders exit 0", r1 == [0, 0] and r2 == [0, 0], (r1, r2))
         s_ab, s_ba = ab.state(), ba.state()
         d = diff_states(s_ab, s_ba)
+        floor = state_floor_problems(s_ab) + state_floor_problems(s_ba)
+        check("both order states hold what makes the comparison meaningful (Claude settings, Codex hooks, a command link)",
+              not floor, floor)
         check("Claude then Codex ends with the same files, links, hooks, blocks and jobs as Codex then Claude",
-              not d and len(s_ab) > 50, (d[:6], len(s_ab)))
+              not d, d[:6])
         # each order is a superset of each agent alone, so neither install is cut down by the other
         for label, box in (("claude-first", ab), ("codex-first", ba)):
             st = box.state()
