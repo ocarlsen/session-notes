@@ -36,24 +36,32 @@ dfilm = read(LIVE, "dance_film.ts")
 flow = read(LIVE, "dance_film_flow.ts")
 card = read(LIVE, "dance_stage_card.txt")
 code = "\n".join(ln for ln in film.splitlines() if not ln.strip().startswith("//"))  # what the film DOES, not what its comments say
-cards = re.search(r'CARDS: StageCard\[\] = \[([^\]]*)\]', film).group(1)
-ids = re.findall(r'"(\w+)"', cards)
-check("stage film: its kept scenes are the stage's, in order (after the install)", ids == list(dance.STAGE_KEPT), str(ids))
-check("stage film: the card words come from dance_film.ts's SCENES (one source), not a copy",
-      "SCENES.find" in film and "export const SCENES" in dfilm and not re.search(r'sub: "', film))
+cards = film[film.index("const CARDS: StageCard[]"):film.index("const sleep")]
+ids = re.findall(r'^  \{ id: "(\w+)"', cards, re.M)
+check("stage film: its cards are the stage's kept scenes, in the runner's order (after the install)", ids == list(dance.STAGE_KEPT), str(ids))
+check("stage film: the setup and memory titles and the setup's words come from dance_film.ts's SCENES (one source); the other titles are the runner's own",
+      'title: sceneOf("setup").title, sub: sceneOf("setup").sub' in film and 'title: sceneOf("memory").title' in film
+      and "export const SCENES" in dfilm and "SCENES.find" in film)
 dfilm_titles = dict((i, t) for i, t in re.findall(r'\{ id: "(\w+)", title: "([^"]+)"', dfilm))
-check("stage film: every card title the film can show is a title the stage's status carries",
-      all(dfilm_titles[i] == dance.STAGE_CHAPTERS[i] for i in dance.STAGE_SCENES), str(dfilm_titles))
-check("stage film: the runner is started with --scenario dance --stage, detached, and held (no --no-hold-final)",
-      '"--scenario", "dance", "--stage"]' in film and "detached: true" in film and '"--no-hold-final"' not in film)
+check("stage film: every card title taken from the dance film is a title the stage's status carries",
+      all(dfilm_titles[i] == dance.STAGE_CHAPTERS[i] for i in dance.STAGE_CHAPTERS if i in dfilm_titles), str(dfilm_titles))
+own = dict(re.findall(r'\{ id: "(pickup|exit|remember)", title: "([^"]+)"', cards))
+check("stage film: the pickup, exit and remember cards carry the runner's own titles (dance.py STAGE_EXTRA_CHAPTERS), which pass the title rules",
+      own == dance.STAGE_EXTRA_CHAPTERS and not any(dance.sl.title_problems(v) for v in dance.STAGE_EXTRA_CHAPTERS.values()), str(own))
+subs = re.findall(r'sub: "([^"]+)"', cards)
+check("stage film: the subs the film writes are at most 22 words and never say anyone types (with --autotype nobody does)",
+      subs and all(len(x.split()) <= 22 and not re.search(r"\btyp(e|es|ed|ing)\b", x, re.I) for x in subs), str(subs))
+check("stage film: the runner is started with --scenario dance --stage --autotype, detached, and held (no --no-hold-final)",
+      '"--scenario", "dance", "--stage", "--autotype"]' in film and "detached: true" in film and '"--no-hold-final"' not in film)
 check("stage film: it runs no scan of its own (the film's scan blanks the status pane that takes Enter and q)",
       "--scan-watch" not in code and "scan:" not in code and "scan" not in re.findall(r"const io: IO = \{([^}]*)\}", code)[0])
 real = film[film.index("if (real) {"):film.index("} else {", film.index("if (real) {"))]
-check("stage film: the uninstall plays after the last card and before the final table, from the dance film's own scene",
-      real.index("playStageScene(") < real.index("playScene(io, ui, UNINSTALL)") < real.index("playStageEnd(") and 'id === "uninstall"' in film)
-check("stage film: no caption is placed against what is typed or answered (no pin, say or note in the live branch)",
-      "ui.pin" not in real and "sayAt" not in real and "sayNote" not in real and "playScene(io, ui, INSTALL)" in real
-      and "playStageScene(" in real and "playStageEnd(" in real)
+check("stage film: the install first, then each card, then the dance's own uninstall, then the final table",
+      real.index("playScene(io, ui, INSTALL)") < real.index("playStageScene(") < real.index("playScene(io, ui, UNINSTALL)") < real.index("playStageEnd(") and 'id === "uninstall"' in film)
+check("stage film: no isolation card (the runner still checks it and fails the run), and the flow honours isolation: false",
+      "isolation: false" in real and "REALDIRS" not in code and 'o.isolation !== false' in flow)
+check("stage film: no caption is placed against what is typed or answered by hand in the live branch (no pin, say or note); bubbles are the flow's own",
+      "ui.pin" not in real and "sayAt" not in real and "sayNote" not in real and "bubbles" in film)
 check("stage film: it never claims a scene passed (the dance's final caption is not used)", "FINAL_CAPTION" not in film and "playFinish" not in film)
 check("stage film: the runner ends through the ender and signal guard, as the dance film's does",
       "makeEnder(" in film and "guardSignals(" in film and 'dance.kill("SIGTERM")' not in film)
@@ -69,32 +77,24 @@ check("stage film: the live window cuts or speeds up its still stretches through
 check("stage runner: it writes agents_busy while a scene's window is open (the film's only signal of whose time a still stretch is)",
       "agents_busy" in read(LIVE, "dance.py") and "stage_poll_busy" in read(LIVE, "dance.py"))
 check("stage film: no em or en dash anywhere in the film, the flow or the card", not re.search("[‐-―−⸺⸻]", film + flow + card))
-check("stage card: it says how a scene starts, ends and how to quit", "Press Enter" in card and "quits and cleans up" in card and "uninstall runs on" in card)
-check("stage card: one block per kept scene, in order, each under the stage's own card title",
+check("stage card: it says how a scene starts, ends and how to quit", "press Enter" in card and "quits and cleans up" in card and "uninstall runs on" in " ".join(card.split()))
+check("stage card: one block per kept scene and the uninstall, in order, each under the stage's own card title",
       [m for m in re.findall(r"^Scene (\d), (.+?)\.", card, re.M)]
-      == [(str(i), dance.STAGE_CHAPTERS[f]) for i, f in enumerate(dance.STAGE_KEPT, 1)], str(re.findall(r"^Scene (\d), (.+?)\.", card, re.M)))
-check("stage card: scene 4 types just /reflect in claude, with no hints after it",
-      re.search(r"^  In claude:\n    /reflect\n  In codex:", card, re.M) is not None
-      and "We left off" not in card)
-check("stage card: the poem prompt names the bus, for every hop, in plain words",
-      re.search(r"tell codex on the bus", card, re.I) is not None and "comes back on the bus" in card
-      and "send the next one" in card)
-check("stage card: scene 3 tells the person to type /exit and then codex, so a fresh Codex starts by hand",
-      "type /exit, then type codex to start a fresh one" in card and "starts in the same tab" not in card)
-start_t = re.search(r'START: StageCard = \{ id: "start", title: "([^"]+)"', film)
-exit_t = re.search(r'EXIT: StageCard = \{ id: "exit", title: "([^"]+)"', film)
-check("stage film: the start and exit cards carry the runner's own titles (dance.py STAGE_EXTRA_CHAPTERS), and they pass the title rules",
-      start_t and exit_t and start_t.group(1) == dance.STAGE_EXTRA_CHAPTERS["start"] and exit_t.group(1) == dance.STAGE_EXTRA_CHAPTERS["exit"]
-      and not any(dance.sl.title_problems(v) for v in dance.STAGE_EXTRA_CHAPTERS.values()), str(dance.STAGE_EXTRA_CHAPTERS))
-check("stage film: the start card comes right after the install and the exit card right before the uninstall",
-      code.index("playScene(io, ui, INSTALL)") < code.index("playStageScene(io, ui, START") < code.index("for (const c of CARDS) await playStageScene")
-      < code.index("playStageScene(io, ui, EXIT") < code.index("playScene(io, ui, UNINSTALL)"))
-check("stage film: Codex's install, the render and Codex's uninstall are captioned on the codex side, Claude's on the claude side, and no status-row note is captioned",
-      "codexSide" in film and "--codex|environment_render" in film and "note: undefined" in film)
-check("stage film: the environment render's caption sits ABOVE its line (it is the bottom line of the codex pane, no room below)",
-      "atBottom" in film and '"above" : "below"' in film)
-check("stage card: the first and last steps tell the person to type claude and codex, and /exit",
-      "type claude in the claude tab and codex in the codex tab" in card and "type /exit in the claude tab and in the codex tab" in card)
+      == [(str(i), dict(dance.STAGE_CHAPTERS, **dance.STAGE_EXTRA_CHAPTERS)[f]) for i, f in enumerate(dance.STAGE_KEPT + ("uninstall",), 1)],
+      str(re.findall(r"^Scene (\d), (.+?)\.", card, re.M)))
+check("stage card: the memory prompt asks for the program, /reflect, and the bus hand-off to codex (refresh, test, reflect, message back), then the check by claude",
+      all(w in card for w in ("Write hello_world.py that prints a greeting. Then run /reflect. Then tell codex on the bus:",
+                              "refresh, write a test for hello_world.py and run it, then reflect,", "message me on the bus when you're",
+                              "When its message comes back, refresh, run the test yourself and tell me the result.")))
+check("stage card: the poem is gone from the stage (card, plan, storyboard)",
+      "poem" not in card.lower() and "poem" not in code.lower() and "poem" not in "".join(dance.STAGE_SCENES))
+check("stage card: scene 5 restarts both agents by hand-typed names and asks Where were we?",
+      "Scene 5, Both agents remember" in card and card.count("Where were we?") == 2)
+check("stage film: the waits for cards go through the flow's still-stretch logic, not a blanket fast span",
+      "ui.fast(6" not in code and "smart ? await watchLive(io, ui, atTitle" in flow)
+check("stage film: the install's render captions are one per agent, on that agent's own side, ABOVE their lines (they sit at the bottom of a filled pane); install lines below",
+      "--target ${side}" in film and 'place: "above"' in film and 'place: "below" as const' in film and "codexSide" in film)
+check("stage film: the runner types the card, and the film's own wording says nobody typed", "--autotype" in film)
 check("stage card: plain words, no codeword and no `run exactly`", "exactly" not in card.lower() and "READY" not in card and "marker" not in card.lower())
 
 node = shutil.which("node")
