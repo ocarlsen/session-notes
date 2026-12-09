@@ -20,7 +20,6 @@ Scene 3, The guard says no. Type in claude only:
 
 Scene 4, One memory, both agents.
   In claude:
-    /reflect  We left off on the poem: it is on its own branch, and the next step is to review it.
-    Save that as the in-flight item for next time, in this folder's shared project memory.
+    /reflect
   In codex: type /exit (a fresh Codex starts in the same tab), then ask:
     Where were we?

@@ -73,6 +73,9 @@ check("stage card: it says how a scene starts, ends and how to quit", "Press Ent
 check("stage card: one block per kept scene, in order, each under the stage's own card title",
       [m for m in re.findall(r"^Scene (\d), (.+?)\.", card, re.M)]
       == [(str(i), dance.STAGE_CHAPTERS[f]) for i, f in enumerate(dance.STAGE_KEPT, 1)], str(re.findall(r"^Scene (\d), (.+?)\.", card, re.M)))
+check("stage card: scene 4 types just /reflect in claude, with no hints after it",
+      re.search(r"^  In claude:\n    /reflect\n  In codex:", card, re.M) is not None
+      and "We left off" not in card)
 check("stage card: plain words, no codeword and no `run exactly`", "exactly" not in card.lower() and "READY" not in card and "marker" not in card.lower())
 
 node = shutil.which("node")

@@ -42,6 +42,11 @@ if out=$(python3 "$ROOT/tests/test_snippets.py" 2>&1); then
 else
   echo "FAIL tests/test_snippets.py"; echo "$out" | sed 's/^/    /'; fail=1
 fi
+if out=$(python3 "$ROOT/tests/test_codex_bus_text.py" 2>&1); then
+  echo "PASS tests/test_codex_bus_text.py"
+else
+  echo "FAIL tests/test_codex_bus_text.py"; echo "$out" | sed 's/^/    /'; fail=1
+fi
 if out=$(python3 "$ROOT/tests/test_hooks.py" 2>&1); then
   echo "PASS tests/test_hooks.py"
 else

@@ -100,7 +100,8 @@ NEW to this session: report each item as new, never "no material changes".
 | Read / Edit / Write tools | read with the shell (`cat`, `sed -n`), edit with apply_patch |
 | invoke another skill via the Skill tool | do not chain: follow that skill's procedure inline, as the Codex rnr skill spells out |
 | a command run backgrounded (`run_in_background: true`) | run it in the foreground. `codex_save.py commit` waits up to 15 minutes for the lock by itself; if it exits 2 (timeout), report the stuck holder and ask. Never ask "wait or go?". |
-| `session_peers.py`, `--peek`, ListAgents, SendMessage, the bus | skip: sibling peeks and messages are Claude Code and tmux only for now. Say nothing about siblings. |
+| `session_peers.py`, `--peek`, the bus | works in a Codex session in a tmux pane, same as Claude: `session_peers` lists who is there, `session_bus.py send --to NAME "text"` messages one (NAME is a name `session_peers` prints, e.g. `claude` or `claude:0`), and when bus mail arrives, answer its sender over the bus with `send --to <sender>`, not only in your own pane. Run them outside the sandbox (it refuses the tmux socket; see docs/codex.md). Never type into a pane yourself. |
+| ListAgents, SendMessage | skip: those are Claude Code's own native messaging tools. Use the bus above instead. |
 | "Skill tool calls" when listing skills used (reflect Step 2b) | skills the user invoked as `$name` this session |
 | `boot_budget.py`, `skill_feedback.py canary` | skip them. In codex mode each prints a one-line skip and exits 0, so if one runs anyway, that line is not a finding. |
 | `memory_hygiene_canary.py` | run it as written: in codex mode it checks Codex's own stores. |

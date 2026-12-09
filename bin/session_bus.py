@@ -254,6 +254,44 @@ def live_sessions():
     return sessions
 
 
+def resolve_target(to, alive):
+    """The live tmux SESSION NAME a `--to` value addresses, or None. A bare session name is
+    itself. `session:window` / `session:window.pane` must name a LIVE session EXACTLY (tmux
+    alone would prefix-match, glob-match, or default an empty session to the latest one, and the
+    mail would land in a different agent's mailbox); the rest is checked through tmux with an
+    exact `=session:rest` target. A pane id (`%N`) is exact already. Mail is keyed by session
+    name (+ created) alone, so `codex:0` and `codex` are the same mailbox."""
+    if to in alive:
+        return to
+    if to.startswith("-") or "\n" in to:
+        return None
+    if to.startswith("%"):
+        try:
+            out = subprocess.run(["tmux", "display-message", "-p", "-t", to, "#{session_name}"],
+                                 capture_output=True, text=True, timeout=5)
+        except Exception:
+            return None
+        name = out.stdout.strip() if out.returncode == 0 else ""
+        return name if name in alive else None
+    if ":" not in to:
+        return None
+    sess, _, rest = to.partition(":")
+    if not sess or sess not in alive:
+        return None
+    win, _, pane = rest.partition(".")
+    # list-panes of an exact `=session:window` fails for a window that does not exist
+    try:
+        out = subprocess.run(["tmux", "list-panes", "-t", "=%s:%s" % (sess, win), "-F", "#{pane_index}"],
+                             capture_output=True, text=True, timeout=5)
+    except Exception:
+        return None
+    if out.returncode != 0 or not out.stdout.strip():
+        return None
+    if pane and pane not in out.stdout.split():
+        return None
+    return sess
+
+
 def state_key(name, created):
     """Filesystem key for per-session state. Includes `created`, so a recycled
     name can never inherit a dead session's seen-set, heartbeat or primer flag.
@@ -628,12 +666,15 @@ def cmd_send(args):
     to = BROADCAST if args.all else str(args.to)
     to_created = None
     if to != BROADCAST:
-        if to not in alive:
+        resolved = resolve_target(to, alive)
+        if resolved is None:
             # Fail loudly. A message dropped into a dead session's mailbox looks
             # sent and is never read, which is worse than not sending.
             print(f"session_bus: no live tmux session named '{to}'. "
-                  f"Live: {', '.join(sorted(alive)) or '(none)'}", file=sys.stderr)
+                  f"Live: {', '.join(sorted(alive)) or '(none)'} "
+                  "(a session:window or %pane-id of a live session also works)", file=sys.stderr)
             return 3
+        to = resolved
         to_created = alive.get(to)
         for err in delivery_errors(to):
             print(f"session_bus: WARNING, session {to} has a RECORDED DELIVERY "
@@ -1149,6 +1190,78 @@ def selftest():
         finally:
             g.update(saved_fns)
             g["_STATE"] = saved_st
+        # --- send --to takes any tmux target: session, session:window, session:window.pane, %pane
+        # (the names session_peers prints). One mailbox per SESSION, however it is addressed.
+        # Real tmux, on a throwaway server: TMUX_TMPDIR points the default socket into tmp and
+        # TMUX is dropped so a run inside tmux cannot reach the user's server.
+        if shutil.which("tmux"):
+            tdir = tempfile.mkdtemp(prefix="bustmux_", dir="/tmp")
+            saved_env = {k: os.environ.get(k) for k in ("TMUX", "TMUX_TMPDIR", "TMUX_PANE")}
+            os.environ.pop("TMUX", None)
+            os.environ.pop("TMUX_PANE", None)
+            os.environ["TMUX_TMPDIR"] = tdir
+            try:
+                for nm in ("tgtA", "tgtB"):
+                    subprocess.run(["tmux", "new-session", "-d", "-s", nm, "-x", "80", "-y", "24", "sleep 60"],
+                                   capture_output=True, timeout=10)
+                alive_t = live_sessions()
+                pid = subprocess.run(["tmux", "display-message", "-p", "-t", "tgtA:0", "#{pane_id}"],
+                                     capture_output=True, text=True, timeout=5).stdout.strip()
+                if "tgtA" in alive_t and pid.startswith("%"):
+                    for form in ("tgtA", "tgtA:0", "tgtA:0.0", pid):
+                        check("resolve_target(%r) is the session tgtA" % form,
+                              resolve_target(form, alive_t) == "tgtA")
+                    check("resolve_target: an unknown session:window is None",
+                          resolve_target("nope:0", alive_t) is None)
+                    check("resolve_target: a bare non-session word is None, never a prefix match",
+                          resolve_target("tgt", alive_t) is None)
+                    # F1: the session part must be a live session EXACTLY: no prefix, glob or empty match
+                    for form in ("tgt:0", ":0", ":", "t*A:0", "tgtA*:0", "tgtAx:0", "tgtA:9", "tgtA:nowin.2", "tgtA:0.7"):
+                        check("resolve_target(%r) is None (exact session, existing window)" % form,
+                              resolve_target(form, alive_t) is None)
+                    check("resolve_target: an unknown pane id is None",
+                          resolve_target("%9999", alive_t) is None)
+                    check("resolve_target: a leading hyphen is never handed to tmux",
+                          resolve_target("-t:0", alive_t) is None)
+                    g = globals()
+                    saved_fns = {k: g[k] for k in ("session_info", "delivery_errors")}
+                    saved_st = g["_STATE"]
+                    g["session_info"] = lambda env=None: ("sender", 1)
+                    g["delivery_errors"] = lambda n, panes=None: []
+                    g["_STATE"] = os.path.join(tmp, "send-state-t")
+                    try:
+                        for form in ("tgtA", "tgtA:0", pid):
+                            ns = argparse.Namespace(all=False, to=form, broadcast_confirm=False,
+                                                    staged=False, text=["form-" + form.strip("%")])
+                            with contextlib.redirect_stdout(io.StringIO()):
+                                rc = cmd_send(ns)
+                            got = [m for m in _read(bus) if m.get("body") == "form-" + form.strip("%")]
+                            check("send --to %r lands in the mailbox of session tgtA" % form,
+                                  rc == 0 and len(got) == 1 and got[0]["to"] == "tgtA"
+                                  and got[0]["to_created"] == alive_t["tgtA"])
+                        ns = argparse.Namespace(all=False, to="ghost:0", broadcast_confirm=False,
+                                                staged=False, text=["ghost"])
+                        err = io.StringIO()
+                        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                            rc = cmd_send(ns)
+                        check("send --to an unresolvable target fails (rc 3) and lists the live names",
+                              rc == 3 and "tgtA" in err.getvalue() and "tgtB" in err.getvalue()
+                              and not [m for m in _read(bus) if m.get("body") == "ghost"])
+                    finally:
+                        g.update(saved_fns)
+                        g["_STATE"] = saved_st
+                else:
+                    print("  skip send --to tmux targets: throwaway tmux server did not start here")
+            finally:
+                subprocess.run(["tmux", "kill-server"], capture_output=True, timeout=10)
+                for k, v in saved_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+                shutil.rmtree(tdir, ignore_errors=True)
+        else:
+            print("  skip send --to tmux targets: no tmux on PATH")
         check("parked: staged + zero offers", parked([{"staged": True, "_offers": 0}]))
         check("parked: staged with an offer is released",
               not parked([{"staged": True, "_offers": 1}]))

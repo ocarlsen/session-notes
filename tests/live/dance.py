@@ -493,6 +493,7 @@ class Dance(sl.Live):
         self.stage_polling = False    # a stage scene is open (its title wait and its window): the busy reading is kept fresh
         self.stage_busy_at = 0.0      # when the agents were last looked at (STAGE_BUSY_EVERY)
         self.stage_busy_said = False  # an unreadable bus is said once in the run log, then the poll goes on
+        self.stage_shown = None       # {"claude"/"codex": True/False/None} from the last stage_busy look
         self.stage_bus_dirs = None    # (bus.jsonl, seen dir) of the sandbox, resolved on first use
         self.stage_created = {}       # session name -> #{session_created}: the bus pins mail to it
         self.proj = os.path.join(self.root, "proj")
@@ -949,6 +950,7 @@ class Dance(sl.Live):
         and nothing is coming (the viewer's time); None when that cannot be told (a blank, dead, booting or shell screen,
         or an unreadable screen or bus), which the film treats as the agents' time and never cuts."""
         shown = [self.stage_screen_busy(n) for n in (self.CLAUDE_PANE, self.CODEX_PANE)]
+        self.stage_shown = dict(zip(("claude", "codex"), shown))  # stage_poll_busy mirrors it into the status states
         if any(v is True for v in shown):
             return True
         if any(v is None for v in shown):
@@ -968,7 +970,15 @@ class Dance(sl.Live):
         if not force and now - self.stage_busy_at < STAGE_BUSY_EVERY:
             return
         self.stage_busy_at = now
+        self.stage_shown = None
         busy = self.stage_busy()
+        # In a stage scene the status states follow what each agent's screen shows: begin_step marks both "working"
+        # for the whole window, and an agent that finished and sits at its prompt would read "working" until the scene
+        # ended (12/08: a watcher keyed on it waited forever). An input box, no interrupt hint: idle; the hint: working;
+        # anything unreadable leaves the state as it was. Non-stage scoring never comes through here.
+        for c, v in (self.stage_shown or {}).items():
+            if v is not None:
+                self.state[c] = "working" if v else "idle"
         # every look is stamped, changed or not: a reading the runner stopped refreshing (paused, stalled) goes stale
         # in the film's eyes and is never cut on
         self.write_status(agents_busy=busy, agents_busy_at=now)
@@ -3138,6 +3148,37 @@ def stage_offline_checks(check, ns):
         shown["claude"] = "claude idle\n\u276f "
         shown["codex"] = "codex idle\n\u203a " + "\n" * 0
         check("agents_busy: NEGATIVE control, an input box in the last eight lines is idle", d.stage_busy() is False)
+        # E: the status states follow the screens in a stage scene (begin_step leaves both "working")
+        d.state = {"claude": "working", "codex": "working"}
+        shown["claude"] = "claude idle\n\u276f "
+        shown["codex"] = "* Thinking (4s \u00b7 esc to interrupt)\n\u203a "
+        d.stage_poll_busy(force=True)
+        check("stage state: an agent at its prompt reads idle in the status file, a running one stays working",
+              d.status_log[-1]["claude"] == "idle" and d.status_log[-1]["codex"] == "working", str(d.status_log[-1]))
+        shown["codex"] = "codex idle\n\u203a "
+        d.stage_poll_busy(force=True)
+        check("stage state: both agents back at their prompts read idle",
+              d.status_log[-1]["claude"] == "idle" and d.status_log[-1]["codex"] == "idle")
+        shown["claude"] = "* Thinking (4s \u00b7 esc to interrupt)\n\u276f "
+        d.stage_poll_busy(force=True)
+        check("stage state: NEGATIVE control, an agent that starts a turn again reads working",
+              d.status_log[-1]["claude"] == "working" and d.status_log[-1]["codex"] == "idle")
+        shown["claude"] = ""
+        d.stage_poll_busy(force=True)
+        check("stage state: an unreadable screen leaves the state as it was, never invents one",
+              d.status_log[-1]["claude"] == "working")
+        shown["claude"] = "claude idle\n\u276f "
+        # N2: the scene's result goes over an idle state too (the agents sit at their prompts when Enter ends it)
+        d.stage, d.watch, d.pace = True, True, 0
+        d.state = {"claude": "idle", "codex": "idle"}
+        d.end_step("DONE", quick=True)
+        check("stage state: a scene ending with both agents idle reads done, not idle",
+              d.status_log[-1]["claude"] == "done" and d.status_log[-1]["codex"] == "done", str(d.status_log[-1]))
+        d.stage = False
+        d.state = {"claude": "idle", "codex": "idle"}
+        d.end_step("DONE", quick=False)
+        check("stage state: NEGATIVE control, outside a stage an idle state is left as it was",
+              d.status_log[-1]["claude"] == "idle", str(d.status_log[-1]))
         shown["codex"] = "\u203a old line from a long reply\n" + "\n".join("reply line %d" % i for i in range(12))
         check("agents_busy: a prompt glyph higher than the last eight lines is not an input box (None)", d.stage_busy() is None)
     finally:
