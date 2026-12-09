@@ -54,6 +54,15 @@ notes = re.findall(r"match: /([^/]+)/", src)
 check("film: the three note matches are found", len(notes) == 3, str(notes))
 check("film: dance.py still writes each status note the film waits for",
       all(n in dance_src for n in notes), str([n for n in notes if n not in dance_src]))
+# Every install/uninstall caption anchor must match the `$ ` line the dance prints for its command
+# (scene 0 and scene 9 print "$ " + the argv): a flag change in dance.py that the film misses fails here, offline.
+import types  # noqa: E402
+_stub = types.SimpleNamespace(bin="/sandbox/bin")
+_lines = ["$ " + " ".join(a) for _l, a in dance.Dance.install_commands(_stub) + dance.Dance.uninstall_commands(_stub)]
+_anchors = re.findall(r"at: /(\\\$ sh install\\\.sh[^/]*)/", src)
+_unmatched = [a for a in _anchors if not any(re.search(a.replace("\\/", "/"), ln) for ln in _lines)]
+check("film: the four install and uninstall caption anchors each match a command line the dance prints",
+      len(_anchors) == 4 and not _unmatched, str((_anchors, _unmatched, _lines)))
 check("film: no sound (a film with sound cannot take the fast spans)", "sound: false" in src)
 check("film: the film never kills the dance's tmux server (its agents socket is not sn-watch)",
       "agentSocket" not in src and 'tmux -L sn-watch attach -r' in src)

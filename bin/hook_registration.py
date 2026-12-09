@@ -251,7 +251,7 @@ def selftest():
               check_kind("claude", cfg_c) == [])
         write_claude(drop="time_sense.py")
         write_claude(drop="em_dash_guard.py")
-        check("claude: an --all-only hook missing -> no finding", check_kind("claude", cfg_c) == [])
+        check("claude: an optional hook missing -> no finding", check_kind("claude", cfg_c) == [])
         write_claude(drop="launch_warning.py")
         check("claude: launch_warning missing -> finding",
               [l.split(": ")[0] for l in check_kind("claude", cfg_c)] == ["HOOK claude SessionStart launch_warning.py"])

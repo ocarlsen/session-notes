@@ -1,6 +1,6 @@
 # session-notes: the full toolkit
 
-The README covers the default install: three skills and four commands (`handoff_session`, `session_peers`, `bcast` and `wt`). This page is everything else in the repo, and the reference for the default pieces too. `sh install.sh --claude` (or `--codex`) links all of it.
+The README covers the install and the pieces most people use first: the skills, `handoff_session`, `session_peers`, `bcast` and `wt`. This page is the reference for everything in the repo, including the pieces the README leaves out. `sh install.sh --claude` (or `--codex`) links all of it.
 
 ## The mental model
 
@@ -1042,7 +1042,7 @@ their output (10 s for the replay), whatever `--pace` says. The scenes, in order
 7. One memory, both agents: in a scratch scope that opted into the shared store, Claude saves an in-flight item and a new Codex session answers "where were we" with it; then Codex saves one and a new Claude session answers with it. Each passes only when the marker sits in the shared store and in neither agent's private store and the reader's own reply quotes it. `bin/nightly_check.py` then reports both agents clean.
 8. The whole story, replayed: the bus log as a timeline.
 9. One command per agent takes it all back: both sessions end and their processes must exit, the memory stores and the state home
-   are hashed, then a visible pane runs `sh install.sh --uninstall --claude --yes --bin-dir <sandbox bin>` and
+   are hashed, then a visible pane runs `sh install.sh --uninstall --all --yes --bin-dir <sandbox bin>` and
    `sh install.sh --uninstall --codex --yes --bin-dir <sandbox bin>` (one per agent, in the installs' order; the
    shared links and jobs go with the second). The scene passes only when both exit codes are 0, every link the installs made is gone, no hook entry of the checkout is left in `hooks.json`, the launcher
    and the marked blocks and `@import` lines are gone, the memory stores (scene 7's shared store included) and the state home hash byte for byte as
