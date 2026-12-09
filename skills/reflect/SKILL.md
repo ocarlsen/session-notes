@@ -111,9 +111,10 @@ wires them in a marked block). With `[global] shared = true` it is ONE store at
 folder; `paths.global_store` already names it, and every reflect takes its `.reflect.lock`
 (`reflect_lock.py` adds it to the lock list). Default new memories there
 regardless of cwd. Write to a scope store only when a memory is genuinely scope-local (detail
-about one project must NOT load in other projects' sessions). A scope store loads only if that
-folder's `CLAUDE.md` `@import`s it; if the import is missing, add it, or the store is a silent
-orphan nothing ever reads.
+about one project must NOT load in other projects' sessions). With auto memory on (the
+default) a scope's `MEMORY.md` loads natively and needs no `@import`; with it off, the scope's
+`CLAUDE.md` must `@import` it, or the store is a silent orphan nothing ever reads.
+`boot_budget.py report` shows which.
 
 ---
 

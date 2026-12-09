@@ -51,7 +51,9 @@ reads its own store again with no rerun. (2) For Claude, run
 `@import` block in CLAUDE.md to point at the per-agent (old) global store, or removes the block if
 CLAUDE.md already imports those files itself. (3) If you set `autoMemoryDirectory` for your home folder
 (`shared_store.py settings-line --scope global`), remove that line from
-`<home>/.claude/settings.local.json`. The old stores were copied, never moved, so they are still there;
+`<home>/.claude/settings.local.json`. (Keep that line while you use the shared store: with it, a session in your
+home folder loads the shared index once; without it Claude also reads the old home store natively. Remove it only
+when you turn the shared store off.) The old stores were copied, never moved, so they are still there;
 anything written to the shared store since is not copied back.
 
 In codex mode a resolved store under `paths.claude_home` is a config error, not

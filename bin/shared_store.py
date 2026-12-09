@@ -1772,7 +1772,8 @@ def cmd_global_plan(args):
         print("  - REMOVE `%s` from your CLAUDE.md by hand: it loads the OLD store beside the shared one "
               "(rules_block.py global-import adds the shared lines in a marked block)." % line)
     print("  - sessions started in your home folder: also set autoMemoryDirectory to the shared store in "
-          "%s (shared_store.py settings-line --scope global)." % os.path.join(scope["root"], ".claude", "settings.local.json"))
+          "%s (shared_store.py settings-line --scope global); otherwise Claude also reads the old home store natively."
+          % os.path.join(scope["root"], ".claude", "settings.local.json"))
     print("plan only: nothing was written." if not problems else "RED: fix the PROBLEM lines first.")
     return 1 if problems else 0
 
