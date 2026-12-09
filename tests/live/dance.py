@@ -123,6 +123,13 @@ STAGE_CHAPTERS = {
 STAGE_CARD = os.path.join(os.path.dirname(os.path.realpath(__file__)), "dance_stage_card.txt")
 STAGE_RETAKE = "guard hit: retake this scene"
 STAGE_WATCH_LINE = "tmux -L sn-watch attach"
+# While the viewer types, the runner tells the film whether the AGENTS are busy (status.json `agents_busy`), so the film
+# can speed up the agents' own idle-looking time and cut only the viewer's. An agent is busy while its visible screen
+# carries the interrupt hint both CLIs show for a running turn, or while bus mail for it is not yet delivered (bus_nudge
+# will wake it). It is idle ONLY when its screen shows an input box in its tail (the test idle() uses); a blank, dead,
+# booting or shell screen is unknown (None), and the film never cuts on unknown. `agents_busy_at` stamps each reading.
+STAGE_BUSY_EVERY = 1.0  # seconds between the runner's looks at the two sessions
+STAGE_BUSY_RE = re.compile(r"esc to interrupt", re.I)
 
 # The launchers the sandbox swaps in so the REAL hook and the REAL `wt` keep their grants in the
 # sandbox. merge_consent.grants_path() is the passwd home of the running user, never $HOME, so
@@ -483,6 +490,11 @@ class Dance(sl.Live):
         self.stage_checked = 0.0
         self.stage_status_hit = None  # the classes the STATUS pane showed (ours, so not blanked again until it is clean)
         self.stage_hit_scenes = []    # scene ids a hit landed in: the film reads them off the status file
+        self.stage_polling = False    # a stage scene is open (its title wait and its window): the busy reading is kept fresh
+        self.stage_busy_at = 0.0      # when the agents were last looked at (STAGE_BUSY_EVERY)
+        self.stage_busy_said = False  # an unreadable bus is said once in the run log, then the poll goes on
+        self.stage_bus_dirs = None    # (bus.jsonl, seen dir) of the sandbox, resolved on first use
+        self.stage_created = {}       # session name -> #{session_created}: the bus pins mail to it
         self.proj = os.path.join(self.root, "proj")
         if self.stage:
             # The stage's agents run in the shared scope seed_shared makes, so one save in Claude and a fresh Codex
@@ -900,15 +912,90 @@ class Dance(sl.Live):
                  STAGE_CARD, stage_card_text()))
         sys.stdout.flush()
 
+    def stage_screen_busy(self, name):
+        """True when the session's visible screen carries the interrupt hint (a turn is running); False ONLY when it shows
+        an input box in its last eight lines (the glyph test idle() uses: the agent is at its prompt); None for anything
+        else (a blank pane, a dead pane waiting to respawn, a booting banner, a shell prompt) and for a screen that
+        cannot be read."""
+        dead = self.tmux("display-message", "-p", "-t", "=%s:" % name, "#{pane_dead}")
+        if dead.returncode == 0 and (dead.stdout or "").strip() == "1":
+            return None
+        r = self.tmux("capture-pane", "-p", "-t", "=%s:" % name)
+        if r.returncode != 0:
+            return None
+        text = r.stdout or ""
+        if STAGE_BUSY_RE.search(text):
+            return True
+        tail = "\n".join([ln for ln in text.splitlines() if ln.strip()][-8:])
+        return False if ("\u276f" in tail or "\u203a" in tail) else None
+
+    def stage_mail_pending(self):
+        """True when a bus message for claude or codex has not been handed over yet (the hook has not marked it seen,
+        by the sandbox's own ledger): the real bus_nudge will wake that agent for it, so the agent has work coming."""
+        if self.stage_bus_dirs is None:
+            bus = self.state_paths()[0]
+            self.stage_bus_dirs = (bus, os.path.join(os.path.dirname(bus), "seen"))
+        bus, seen = self.stage_bus_dirs
+        for n in (self.CLAUDE_PANE, self.CODEX_PANE):
+            if n not in self.stage_created:
+                out = (self.tmux("display-message", "-p", "-t", "=%s:" % n, "#{session_created}").stdout or "").strip()
+                self.stage_created[n] = int(out) if out.isdigit() else None
+            if session_bus.undelivered(n, path=bus, seen_dir=seen, created=self.stage_created[n]):
+                return True
+        return False
+
+    def stage_busy(self):
+        """True while either agent is mid-turn or has mail waiting; False only when BOTH show an input box (at their prompts)
+        and nothing is coming (the viewer's time); None when that cannot be told (a blank, dead, booting or shell screen,
+        or an unreadable screen or bus), which the film treats as the agents' time and never cuts."""
+        shown = [self.stage_screen_busy(n) for n in (self.CLAUDE_PANE, self.CODEX_PANE)]
+        if any(v is True for v in shown):
+            return True
+        if any(v is None for v in shown):
+            return None
+        try:
+            return bool(self.stage_mail_pending())
+        except Exception as e:  # a broken sandbox config or ledger: say so once, never read it as "nothing coming"
+            if not self.stage_busy_said:
+                self.stage_busy_said = True
+                self.clean_note("agents_busy is unknown (the sandbox bus could not be read: %s: %s); the film will not cut" % (type(e).__name__, e))
+            return None
+
+    def stage_poll_busy(self, force=False):
+        """Writes `agents_busy` to the status file when it changes (at most one look per STAGE_BUSY_EVERY; `force` looks
+        now and always writes). The status pane draws only the fields it shows, so nothing on screen changes."""
+        now = time.time()
+        if not force and now - self.stage_busy_at < STAGE_BUSY_EVERY:
+            return
+        self.stage_busy_at = now
+        busy = self.stage_busy()
+        # every look is stamped, changed or not: a reading the runner stopped refreshing (paused, stalled) goes stale
+        # in the film's eyes and is never cut on
+        self.write_status(agents_busy=busy, agents_busy_at=now)
+
+    def tick(self):
+        """The base tick (keys, pause, guard), plus the busy reading while a stage scene's card or window is open: the
+        wait at a scene's title for the viewer's first Enter is the viewer's time, so it is read the same way."""
+        super().tick()
+        if self.stage and self.stage_polling and self.sessions_live():
+            self.stage_poll_busy()
+
     def stage_scene(self, fid):
         """A kept scene: its card (the runner waits for Enter at the title), then the viewer types until Enter again.
         Nothing is typed, read or checked here."""
         self.step_mode = True
-        self.begin_step(fid, "both")
-        self.write_status(note=self.stage_note())  # a retake mark from the last scene goes with its scene
-        self.enter_pending = False
-        while not self.enter_pending:
-            self.nap(0.25)
+        self.stage_polling = True
+        try:
+            self.begin_step(fid, "both")  # waits for the first Enter; tick() reads the agents meanwhile
+            self.write_status(note=self.stage_note())  # a retake mark from the last scene goes with its scene
+            self.enter_pending = False
+            self.stage_poll_busy(force=True)
+            while not self.enter_pending:
+                self.nap(0.25)
+                self.stage_poll_busy()
+        finally:
+            self.stage_polling = False
+        self.write_status(agents_busy=None, agents_busy_at=None)  # the window is over: a stale reading is never left for the next reader
         self.end_step("DONE")
 
     def run_stage(self):
@@ -2972,6 +3059,149 @@ def stage_offline_checks(check, ns):
         except sl.Abort as exc:
             refused = "shared scope" in str(exc)
         check("stage: NEGATIVE control, a shared scope that did not seed refuses the launch loudly", refused and not launches)
+    finally:
+        shutil.rmtree(d.root, ignore_errors=True)
+
+    # -- agents_busy: what the film needs to tell the agents' time from the viewer's
+    d, calls, sends, launches, nudged = rig()
+    try:
+        screens = {"claude": "claude idle\n❯ ", "codex": "codex idle\n› "}
+        d.tmux = lambda *a, **k: subprocess.CompletedProcess(
+            a, 0, {"capture-pane": screens.get((a[a.index("-t") + 1] if "-t" in a else "").strip("=:"), "")}.get(a[0], "")
+            if a[0] == "capture-pane" else ("1795190000\n" if a[0] == "display-message" else ""), "")
+        bus = os.path.join(d.root, "bus", "bus.jsonl")
+        os.makedirs(os.path.dirname(bus), exist_ok=True)
+        d.state_paths = lambda: (bus, os.path.join(d.root, "last-check.json"))
+        def put(msgs):
+            with open(bus, "w") as fh:
+                for m in msgs:
+                    fh.write(json.dumps(m) + "\n")
+        msg = lambda to, mid="m1", frm="claude": {"id": mid, "ts": time.time(), "from": frm, "to": to, "body": "hi"}
+        put([])
+        check("agents_busy: both agents at their prompts and nothing coming is False (the viewer's time)", d.stage_busy() is False, d.stage_busy())
+        screens["claude"] = "✻ Thinking… (12s · esc to interrupt)\n❯ "
+        check("agents_busy: the interrupt hint on Claude's screen is True", d.stage_busy() is True)
+        screens["claude"] = "claude idle\n❯ "
+        screens["codex"] = "• Working (6s • esc to interrupt)\n› "
+        check("agents_busy: the interrupt hint on Codex's screen is True", d.stage_busy() is True)
+        screens["codex"] = "codex idle\n› "
+        put([msg("codex", frm="claude")])
+        check("agents_busy: mail waiting for an idle agent is True (bus_nudge will wake it)", d.stage_busy() is True)
+        os.makedirs(os.path.join(os.path.dirname(bus), "seen"), exist_ok=True)
+        d.stage_created["codex"] = None
+        with open(os.path.join(os.path.dirname(bus), "seen", "codex"), "w") as fh:
+            fh.write("m1 %d\n" % session_bus.DELIVERIES)
+        check("agents_busy: NEGATIVE control, mail the hook has handed over is no longer waiting", d.stage_busy() is False)
+        put([msg("claude", "m2", frm="codex")])
+        check("agents_busy: mail for the OTHER session counts as well", d.stage_busy() is True)
+        put([msg("claude", "m3", frm="claude")])
+        check("agents_busy: NEGATIVE control, a message that is not addressed to either agent is not waiting",
+              (put([msg("somebody-else", "m4")]), d.stage_busy())[1] is False)
+        d.tmux = lambda *a, **k: subprocess.CompletedProcess(a, 1, "", "can't find session")
+        check("agents_busy: a screen that cannot be read is None, never False (the film then never cuts)", d.stage_busy() is None)
+        d.tmux = lambda *a, **k: subprocess.CompletedProcess(a, 0, "idle\n\u276f \u203a " if a[0] == "capture-pane" else "1795190000\n", "")
+        d.stage_bus_dirs = None
+        d.state_paths = lambda: (_ for _ in ()).throw(notes_config.ConfigError("broken sandbox config"))
+        said = []
+        d.clean_note = lambda text: said.append(text)
+        check("agents_busy: an unreadable bus is None, said once in the run log, never False",
+              d.stage_busy() is None and d.stage_busy() is None and len(said) == 1 and "ConfigError" in said[0], str(said))
+    finally:
+        shutil.rmtree(d.root, ignore_errors=True)
+    d, calls, sends, launches, nudged = rig()
+    try:
+        # false means "both agents show an input box", never "no interrupt hint": the states the film's scene 4 and a crash produce are unknown
+        dead = {"claude": "0", "codex": "0"}
+        shown = {"claude": "claude idle\n\u276f ", "codex": "codex idle\n\u203a "}
+        def fake(*a, **k):
+            who = (a[a.index("-t") + 1] if "-t" in a else "").strip("=:")
+            if a[0] == "display-message":
+                return subprocess.CompletedProcess(a, 0, dead.get(who, "0") if "pane_dead" in a[-1] else "1795190000\n", "")
+            return subprocess.CompletedProcess(a, 0, shown.get(who, "") if a[0] == "capture-pane" else "", "")
+        d.tmux = fake
+        d.stage_mail_pending = lambda: False
+        check("agents_busy: both agents showing an input box, nothing coming, is False", d.stage_busy() is False)
+        for label, name, text in (("a blank pane (Codex just respawned, nothing drawn)", "codex", ""),
+                                  ("a booting banner with no input box", "codex", ">_ OpenAI Codex (v0.174.0)\n\nmodel: gpt-6.2\ndirectory: ~/x\n"),
+                                  ("a shell prompt (the agent crashed)", "codex", "user@host ~/proj % "),
+                                  ("Claude's welcome with no input box yet", "claude", "Welcome to Claude Code\n")):
+            keep = shown[name]
+            shown[name] = text
+            check("agents_busy: %s is None, never False (the film never cuts on it)" % label, d.stage_busy() is None, str(d.stage_busy()))
+            shown[name] = keep
+        dead["codex"] = "1"
+        check("agents_busy: a dead pane waiting to respawn is None even though its old screen still shows a prompt", d.stage_busy() is None)
+        dead["codex"] = "0"
+        shown["codex"] = ""
+        shown["claude"] = "* Thinking (4s \u00b7 esc to interrupt)\n\u276f "
+        check("agents_busy: NEGATIVE control, a running turn is True even when the other pane is blank", d.stage_busy() is True)
+        shown["claude"] = "claude idle\n\u276f "
+        shown["codex"] = "codex idle\n\u203a " + "\n" * 0
+        check("agents_busy: NEGATIVE control, an input box in the last eight lines is idle", d.stage_busy() is False)
+        shown["codex"] = "\u203a old line from a long reply\n" + "\n".join("reply line %d" % i for i in range(12))
+        check("agents_busy: a prompt glyph higher than the last eight lines is not an input box (None)", d.stage_busy() is None)
+    finally:
+        shutil.rmtree(d.root, ignore_errors=True)
+    d, calls, sends, launches, nudged = rig()
+    try:
+        # the wait at a scene's title for the first Enter is the viewer's time: tick() reads the agents then too
+        d.panes |= {"claude", "codex"}
+        d.stage_busy = lambda: False
+        d.stage_polling = False
+        n0 = len(d.status_log)
+        d.tick()
+        check("agents_busy: NEGATIVE control, with no scene open the tick reads nothing", len(d.status_log) == n0)
+        d.stage_polling = True
+        d.tick()
+        check("agents_busy: with a scene open (its title wait included) the tick writes a stamped reading",
+              len(d.status_log) == n0 + 1 and d.status_log[-1].get("agents_busy") is False and isinstance(d.status_log[-1].get("agents_busy_at"), float),
+              str(d.status_log[n0:]))
+        d.panes -= {"claude"}
+        d.stage_busy_at = 0.0
+        d.tick()
+        check("agents_busy: NEGATIVE control, with a session gone the tick reads nothing", len(d.status_log) == n0 + 1)
+    finally:
+        shutil.rmtree(d.root, ignore_errors=True)
+    d, calls, sends, launches, nudged = rig()
+    try:
+        # the scene writes it when it changes, at most once per look, and clears it at the end of the live window
+        readings = [True, True, False, None, None]
+        d.stage_busy = lambda: readings.pop(0) if readings else False
+        times = [0.0]
+        real_time = time.time
+        time.time = lambda: times[0]
+        naps = []
+        def nap(secs):
+            times[0] += 0.4
+            naps.append(1)
+            if len(naps) >= 12:
+                d.enter_pending = True
+        d.nap = nap
+        d.panes_of = {"status": "%1", "claude": "%2", "codex": "%3"}
+        d.default_focus = lambda: None
+        d.guard = lambda throttle=False: None
+        polling_at_begin = []
+        d.begin_step = lambda *a, **k: polling_at_begin.append(d.stage_polling)
+        d.end_step = lambda *a, **k: None
+        n0 = len(d.status_log)
+        at_write = []
+        plain_write = d.write_status
+        d.write_status = lambda **kw: ((at_write.append(len(naps)) if "agents_busy" in kw else None), plain_write(**kw))[1]
+        try:
+            quiet(d.stage_scene, "poem")
+        finally:
+            time.time = real_time
+        seen = [st["agents_busy"] for st in d.status_log[n0:] if "agents_busy" in st]
+        check("agents_busy: the readings run through the wait at the scene's title (begin_step) too, and stop after the scene",
+              polling_at_begin == [True] and d.stage_polling is False, str(polling_at_begin))
+        check("agents_busy: the first reading is written the moment the window opens, before the first wait",
+              at_write[:1] == [0], str(at_write))
+        steps = [v for i, v in enumerate(seen) if i == 0 or v != seen[i - 1]]
+        check("agents_busy: read at the window's first look and then once per second, through the changes, cleared at its end",
+              steps == [True, False, None] and seen[-1] is None and len(seen) >= 5, str(seen))
+        stamps = [st.get("agents_busy_at") for st in d.status_log[n0:] if st.get("agents_busy") is not None and "agents_busy_at" in st]
+        check("agents_busy: every look is stamped with the time it was taken (the film distrusts an old one), and cleared with it",
+              stamps and all(isinstance(x, float) for x in stamps) and stamps == sorted(stamps) and d.status_log[-1].get("agents_busy_at") is None, str(stamps))
     finally:
         shutil.rmtree(d.root, ignore_errors=True)
 

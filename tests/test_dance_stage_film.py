@@ -63,6 +63,11 @@ check("stage film: no sound (a film with sound cannot take the fast spans)", "so
 check("stage film: the flow's two new functions live in dance_film_flow.ts, and the dance film's own flow is untouched in shape",
       "export async function playStageScene" in flow and "export async function playStageEnd" in flow
       and "export async function playScene" in flow and "export async function playFinish" in flow)
+check("stage film: the live window cuts or speeds up its still stretches through the UI the film gives (cut, screen), and the flow owns the rule",
+      "export async function watchLive" in flow and "export function stillSig" in flow and "export const STAGE_IDLE" in flow
+      and "cut: (fn) => t.cut(fn)" in flow and 'screen: () => t.paneScreen("watch")' in flow)
+check("stage runner: it writes agents_busy while a scene's window is open (the film's only signal of whose time a still stretch is)",
+      "agents_busy" in read(LIVE, "dance.py") and "stage_poll_busy" in read(LIVE, "dance.py"))
 check("stage film: no em or en dash anywhere in the film, the flow or the card", not re.search("[‐-―−⸺⸻]", film + flow + card))
 check("stage card: it says how a scene starts, ends and how to quit", "Press Enter" in card and "quits and cleans up" in card and "uninstall runs on" in card)
 check("stage card: one block per kept scene, in order, each under the stage's own card title",

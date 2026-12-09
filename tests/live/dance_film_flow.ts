@@ -76,6 +76,11 @@ export type UI = {
   sayAt?(say: Say, scene: Scene): Promise<void>;
   /** Plays what fn waits for at `speed` times, badged. */
   fast<T>(speed: number, fn: () => Promise<T>): Promise<T>;
+  /** Removes what fn waits for from the film (all but its last half second), with NO badge: only ever the viewer's own
+   *  time (TourKit's `t.cut`). Absent in a test or an older UI: then a stage's live window is a plain wait at 1x. */
+  cut?<T>(fn: () => Promise<T>): Promise<T>;
+  /** The watch screen as text, for telling a still screen from a moving one. Absent as `cut` is. */
+  screen?(): string;
   must(ok: unknown, what: string): void;
 };
 
@@ -175,6 +180,8 @@ export function makeUi(t: any, real: boolean): UI {
       return t.say(text, { pane: "watch", at: hit, to, place, soft: true, last: true, ...where(c) });
     },
     fast: (speed, fn) => t.fast(speed, fn),
+    cut: (fn) => t.cut(fn),
+    screen: () => t.paneScreen("watch"),
     must: (ok, what) => t.must(!real || ok, what),
   };
 }
@@ -339,11 +346,72 @@ export function checkGuardHits(io: IO, ui: UI, only?: string) {
 /** A card of the stage film: a kept scene the viewer plays (tests/live/dance_stage_film.ts). */
 export type StageCard = { id: string; title: string; sub: string };
 
+/** The idle rule of a stage scene's live window, while the viewer types and the agents answer at 1x.
+ *  A stretch is STILL when the watch screen has not changed (stillSig) for `stillMs`. A still stretch is the AGENTS' time
+ *  when the runner says an agent is busy (status.json `agents_busy` true: a turn running, or mail waiting that bus_nudge
+ *  will deliver) or does not know (null or absent): it plays at `fastSpeed`, badged, as the model scenes do. It is the
+ *  VIEWER's time only when the runner says `agents_busy` is false (both agents show an input box, nothing coming) in a
+ *  reading no older than `maxAgeMs` while the runner is not paused: it is cut from the film, no badge, all but TourKit's short tail. Whatever the screen does (typing, an answer) is 1x again. */
+export const STAGE_IDLE = {
+  stillMs: 3000,
+  fastSpeed: 6,
+  pollMs: 150,
+  /** A reading older than this (the runner stamps each look, `agents_busy_at`, seconds) is not trusted: a paused or stalled
+   *  runner leaves its last word in the file, and the film never cuts on a word it cannot tell is current. */
+  maxAgeMs: 2500,
+  /** The longest a scene's window may last before the film gives up on it. */
+  sceneMs: 7200000,
+};
+export type IdleRule = typeof STAGE_IDLE;
+
+/** The watch screen with what moves on its own taken out, so a thinking agent reads as a still screen: the cell that
+ *  carries a running turn's hint ("esc to interrupt", with its spinner, timer and token count) and every duration
+ *  ("12s", "1m 05s") are dropped, each half of a row on its own (the divider keeps the other agent's text). */
+export function stillSig(screen: string): string {
+  return screen.split("\n").map((row) =>
+    row.split("\u2502").filter((cell) => !/esc to interrupt/i.test(cell)).join("\u2502")
+      .replace(/\b\d+(?:h \d+m \d+s|m \d+s|h \d+m|[hms])\b/g, "#").trimEnd()).join("\n");
+}
+
+/** Waits out a stage scene's live window (until `over`), cutting or speeding up its still stretches (STAGE_IDLE). Each
+ *  stretch is one span that lasts until the screen changes, `over` is true, or the busy reading flips (then the other kind
+ *  starts at once: the screen is still still). A span never holds a card or the scene's result: it ends the moment the
+ *  runner writes the result. False when `rule.sceneMs` ran out first. */
+export async function watchLive(io: IO, ui: UI, over: () => boolean, rule: IdleRule = STAGE_IDLE): Promise<boolean> {
+  const end = Date.now() + rule.sceneMs;
+  const sigNow = () => stillSig(ui.screen!());
+  /** A cut only on a current, explicit `false` of a runner that is not paused; anything else is the agents' time. */
+  const kind = () => {
+    const s = io.status();
+    const fresh = typeof s?.agents_busy_at === "number" && Date.now() - s.agents_busy_at * 1000 <= rule.maxAgeMs;
+    return s?.agents_busy === false && fresh && !s?.paused ? "cut" : "fast";
+  };
+  let sig = sigNow();
+  let since = Date.now();
+  while (!over()) {
+    if (Date.now() > end) return false;
+    const now = sigNow();
+    if (now !== sig) {
+      sig = now;
+      since = Date.now();
+    } else if (Date.now() - since >= rule.stillMs) {
+      const k = kind();
+      const stretch = () => io.until(() => over() || sigNow() !== sig || kind() !== k, Math.max(1, end - Date.now()), rule.pollMs);
+      await (k === "cut" ? ui.cut!(stretch) : ui.fast(rule.fastSpeed, stretch));
+      continue;
+    }
+    await io.sleep(rule.pollMs);
+  }
+  return true;
+}
+
 /** One stage scene: its card when the runner shows the scene's title (the runner is stopped while the card plays, so a
  *  key pressed early waits in the FIFO), then the live window while the viewer types, until the runner ends the scene
  *  (the second Enter). Nothing here reads a model's answer or a prompt: the viewer's own typing is on screen as it is.
- *  `wait` plays the wait for the title (sessions booting, a scene being retaken) through a wrapper such as a fast span. */
-export async function playStageScene(io: IO, ui: UI, sc: StageCard, wait: <T>(fn: () => Promise<T>) => Promise<T> = (fn) => fn()) {
+ *  The live window plays at 1x except for its still stretches (watchLive). `wait` plays the wait for the title
+ *  (sessions booting, a scene being retaken) through a wrapper such as a fast span. */
+export async function playStageScene(io: IO, ui: UI, sc: StageCard, wait: <T>(fn: () => Promise<T>) => Promise<T> = (fn) => fn(),
+  idle: IdleRule = STAGE_IDLE) {
   const here = () => { const s = io.status(); return !!s && s.id === sc.id ? s : null; };
   const reached = await wait(() => io.until(() => !!here() && here().phase === "title", 3600000, 150));
   ui.must(reached, `${sc.id}: the stage never showed its card`);
@@ -352,7 +420,9 @@ export async function playStageScene(io: IO, ui: UI, sc: StageCard, wait: <T>(fn
   await ui.chapter(sc.title, sc.sub);
   await ui.showPanes();
   io.freeze(false);
-  ui.must(await io.until(() => !!here() && here().phase === "result", 7200000, 200), `${sc.id}: the scene never ended (no second Enter?)`);
+  const over = () => !!here() && here().phase === "result";
+  const ended = ui.screen && ui.cut ? await watchLive(io, ui, over, idle) : await io.until(over, idle.sceneMs, 200);
+  ui.must(ended, `${sc.id}: the scene never ended (no second Enter?)`);
   checkGuardHits(io, ui, sc.id);
 }
 
