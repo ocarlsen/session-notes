@@ -25,6 +25,7 @@ exit path (pass, fail, abort, Ctrl-C), in teardown. Messages are identified by t
 recipient, time after the scene's start) and each is traced into the recipient's transcript by its own text. Never run it where the OpenAI key is not the
 capped selftest key: Codex is launched live.
 """
+import getpass
 import glob
 import inspect
 import json
@@ -112,11 +113,9 @@ PANE_ROWS = ()
 # The stage (`--stage`): the prompts come from tests/live/dance_stage_card.txt (a person types them, or `--autotype` does), so the
 # runner checks no scene. Its cards are the kept scenes; the install is the one the dance runs (and films) as it does.
 # Titles: no dashes, at most 8 words.
-STAGE_SCENES = ("install", "setup", "memory", "pickup", "exit", "remember", "uninstall")  # starts with the install, ENDS with the uninstall
+STAGE_SCENES = ("install", "setup", "memory", "exit", "remember", "uninstall")  # starts with the install, ENDS with the uninstall
 STAGE_KEPT = STAGE_SCENES[1:-1]  # the scenes between them
-STAGE_EXTRA_CHAPTERS = {  # steps of the stage that are not dance scenes (the dance has no pickup, exit or remember scene)
-    # "Codex picks up over the bus" would trip sl.title_problems (`bus` is internal jargon on a card): the mail is the bus's message
-    "pickup": "Codex picks up the mail",
+STAGE_EXTRA_CHAPTERS = {  # steps of the stage that are not dance scenes (the dance has no exit or remember scene)
     "exit": "Leave both agents",
     "remember": "Both agents remember",
 }
@@ -138,9 +137,10 @@ STAGE_QUIET_LOOKS = 3
 STAGE_QUIET_TIMEOUT = 1800  # seconds a scene may take to settle after its last line before the run fails
 STAGE_ANSWER_GRACE = 4.0  # seconds after a line is submitted before its pane's quiet means "answered" (the turn has to start first)
 STAGE_READY_TIMEOUT = 300  # seconds a pane may take to be ready for its next line (an agent boot, a long answer) before the run fails
-STAGE_PICKUP_START = 90  # seconds a no-typing scene (the mail pickup) waits for any agent to start working before it fails
+STAGE_WAKE_START = 180  # seconds a scene that ends on a wake-up by mail waits, after its last line, for claude to be woken before it fails
 STAGE_TITLE_HOLD = 2.0  # seconds a scene's title stays up when nobody presses Enter (autotype): the film stops the runner there
-STAGE_SCENE_ALL_QUIET = ("pickup",)  # scenes that end only when BOTH agents are idle with no mail coming (the work crosses the bus)
+STAGE_WAKE_SCENES = ("memory",)  # scenes that end only after claude was WOKEN by bus_nudge (nothing is typed into it for that) and is idle again, no mail coming
+STAGE_HANDOFF_SCENES = ("memory",)  # scenes whose next line, when it goes to the other pane, waits for the previous line's pane to be done
 STAGE_LINE_RE = re.compile(r"^  \[(claude|codex)\] (.*)$")
 STAGE_HEAD_RE = re.compile(r"^Scene \d+, (.+?)\.(?: |$)")
 
@@ -555,6 +555,8 @@ class Dance(sl.Live):
         self.autotype = bool(getattr(a, "autotype", False))  # --stage --autotype: the runner types the card's lines
         self.stage_lines = {}         # scene id -> [(pane, text)], parsed from the card when the stage runs with --autotype
         self.stage_sent = {}          # pane -> when the last typed line was submitted
+        self.stage_wake_armed = False  # a wake scene: claude is idle and mail for it may now arrive
+        self.stage_woken = False       # ... and claude has been seen working since (the real bus_nudge woke it)
         self.proj = os.path.join(self.root, "proj")
         if self.stage:
             # The stage's agents run in the shared scope seed_shared makes, so one save in Claude and a fresh Codex
@@ -958,9 +960,9 @@ class Dance(sl.Live):
             with open(os.path.join(self.root, "stage-fn-%s.txt" % name), "w") as fh:
                 fh.write(self.stage_fn_text(name, argv))
         with open(os.path.join(zdot, ".zshrc"), "w") as fh:
-            fh.write("PS1='$ '\nHISTFILE=/dev/null\nunsetopt BEEP\nSB=%s\n"
+            fh.write("PS1='$ '\nHISTFILE=/dev/null\nunsetopt BEEP\nSB=%s\nREAL_HOME=%s\n"
                      "claude() { ( cd %s && %s \"$@\" ); }\ncodex() { ( cd %s && %s \"$@\" ); }\n"
-                     % (shlex.quote(self.root), shlex.quote(self.proj), q(argvs[self.CLAUDE_PANE]),
+                     % (shlex.quote(self.root), shlex.quote(os.path.expanduser("~")), shlex.quote(self.proj), q(argvs[self.CLAUDE_PANE]),
                         shlex.quote(self.proj), q(argvs[self.CODEX_PANE])))
             # Once, right after the install, each pane's shell shows what its own name runs (the install scene leaves
             # stage-show-<name>; the shell that shows it removes it, so a later shell, after an /exit, stays quiet).
@@ -978,10 +980,14 @@ class Dance(sl.Live):
         """The text a stage pane shows for what typing `name` runs: the function's own argv word for word, wrapped, with the sandbox
         root written as "$SB" (the rc sets SB to it, and the text says so). One source: stage_shell_script writes the function from
         the same argv, and an offline check expands this text back to it."""
+        home = os.path.expanduser("~")  # the REAL home: the pane's own HOME is the sandbox's, so `~` would say the wrong folder
+        used = []
         def word(x):
-            if x == self.root or x.startswith(self.root + os.sep):
-                rest = x[len(self.root):]
-                return '"$SB"' + (shlex.quote(rest) if rest else "")
+            for var, base in (("SB", self.root), ("REAL_HOME", home)):
+                if x == base or x.startswith(base + os.sep):
+                    rest = x[len(base):]
+                    used.append(var)
+                    return '"$%s"' % var + (shlex.quote(rest) if rest else "")
             return shlex.quote(x)
         lines, cur = [], "  ( cd %s &&" % word(self.proj)
         for w in [word(x) for x in argv] + ['"$@"']:
@@ -991,8 +997,9 @@ class Dance(sl.Live):
             else:
                 cur += " " + w
         lines.append(cur + " )")
-        return "# typing %s runs this (SB is the sandbox folder):\nSB=%s\n%s() {\n%s\n}\n" % (
-            name, shlex.quote(self.root), name, "\n".join(lines))
+        body = "\n".join(lines)
+        note = "SB is the sandbox folder" + ("; REAL_HOME is your home folder" if "REAL_HOME" in used else "")
+        return "# typing %s runs this (%s):\nSB=%s\n%s() {\n%s\n}\n" % (name, note, shlex.quote(self.root), name, body)
 
     def stage_script_cmd(self, script):
         """The wrapper that runs a scene's own sh script in a stage pane, under the same sandbox env (written beside it)."""
@@ -1104,6 +1111,11 @@ class Dance(sl.Live):
                 self.clean_note("agents_busy is unknown (the sandbox bus could not be read: %s: %s); the film will not cut" % (type(e).__name__, e))
             return None
 
+    def stage_note_wake(self):
+        """Once armed, the first look that finds claude mid-turn is the wake: nothing is ever typed into it after its last line."""
+        if self.stage_wake_armed and (self.stage_shown or {}).get(self.CLAUDE_PANE) is True:
+            self.stage_woken = True
+
     def stage_poll_busy(self, force=False):
         """Writes `agents_busy` to the status file when it changes (at most one look per STAGE_BUSY_EVERY; `force` looks
         now and always writes). The status pane draws only the fields it shows, so nothing on screen changes."""
@@ -1113,6 +1125,7 @@ class Dance(sl.Live):
         self.stage_busy_at = now
         self.stage_shown = None
         busy = self.stage_busy()
+        self.stage_note_wake()
         # In a stage scene the status states follow what each agent's screen shows: begin_step marks both "working"
         # for the whole window, and an agent that finished and sits at its prompt would read "working" until the scene
         # ended (12/08: a watcher keyed on it waited forever). An input box, no interrupt hint: idle; the hint: working;
@@ -1238,21 +1251,20 @@ class Dance(sl.Live):
 
     def stage_wait_quiet(self, fid, panes):
         """After a scene's last line: its panes are answered and quiet (each at its idle box or the shell, STAGE_QUIET_LOOKS
-        looks in a row). A scene in STAGE_SCENE_ALL_QUIET (the work crosses the bus) waits for BOTH agents, mail included,
-        after the agents have been seen working."""
-        everyone = fid in STAGE_SCENE_ALL_QUIET
-        start, looks, saw = time.time(), 0, False
+        looks in a row). A scene in STAGE_WAKE_SCENES (the work crosses the bus) also needs claude to have been woken by the
+        mail, and both agents idle with no mail coming; one in which claude is never woken within STAGE_WAKE_START fails."""
+        wake = fid in STAGE_WAKE_SCENES
+        start, looks = time.time(), 0
         while True:
             self.nap(STAGE_BUSY_EVERY)
-            if everyone:
+            grace = all(time.time() - self.stage_sent.get(p, 0.0) >= STAGE_ANSWER_GRACE for p in panes)
+            quiet = grace and all(self.stage_pane_state(p) in ("idle", "shell") for p in panes)
+            if wake:
                 busy = self.stage_busy()
-                saw = saw or busy is True
-                quiet = saw and busy is False
-                if not saw and time.time() - start > STAGE_PICKUP_START:
-                    raise sl.Abort("autotype: nothing started within %ds in %s (was codex woken by the mail?)" % (STAGE_PICKUP_START, fid))
-            else:
-                grace = all(time.time() - self.stage_sent.get(p, 0.0) >= STAGE_ANSWER_GRACE for p in panes)
-                quiet = grace and all(self.stage_pane_state(p) in ("idle", "shell") for p in panes)
+                self.stage_note_wake()
+                quiet = quiet and self.stage_woken and busy is False
+                if not self.stage_woken and time.time() - start > STAGE_WAKE_START:
+                    raise sl.Abort("autotype: claude was not woken by the mail within %ds in %s (did codex send it?)" % (STAGE_WAKE_START, fid))
             looks = looks + 1 if quiet else 0
             if looks >= STAGE_QUIET_LOOKS:
                 return
@@ -1260,14 +1272,22 @@ class Dance(sl.Live):
                 raise sl.Abort("autotype: %s did not settle within %ds" % (fid, STAGE_QUIET_TIMEOUT))
 
     def stage_autotype(self, fid):
-        """Types the card's lines of scene `fid`, each when its pane is ready, then waits for the scene to settle."""
+        """Types the card's lines of scene `fid`, each when its pane is ready, then waits for the scene to settle. In a
+        handoff scene a line for the other pane also waits for the pane that typed before it to be done; in a wake scene
+        the first line for the codex pane arms the wake watch (claude is idle by then, and gets no more typing)."""
         if fid not in self.stage_lines:
             raise sl.Abort("autotype: the prompt card has no scene for %r" % fid)
-        panes = []
+        self.stage_wake_armed = self.stage_woken = False
+        panes, prev = [], None
         for pane, text in self.stage_lines[fid]:
+            if fid in STAGE_HANDOFF_SCENES and prev is not None and prev != pane:
+                self.stage_wait_quiet("%s-handoff" % fid, [prev])
             self.stage_wait_ready(pane, text)
+            if fid in STAGE_WAKE_SCENES and pane == self.CODEX_PANE:
+                self.stage_wake_armed = True
             self.stage_type(pane, text)
             panes.append(pane)
+            prev = pane
         self.stage_wait_quiet(fid, sorted(set(panes)))
 
     def run_stage(self):
@@ -3224,11 +3244,11 @@ def stage_offline_checks(check, ns):
     # -- the plan and the tables
     d, calls, sends, launches, nudged = rig()
     try:
-        check("stage: the plan is the install, the setup, memory, pickup, exit and remember scenes, the uninstall, then the isolation check",
-              d.build_plan() == [(f, "both") for f in ("install", "setup", "memory", "pickup", "exit", "remember", "uninstall", "realdirs")], str(d.build_plan()))
+        check("stage: the plan is the install, the setup, memory, exit and remember scenes, the uninstall, then the isolation check",
+              d.build_plan() == [(f, "both") for f in ("install", "setup", "memory", "exit", "remember", "uninstall", "realdirs")], str(d.build_plan()))
         check("stage: every stage scene has a card title with no dash, no jargon and at most 8 words (sl.title_problems)",
               all(not sl.title_problems(v) for v in d.CHAPTERS.values()) and d.CHAPTERS["memory"] == CHAPTERS["memory"]
-              and set(STAGE_SCENES + ("realdirs",)) == set(d.CHAPTERS) and STAGE_KEPT == ("setup", "memory", "pickup", "exit", "remember"),
+              and set(STAGE_SCENES + ("realdirs",)) == set(d.CHAPTERS) and STAGE_KEPT == ("setup", "memory", "exit", "remember"),
               str(d.CHAPTERS))
         check("stage: it records only the install, the uninstall and the isolation check (no scene row to fake a pass)",
               [f for f, _t, _s in d.FEATURES] == ["install", "uninstall", "realdirs"])
@@ -3283,11 +3303,32 @@ def stage_offline_checks(check, ns):
         # what the pane shows before the person types the name: the same argv as the function, the sandbox root as "$SB"
         for nm, argv in (("claude", d.claude_pane_argv(None, "claude")), ("codex", d.codex_pane_argv())):
             shown = open(os.path.join(d.root, "stage-fn-%s.txt" % nm)).read()
-            body = shown.split("\n", 2)[2].replace(" \\\n", " ").replace('"$SB"', d.root)
+            body = shown.split("\n", 2)[2].replace(" \\\n", " ").replace('"$SB"', d.root).replace('"$REAL_HOME"', os.path.expanduser("~"))
             check("stage: the text shown for `%s` expands (\"$SB\" is the sandbox root) to exactly the function's argv, in the scope folder" % nm,
                   shlex.split(body) == ["%s()" % nm, "{", "(", "cd", d.proj, "&&"] + argv + ["$@", ")", "}"]
                   and all(len(ln) <= 80 for ln in shown.splitlines()) and ("SB=%s" % shlex.quote(d.root)) in shown
                   and ("SB=%s" % shlex.quote(d.root)) in zrc, shown)
+        # the display never shows the real home folder or the account's name (take 6: the real claude binary's path was on camera)
+        real_home, who = os.path.expanduser("~"), getpass.getuser()
+        leaks = lambda t: real_home in t or who in t
+        saved_bins = (d.claude_bin, d.codex_bin)
+        d.claude_bin = os.path.join(real_home, ".local", "share", "claude", "versions", "2.1.322")
+        d.codex_bin = os.path.join(real_home, "bin", "codex")
+        try:
+            d.stage_shell_script()
+            for nm, argv in (("claude", d.claude_pane_argv(None, "claude")), ("codex", d.codex_pane_argv())):
+                shown = open(os.path.join(d.root, "stage-fn-%s.txt" % nm)).read()
+                body = shown.split("\n", 2)[2].replace(" \\\n", " ").replace('"$SB"', d.root).replace('"$REAL_HOME"', real_home)
+                check("stage: the text shown for `%s` has neither the real home folder nor the account's name, and still expands to the function's argv" % nm,
+                      not leaks(shown) and '"$REAL_HOME"/' in shown and "REAL_HOME is your home folder" in shown
+                      and shlex.split(body) == ["%s()" % nm, "{", "(", "cd", d.proj, "&&"] + argv + ["$@", ")", "}"], shown)
+            zrc2 = open(os.path.join(d.root, "stage-zdot", ".zshrc")).read()
+            check("stage: the rc defines REAL_HOME (never printed by the shell) beside SB", ("REAL_HOME=%s" % shlex.quote(real_home)) in zrc2)
+            check("stage: NEGATIVE control, a shown text with the real home folder or the account's name fails the same test",
+                  leaks("%s() { ( %s/.local/share/claude )" % ("claude", real_home)) and leaks("# user %s" % who))
+        finally:
+            d.claude_bin, d.codex_bin = saved_bins
+            d.stage_shell_script()
         if shutil.which("zsh"):
             zenv = {"HOME": d.root, "ZDOTDIR": os.path.join(d.root, "stage-zdot"), "PATH": "/usr/bin:/bin", "TERM": "dumb"}
             def zshell():
@@ -3862,10 +3903,10 @@ def stage_offline_checks(check, ns):
 
     # -- the card is parsed, never copied: what --autotype types
     fixture = ("intro\n\nScene 1, Two agents, one setup. words\n  [claude] claude\n  [codex] codex\n  [codex] a long\n    line here\n"
-               "\nScene 3, Codex picks up the mail. nothing\nScene 4, Leave both agents.\n  [claude] /exit\n  [codex] /exit\n")
+               "\nScene 3, One memory, both agents. nothing\nScene 4, Leave both agents.\n  [claude] /exit\n  [codex] /exit\n")
     check("autotype: a fixture card yields exactly its lines per scene, per pane, in order (a continuation joins its line)",
           stage_card_lines(fixture) == {"setup": [("claude", "claude"), ("codex", "codex"), ("codex", "a long line here")],
-                                        "pickup": [], "exit": [("claude", "/exit"), ("codex", "/exit")]}, str(stage_card_lines(fixture)))
+                                        "memory": [], "exit": [("claude", "/exit"), ("codex", "/exit")]}, str(stage_card_lines(fixture)))
     for bad_card, why in (("Scene 1, No such title. x\n", "an unknown title"), ("  [claude] early\n", "a line before any scene")):
         try:
             stage_card_lines(bad_card)
@@ -3876,11 +3917,13 @@ def stage_offline_checks(check, ns):
     real_lines = stage_card_lines()
     check("autotype: the real card has the lines the film needs, per scene and pane, in order",
           {k: [p for p, _t in v] for k, v in real_lines.items()} == {
-              "setup": ["claude", "codex", "claude", "codex"], "memory": ["claude"], "pickup": [],
+              "setup": ["claude", "codex", "claude", "codex"], "memory": ["claude", "claude", "codex", "codex", "codex"],
               "exit": ["claude", "codex"], "remember": ["claude", "codex", "claude", "codex"], "uninstall": ["claude", "codex"]}
           and [t for _p, t in real_lines["setup"][:2]] == ["claude", "codex"] and real_lines["setup"][2][1] == real_lines["setup"][3][1]
           and real_lines["exit"][0][1] == "/exit" == real_lines["uninstall"][1][1] and real_lines["remember"][2][1] == "Where were we?"
-          and real_lines["memory"][0][1].startswith("Write hello_world.py") and "refresh" in real_lines["memory"][0][1],
+          and [t for _p, t in real_lines["memory"]] == [
+              "Write hello_world.py that prints a greeting, and run it.", "/reflect", "/refresh",
+              "Write a test for the hello_world.py claude just wrote, run it, then tell claude on the bus that it's done.", "/reflect"],
           str(real_lines))
     auto_src = "".join(inspect.getsource(getattr(Dance, n)) for n in ("stage_autotype", "stage_wait_ready", "stage_type", "stage_wait_quiet", "stage_line_ready"))
     check("autotype: no prompt text is in the code that types (it all comes from the card file)",
@@ -4024,7 +4067,7 @@ def stage_offline_checks(check, ns):
     else:
         print("skip autotype: the two-server sender check needs tmux (not found)")
 
-    # -- autotype: how a scene ends (typed panes quiet; the pickup waits for the work to cross the bus)
+    # -- autotype: how a scene ends (typed panes quiet; the memory scene also waits for claude to be woken by codex's mail)
     d, calls, sends, launches, nudged = rig()
     try:
         d.autotype = True
@@ -4036,24 +4079,59 @@ def stage_offline_checks(check, ns):
             seq = ["busy", "busy", "idle", "busy", "idle", "idle", "idle", "idle"]
             d.stage_pane_state = lambda n: seq.pop(0) if seq else "idle"
             d.stage_sent = {"claude": -100.0}
-            quiet(d.stage_wait_quiet, "memory", ["claude"])
+            quiet(d.stage_wait_quiet, "setup", ["claude"])
             used = 8 - len(seq)
             check("autotype: a scene with typed lines ends only after STAGE_QUIET_LOOKS idle looks in a row (a busy look in between restarts the count)",
                   used == 7, str(used))
-            readings = [None, True, True, False, True, False, False, False]
-            d.stage_busy = lambda: readings.pop(0) if readings else False
-            quiet(d.stage_wait_quiet, "pickup", [])
-            check("autotype: the pickup ends only after the agents were seen working and then quiet with no mail coming",
-                  not readings, str(readings))
-            d.stage_busy = lambda: False
+            # the memory scene: codex's last line answered, but claude is not done until it has been seen working (the wake) and is idle again
+            d.stage_pane_state = lambda n: "idle"
+            d.stage_sent = {"claude": -100.0, "codex": -100.0}
+            d.stage_wake_armed, d.stage_woken = True, False
+            looks = []
+            def shown_busy():
+                n = len(looks)
+                looks.append(n)
+                d.stage_shown = {"claude": True if n in (3, 4) else False, "codex": False}
+                return True if n in (3, 4) else False
+            d.stage_busy = shown_busy
+            quiet(d.stage_wait_quiet, "memory", ["claude", "codex"])
+            check("autotype: the memory scene ends only after claude was seen woken (working) and then idle with no mail coming, STAGE_QUIET_LOOKS looks in a row",
+                  d.stage_woken and len(looks) == 5 + 3, str(looks))
+            d.stage_woken = False
+            d.stage_busy = lambda: (setattr(d, "stage_shown", {"claude": False, "codex": False}), False)[1]
             try:
-                quiet(d.stage_wait_quiet, "pickup", [])
+                quiet(d.stage_wait_quiet, "memory", ["claude", "codex"])
                 gave_up = False
             except sl.Abort as exc:
-                gave_up = "nothing started" in str(exc)
-            check("autotype: NEGATIVE control, a pickup in which nothing ever starts fails loudly", gave_up)
+                gave_up = "not woken" in str(exc)
+            check("autotype: NEGATIVE control, a memory scene in which claude is never woken fails loudly", gave_up)
         finally:
             time.time = real_time
+    finally:
+        shutil.rmtree(d.root, ignore_errors=True)
+
+    # -- autotype: the memory scene's lines go in card order, and a line for the other pane waits for the previous pane to be done
+    d, calls, sends, launches, nudged = rig()
+    try:
+        d.autotype = True
+        d.stage_lines = {"memory": [("claude", "a"), ("claude", "b"), ("codex", "c"), ("codex", "d")]}
+        log = []
+        d.stage_wait_ready = lambda pane, text: log.append(("ready", pane, text))
+        d.stage_type = lambda pane, text: log.append(("type", pane, text))
+        def fake_quiet(fid, panes):
+            log.append(("quiet", fid, tuple(panes)))
+        d.stage_wait_quiet = fake_quiet
+        d.stage_autotype("memory")
+        order = [(e[0], e[-1]) if e[0] != "quiet" else ("quiet", e[2]) for e in log]
+        check("autotype: in the memory scene codex's first line waits until claude is quiet, the wake watch is armed only then, and the scene ends on both panes",
+              order.index(("quiet", ("claude",))) == order.index(("type", "b")) + 1 and order.index(("quiet", ("claude",))) < order.index(("ready", "c"))
+              and log[-1] == ("quiet", "memory", ("claude", "codex")) and d.stage_wake_armed
+              and [e[2] for e in log if e[0] == "type"] == ["a", "b", "c", "d"], str(log))
+        d.stage_lines = {"exit": [("claude", "x"), ("codex", "y")]}
+        log.clear()
+        d.stage_autotype("exit")
+        check("autotype: a scene that is no handoff scene does not wait between panes and never arms the wake watch",
+              not any(e[1] == "exit-handoff" for e in log if e[0] == "quiet") and not d.stage_wake_armed, str(log))
     finally:
         shutil.rmtree(d.root, ignore_errors=True)
 
@@ -4153,7 +4231,7 @@ def stage_offline_checks(check, ns):
     card = stage_card_text()
     allt = dict(STAGE_CHAPTERS, **STAGE_EXTRA_CHAPTERS)
     check("stage: the prompt card names every kept scene and the uninstall, its sessions, and has no dash character or codeword",
-          all(t in card for t in ("Type in claude only", "/reflect", "Where were we?", "/exit", "[claude]", "[codex]"))
+          all(t in card for t in ("hello_world.py", "/refresh", "/reflect", "Where were we?", "/exit", "[claude]", "[codex]"))
           and not _re.search("[\u2010-\u2015\u2212\u2e3a\u2e3b]", card) and "exactly" not in card.lower() and "READY" not in card, card[:80])
     check("stage: the card's scene titles are the stage's card titles, in the runner's order",
           [t for t in _re.findall(r"^Scene \d+, (.+?)\.", card, _re.M)] == [allt[f] for f in STAGE_KEPT + ("uninstall",)])

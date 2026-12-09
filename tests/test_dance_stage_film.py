@@ -45,8 +45,8 @@ check("stage film: the setup and memory titles and the setup's words come from d
 dfilm_titles = dict((i, t) for i, t in re.findall(r'\{ id: "(\w+)", title: "([^"]+)"', dfilm))
 check("stage film: every card title taken from the dance film is a title the stage's status carries",
       all(dfilm_titles[i] == dance.STAGE_CHAPTERS[i] for i in dance.STAGE_CHAPTERS if i in dfilm_titles), str(dfilm_titles))
-own = dict(re.findall(r'\{ id: "(pickup|exit|remember)", title: "([^"]+)"', cards))
-check("stage film: the pickup, exit and remember cards carry the runner's own titles (dance.py STAGE_EXTRA_CHAPTERS), which pass the title rules",
+own = dict(re.findall(r'\{ id: "(exit|remember)", title: "([^"]+)"', cards))
+check("stage film: the exit and remember cards carry the runner's own titles (dance.py STAGE_EXTRA_CHAPTERS), which pass the title rules",
       own == dance.STAGE_EXTRA_CHAPTERS and not any(dance.sl.title_problems(v) for v in dance.STAGE_EXTRA_CHAPTERS.values()), str(own))
 subs = re.findall(r'sub: "([^"]+)"', cards)
 check("stage film: the subs the film writes are at most 22 words and never say anyone types (with --autotype nobody does)",
@@ -82,14 +82,19 @@ check("stage card: one block per kept scene and the uninstall, in order, each un
       [m for m in re.findall(r"^Scene (\d), (.+?)\.", card, re.M)]
       == [(str(i), dict(dance.STAGE_CHAPTERS, **dance.STAGE_EXTRA_CHAPTERS)[f]) for i, f in enumerate(dance.STAGE_KEPT + ("uninstall",), 1)],
       str(re.findall(r"^Scene (\d), (.+?)\.", card, re.M)))
-check("stage card: the memory prompt asks for the program, /reflect, and the bus hand-off to codex (refresh, test, reflect, message back), then the check by claude",
-      all(w in card for w in ("Write hello_world.py that prints a greeting. Then run /reflect. Then tell codex on the bus:",
-                              "refresh, write a test for hello_world.py and run it, then reflect,", "message me on the bus when you're",
-                              "When its message comes back, refresh, run the test yourself and tell me the result.")))
+check("stage card: the memory scene is the five approved lines, claude saves, then codex refreshes, tests and saves; there is no pickup scene",
+      all(w in card for w in ("  [claude] Write hello_world.py that prints a greeting, and run it.\n  [claude] /reflect\n  [codex] /refresh\n"
+                              "  [codex] Write a test for the hello_world.py claude just wrote, run it, then tell claude on the bus that it's done.\n"
+                              "  [codex] /reflect\n"))
+      and "pickup" not in card.lower() and "picks up" not in card.lower() and "pickup" not in dance.STAGE_SCENES
+      and 'id: "pickup"' not in film and "Codex picks up the mail" not in film + card + "".join(dance.STAGE_EXTRA_CHAPTERS.values()))
+check("stage film: the memory card carries the wake caption and the bubbles for claude's save, codex's refresh, the go-ahead line and codex's save",
+      all(w in cards for w in ("wake: WAKE", "Claude saves what it did and what comes next.", "Codex loads what Claude just saved, without a restart.",
+                               "A person's typed words are the go-ahead; bus mail alone is only information.", "Now Codex saves its part.")))
 check("stage card: the poem is gone from the stage (card, plan, storyboard)",
       "poem" not in card.lower() and "poem" not in code.lower() and "poem" not in "".join(dance.STAGE_SCENES))
-check("stage card: scene 5 restarts both agents by hand-typed names and asks Where were we?",
-      "Scene 5, Both agents remember" in card and card.count("Where were we?") == 2)
+check("stage card: scene 4 restarts both agents by hand-typed names and asks Where were we?",
+      "Scene 4, Both agents remember" in card and card.count("Where were we?") == 2)
 check("stage film: the waits for cards go through the flow's still-stretch logic, not a blanket fast span",
       "ui.fast(6" not in code and "smart ? await watchLive(io, ui, atTitle" in flow)
 check("stage film: the install's render captions are one per agent, on that agent's own side, ABOVE their lines (they sit at the bottom of a filled pane); install lines below",
