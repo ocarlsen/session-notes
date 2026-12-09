@@ -32,8 +32,9 @@ BACKUP = ".bak-session-notes"
 
 # The Claude hooks install.sh registers: ONE table. install.sh builds HOOKS_JSON from it
 # (`hooks-json`) and nightly_check's hook_registration check reads it, so the two cannot drift.
-# (event, matcher or None, command tail under the checkout, optional). optional = install adds
-# it only with --all, so a missing one is never a finding.
+# (event, matcher or None, command tail under the checkout, optional). optional = a missing one
+# is never a finding. Every install adds them now, but installs from before that lack them, so a
+# missing one must not become a nightly finding.
 CLAUDE_HOOKS = (
     ("SessionStart", None, "hooks/session_pane_registry.py", False),
     ("SessionStart", None, "bin/live.py hook", False),
@@ -60,7 +61,7 @@ def script_basename(command):
 
 
 def expected_claude_hooks(optional=False):
-    """[(event, script basename)] every install registers (plus the --all-only ones when
+    """[(event, script basename)] every install registers (plus the optional ones when
     optional). One entry per distinct pair."""
     out = []
     for event, _m, path, opt in CLAUDE_HOOKS:

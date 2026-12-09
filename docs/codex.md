@@ -120,7 +120,7 @@ It asks `[y/N]` before each step:
 ### Codex only
 
 A machine with Codex and no Claude Code needs nothing else: `install.sh --codex` is a complete
-install. It links the same commands the Claude install links (one shared step in `install.sh`),
+install, and so is `install.sh --claude` on a machine with no Codex: either goes first, or alone. It links the same commands the Claude install links (one shared step in `install.sh`),
 writes nothing under `~/.claude` and never creates it (neither do the hooks, the bus or the nudge
 loop at runtime: their state is in `~/.local/state/session-notes`), and offers the nightly memory checks and
 the `bus_nudge` LaunchAgent on macOS. What it does not set up: the Claude-only pieces

@@ -1773,7 +1773,7 @@ def offline_checks(check):
               and "self.ENV_RENDER_ARGS" in inspect.getsource(sl.Live.env_apply), str(sc[-1]))
         cmds = d.install_commands()
         check("dance: scene 0 runs the suite's own install argv",
-              [a[:3] for _l, a in cmds] == [["sh", "install.sh", "--all"], ["sh", "install.sh", "--codex"]]
+              [a[:3] for _l, a in cmds] == [["sh", "install.sh", "--claude"], ["sh", "install.sh", "--codex"]]
               and cmds[0][1][-2:] == ["--bin-dir", d.bin], str(cmds))
         uc = d.uninstall_commands()
         check("dance: scene 9 runs one uninstall per agent, in the installs' order, with the install's own --bin-dir",

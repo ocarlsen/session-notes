@@ -9,7 +9,7 @@ nightly_check.py runs `check_kind` for every installed agent. The expected set h
 Claude's is CLAUDE_HOOKS in setup_claude.py (the table install.sh builds its hooks block from),
 Codex's is codex_hooks.desired(). A hook counts as registered when the config has a command for
 the same EVENT whose script basename matches, whatever directory it runs from (a copy outside
-the checkout is fine). Hooks only `install.sh --all` adds (time_sense, em_dash_guard on Claude)
+the checkout is fine). Hooks marked optional in the table (time_sense, em_dash_guard on Claude)
 are optional and never flagged.
 
 A config file that is missing, or holds none of our hooks, means "not installed for this agent"
@@ -251,7 +251,7 @@ def selftest():
               check_kind("claude", cfg_c) == [])
         write_claude(drop="time_sense.py")
         write_claude(drop="em_dash_guard.py")
-        check("claude: an --all-only hook missing -> no finding", check_kind("claude", cfg_c) == [])
+        check("claude: an optional hook missing -> no finding", check_kind("claude", cfg_c) == [])
         write_claude(drop="launch_warning.py")
         check("claude: launch_warning missing -> finding",
               [l.split(": ")[0] for l in check_kind("claude", cfg_c)] == ["HOOK claude SessionStart launch_warning.py"])

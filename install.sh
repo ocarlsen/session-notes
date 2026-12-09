@@ -2,16 +2,18 @@
 # install.sh -- link session-notes into a Claude Code setup.
 #
 # What it does:
-#   - symlinks the /reflect, /refresh and /rnr skills into ~/.claude/skills/<name>
-#   - optionally symlinks the four commands (handoff_session, session_peers,
-#     bcast, wt) into a directory on your PATH
+#   - symlinks every skill in skills/ (/reflect, /refresh, /rnr, /find-session, /review ...) into
+#     ~/.claude/skills/<name>
+#   - optionally symlinks every command (handoff_session, session_peers, bcast, wt, session_bus,
+#     bus_nudge ...) into a directory on your PATH
 #   - in a terminal, it asks [y/N] before each of those, and before each edit below
 #   - offers, one [y/N] question each, to add its hooks (and SESSION_NOTES, which the
 #     skills use to find the tools) to ~/.claude/settings.json, and the lines that tell
 #     Claude the commands exist to ~/.claude/CLAUDE.md
 #     (it shows what it would add and keeps a .bak-session-notes copy first);
 #     not in a terminal, or with --dry-run, it prints both for you to paste
-#   - with --all: every skill in skills/, every tool, and the optional hooks
+#   - the install is full by default, for either agent: every skill, every command, the optional
+#     hooks (a smaller footprint is tracked in issue #163)
 #   - offers ONE global memory store shared by your installed agents (experimental, opt-in;
 #     bin/shared_store.py global-plan, then enable-global): one [y/N] (default no) with a preview;
 #     --yes never enables it, it prints the enable command; it copies, never moves, the old stores; and, for Claude, a marked block of @import
@@ -35,18 +37,20 @@
 # What it never does: change settings.json or a CLAUDE.md without a yes, touch
 # your memory files, or overwrite anything that is not already a symlink it created.
 #
-#   sh install.sh                    ask about the links, then about the two edits
-#   sh install.sh --bin-dir ~/.local/bin
-#   sh install.sh --all --bin-dir ~/.local/bin
+#   sh install.sh --claude           install for Claude Code: ask about the links, then about the
+#                                    edits (a plain `sh install.sh` means the same)
+#   sh install.sh --claude --bin-dir ~/.local/bin
+#   sh install.sh --all              accepted old spelling; changes nothing (the install is full)
+#   sh install.sh --claude --codex   refused: one agent per run; run it once per agent, in either order
 #   sh install.sh --yes              answer yes to every question except the global-store
 #                                    switch: --yes never turns it on (it prints the enable command);
 #                                    it only finishes a copy you already turned on
 #   sh install.sh --dry-run          show what would happen
-#   sh install.sh --uninstall [--all] [--codex] [--bin-dir DIR] [--yes] [--dry-run]
+#   sh install.sh --uninstall --claude|--codex [--bin-dir DIR] [--yes] [--dry-run]
 #                                    take back what an install wrote, and only that (bin/uninstall.py):
 #                                    the links, this checkout's hook entries, the marked blocks and
 #                                    appended lines, the launcher, the LaunchAgents; one agent per run,
-#                                    as install: --codex is Codex only, otherwise Claude, so run it
+#                                    as install (no agent flag means Claude), so run it
 #                                    for each agent you installed (the links and jobs both share stay
 #                                    until the last one goes). Anything it cannot prove is its own is
 #                                    left, with a line saying how to remove it by hand. Never touches memory, state, environment.md or
@@ -55,7 +59,7 @@
 #   sh install.sh --git-hooks <repo>  install the session-notes pre-commit into a git repo
 #                                    (chains any hook already there; see docs/tools.md, wt)
 #   sh install.sh --codex --bin-dir ~/.local/bin
-#                                    set up OpenAI Codex instead (docs/codex.md): link the
+#                                    set up OpenAI Codex (docs/codex.md; needs no Claude install): link the
 #                                    Codex skills into ~/.codex/skills, link the commands
 #                                    into --bin-dir, write the hook
 #                                    launcher, refresh hooks.json and config.toml edits,
@@ -68,9 +72,9 @@ CLAUDE_DIR="${CLAUDE_CONFIG_DIR:-${CLAUDE_HOME:-$HOME/.claude}}"
 SKILLS_DIR="$CLAUDE_DIR/skills"
 BIN_DIR=""
 DRY=0
-ALL=0
 YES=0
 CODEX=0
+CLAUDE=0
 GITHOOKS=""
 GITHOOKS_SET=0
 UNINSTALL=0
@@ -79,7 +83,8 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --bin-dir) BIN_DIR="$2"; shift 2 ;;
     --dry-run|-n) DRY=1; shift ;;
-    --all) ALL=1; shift ;;
+    --all) shift ;;  # old spelling: the install is full by default, so it changes nothing
+    --claude) CLAUDE=1; shift ;;
     --yes|-y) YES=1; shift ;;
     --git-hooks) [ $# -ge 2 ] || { echo "install.sh: --git-hooks needs a repo path" >&2; exit 2; }
                  [ -n "$2" ] || { echo "install.sh: --git-hooks needs a non-empty repo path" >&2; exit 2; }
@@ -91,13 +96,18 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+if [ "$CLAUDE" = 1 ] && [ "$CODEX" = 1 ]; then
+  echo "install.sh: --claude and --codex select one agent each run; run it once per agent, in either order" >&2
+  exit 2
+fi
+
 if [ "$GITHOOKS_SET" = 1 ]; then
   if [ "$DRY" = 1 ]; then exec python3 "$REPO/bin/wt.py" install-hooks --dry-run "$GITHOOKS"; fi
   exec python3 "$REPO/bin/wt.py" install-hooks "$GITHOOKS"
 fi
 
 # Uninstall: bin/uninstall.py does the work (it proves each item is ours before removing it).
-# Agent selection mirrors install: --codex means Codex only, anything else means Claude.
+# Agent selection mirrors install: --codex means Codex only, --claude (or no agent flag) means Claude.
 if [ "$UNINSTALL" = 1 ]; then
   set -- --repo "$REPO" --claude-dir "$CLAUDE_DIR" --codex-dir "${CODEX_HOME:-$HOME/.codex}"
   if [ "$CODEX" = 1 ]; then set -- "$@" --codex; else set -- "$@" --claude; fi
@@ -138,17 +148,13 @@ link() {  # link SRC DEST: create or refresh a symlink, never clobber a real fil
 
 # The default surface. The skills call every other tool by its path under
 # $SESSION_NOTES/bin, so nothing they need has to be on PATH.
-SKILLS="reflect refresh rnr"
 TOOLS="handoff_session session_peers bcast wt"
 TOOLS_ALL="$TOOLS session_bus bus_nudge reflect_lock append_memory_index memory_index_lint \
          boot_budget memory_hygiene_canary nightly_check launch_agents notes_config"
-if [ "$ALL" = 1 ]; then
-  # skills/codex/ holds the Codex variants (install.sh --codex), not a Claude skill.
-  SKILLS=$(for d in "$REPO"/skills/*/; do n=$(basename "$d"); [ "$n" = codex ] || echo "$n"; done)
-  TOOLS="$TOOLS_ALL"
-fi
-# Codex has no Claude install behind it, so --codex links the full command set.
-if [ "$CODEX" = 1 ]; then TOOLS="$TOOLS_ALL"; fi
+# Full by default for both agents, so either can be installed first and alone: every Claude skill and
+# every command. skills/codex/ holds the Codex variants (install.sh --codex), not a Claude skill.
+SKILLS=$(for d in "$REPO"/skills/*/; do n=$(basename "$d"); [ "$n" = codex ] || echo "$n"; done)
+TOOLS="$TOOLS_ALL"
 
 # In a terminal (or with --yes) every step asks first; otherwise links are made as before and
 # the two edits are printed for a by-hand paste.
@@ -549,11 +555,7 @@ fi
 link_commands
 
 # The hook table lives in bin/setup_claude.py (CLAUDE_HOOKS), the one source the nightly check reads too.
-if [ "$ALL" = 1 ]; then
-  HOOKS_JSON=$(python3 "$REPO/bin/setup_claude.py" hooks-json --shown "$SHOWN" --all)
-else
-  HOOKS_JSON=$(python3 "$REPO/bin/setup_claude.py" hooks-json --shown "$SHOWN")
-fi
+HOOKS_JSON=$(python3 "$REPO/bin/setup_claude.py" hooks-json --shown "$SHOWN" --all)
 
 if [ "$ASK" = 1 ]; then
   set -- ; [ "$YES" = 1 ] && set -- --yes

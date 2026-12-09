@@ -65,7 +65,7 @@ export const SCENES: Scene[] = [
     // The install pane is on the Claude side. Each command waits at its own line for the runner (dance.py install_script
     // gated), so a caption on a command line sits on a screen that is not moving.
     says: [
-      { side: "claude", at: /\$ sh install\.sh --all/, text: "A new user types this one line to set up Claude Code." },
+      { side: "claude", at: /\$ sh install\.sh --claude/, text: "A new user types this one line to set up Claude Code." },
       { side: "claude", at: /\$ sh install\.sh --codex/, text: "Then one more line sets up Codex. Nothing else is needed." },
       { side: "claude", at: /\$ python3 bin\/environment_render/, text: "Last, one command applies the environment file for both agents." },
     ],

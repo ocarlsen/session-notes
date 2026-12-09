@@ -13,7 +13,7 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-# What the Codex rules and AGENTS.md tell the agent to run, plus the rest of the Claude --all set.
+# What the Codex rules and AGENTS.md tell the agent to run, plus the rest of the full command set.
 COMMANDS = ("handoff_session", "session_peers", "bcast", "wt", "session_bus", "bus_nudge",
             "reflect_lock", "append_memory_index", "memory_index_lint", "boot_budget",
             "memory_hygiene_canary", "nightly_check", "launch_agents", "notes_config")
