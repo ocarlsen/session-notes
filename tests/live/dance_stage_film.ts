@@ -4,11 +4,10 @@
 //   node <TourKit>/run.ts tests/live/dance_stage_film.ts           the live take (spends the capped OpenAI key)
 //
 // The automated dance (tests/live/dance_film.ts) types its own prompts and checks every scene. This film is the other
-// way round: it starts `selftest_live.py --watch --scenario dance --stage`, which builds the same sandbox, runs the
-// same install on screen, launches the two agent sessions idle, runs the real bus_nudge and the screen guard, and then
-// HOLDS: it types nothing and checks nothing. The person types the prompts of tests/live/dance_stage_card.txt in two
-// terminal tabs of their own (`tmux -L sn-watch attach -t claude`, `... -t codex`) and moves the cards from a third
-// (`tmux -L sn-watch attach`, then Enter for the next scene and q to quit). The film shows the dance's `watch` window
+// way round: it starts `selftest_live.py --watch --scenario dance --stage --autotype`, which builds the same sandbox, runs the
+// same install on screen in each agent's own pane, runs the real bus_nudge and the screen guard, and types the lines of
+// tests/live/dance_stage_card.txt into each session itself (bcast's own sender), each when its session is ready, moving from scene
+// to scene by itself. It checks no scene. (Without --autotype a person types those lines in two terminal tabs, as before.) The film shows the dance's `watch` window
 // through a read-only nested attach, exactly as dance_film.ts does, so those tabs are never on camera.
 //
 // What the film plays
@@ -17,9 +16,8 @@
 //   while the card plays, so an early Enter waits in the runner's key FIFO). Between a scene's card and the next it is the
 //   live window at 1x: no caption is matched against what is typed or answered (captions are added to this storyboard
 //   after the take, against what was really said).
-// - After the last scene, the dance's own uninstall at speed with its captions (the person advances past the last scene to start
-//   it; nothing to type), then the isolation card and the final table, then the end card. No caption says a scene passed: a stage checks no scene.
-// - The runner's own screen guard keeps scanning while the person types. A hit blanks the two agent halves and says
+// - After the last scene, the dance's own uninstall at speed with its captions (the runner starts it after the last scene), then the final table (no isolation card: the runner still checks it), then the end card. No caption says a scene passed: a stage checks no scene.
+// - The runner's own screen guard keeps scanning while the cards are typed (by the runner, or by a person without --autotype). A hit blanks the two agent halves and says
 //   "guard hit: retake this scene" on the status line; the film keeps recording. The film runs no scan of its own here:
 //   its scan (`--scan-watch`) blanks every pane, the status pane that takes the keys included.
 // - The runner ends with the film: SIGTERM at the held final table is the runner's own clean quit and teardown, and a
@@ -32,7 +30,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { closeSync, existsSync, lstatSync, mkdtempSync, openSync, readFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { guardSignals, makeEnder, makeUi, playScene, playStageEnd, playStageScene, REALDIRS, REALDIRS_SUB, type IO, type Scene, type StageCard } from "./dance_film_flow.ts";
+import { guardSignals, makeEnder, makeUi, playScene, playStageEnd, playStageScene, type IO, type Say, type Scene, type StageCard } from "./dance_film_flow.ts";
 import { SCENES } from "./dance_film.ts";
 
 type TermTour = any;
@@ -44,32 +42,54 @@ const LEAK_TERMS = join(homedir(), ".config", "session-notes", "leak-terms.txt")
 const CARD_FILE = join(REPO, "tests/live/dance_stage_card.txt");
 
 /** In the stage each agent's install and uninstall run in its OWN pane: the claude pane's commands are Claude's, the codex pane's are
- *  Codex's (the install of Codex and the environment render, the uninstall of Codex). A caption on a command line sits BELOW it (the
- *  line is held on screen before it runs, and the caption must not cover it). The status row note is not captioned here: the
- *  commands themselves are what is on screen, and every caption is anchored to one of them. */
+ *  Codex's. A caption on a command line sits BELOW it (the line is held on screen before it runs, and the caption must not cover it)
+ *  when there is room under it: the first command of a pane is near the top of an empty pane, but every later one is at the bottom
+ *  of a pane the earlier output filled, so its caption goes ABOVE (TourKit's "asked for below, went above" was this). */
 function perAgent(sc: Scene): Scene {
   const onCommand = (c: { at: RegExp }) => /\\\$ /.test(c.at.source);
-  const codexSide = (c: { at: RegExp }) => /--codex|environment_render/.test(c.at.source);
+  const codexSide = (c: { at: RegExp }) => /--codex/.test(c.at.source);
   return { ...sc, note: undefined,
     says: sc.says?.map((c) => ({ ...c, ...(onCommand(c) ? { place: "below" as const } : {}), ...(codexSide(c) ? { side: "codex" as const } : {}) })) };
 }
 
-/** The install is the dance's own scene (its captions are on its command lines, which the runner gates the same way). */
-const INSTALL = perAgent(SCENES.find((s) => s.id === "install")!);
-/** The film ends with the dance's own uninstall (the runner runs it when the person advances past the last scene). */
-const UNINSTALL = perAgent(SCENES.find((s) => s.id === "uninstall")!);
-/** The two steps the person types in: after the install and before the uninstall. Their titles are the runner's (dance.py STAGE_EXTRA_CHAPTERS). */
-const START_LINE = "Type claude in the claude tab and codex in the codex tab.";
-const EXIT_LINE = "Type /exit in each agent. Then each pane takes its own setup back out.";
-const START: StageCard = { id: "start", title: "Start both agents", sub: START_LINE };
-const EXIT: StageCard = { id: "exit", title: "Leave both agents", sub: EXIT_LINE };
+/** The install is the dance's own scene: its first two captions (one per install line) are the dance film's, the render line's is
+ *  replaced by one per agent, each on that agent's own render line, which sits at the bottom of its pane (so its caption goes above). */
+const INSTALL: Scene = (() => {
+  const base = perAgent(SCENES.find((s) => s.id === "install")!);
+  const [claudeInstall, codexInstall] = base.says!;
+  const render = (side: "claude" | "codex", text: string): Say => ({ side, at: new RegExp(`\\$ python3 bin/environment_render\\.py apply --target ${side}`), text, place: "above" });
+  return { ...base, says: [claudeInstall!, render("claude", "Lets Claude's auto mode approve bus sends on this machine."),
+      codexInstall!, render("codex", "Lets Codex send on the bus without stopping for approval.")],
+    files: ["install-claude.txt", "install-codex.txt", "env-apply-claude.txt", "env-apply-codex.txt"] };
+})();
+/** The film ends with the dance's own uninstall (the runner runs it after the last card). Its result caption is pinned on the counts
+ *  row, which stays on screen, rather than on the title row (take 5: "nothing on screen matches" the title row). */
+const UNINSTALL: Scene = (() => {
+  const u = perAgent(SCENES.find((s) => s.id === "uninstall")!);
+  return { ...u, caps: u.caps.map((c) => ({ ...c, at: [/pass\s+\d+\s+fail\s+0/, ...(c.at ?? [])] })) };
+})();
 /** The first bus_nudge wake line in a pane gets one caption, anchored to the line itself. */
 const WAKE = { at: /\[bus-nudge\] You have session-bus mail/, text: "bus_nudge, a background loop, wakes the agent when mail arrives." };
-/** The kept scenes, with the dance film's own titles and card lines (one source for the words). */
-const CARDS: StageCard[] = ["setup", "poem", "memory"].map((id) => {
-  const s = SCENES.find((x) => x.id === id)!;
-  return { id: s.id, title: s.title, sub: s.sub, ...(id === "poem" ? { wake: WAKE } : {}) };
-});
+const sceneOf = (id: string) => SCENES.find((x) => x.id === id)!;
+/** The setup scene's two bubbles are the dance film's own (one source): they sit on the boot question each agent was asked. */
+const BOOT = sceneOf("setup").says!.filter((c) => /first heading/.test(c.at.source)).map((c) => ({ text: c.text, side: c.side, at: c.at }));
+const NUDGE_LINE = /\[bus-nudge\] You have session-bus mail/;
+/** The kept scenes, in the runner's order (dance.py STAGE_KEPT). Titles are the dance film's or the runner's own
+ *  (STAGE_EXTRA_CHAPTERS); the bubbles on an agent's own output are anchored to text that agent prints (optional: one whose
+ *  anchor never shows says nothing). None of the words says a person typed: with --autotype nobody does. */
+const CARDS: StageCard[] = [
+  { id: "setup", title: sceneOf("setup").title, sub: sceneOf("setup").sub, bubbles: BOOT },
+  { id: "memory", title: sceneOf("memory").title, sub: "Claude writes a small program, saves what it did, and hands the next step to Codex.",
+    bubbles: [{ side: "claude", at: /Skill\((?:\w+:)?reflect\)/, text: "Claude saves what it did and what comes next." }] },
+  { id: "pickup", title: "Codex picks up the mail", sub: "A background loop wakes Codex for the mail. Codex writes and runs the test, then Claude checks it.",
+    wake: WAKE,
+    bubbles: [{ side: "codex", at: /\$reflect|skills\/reflect/, text: "Now Codex saves its part." },
+      { side: "claude", at: /Bash\(.*(?:pytest|unittest|test_hello_world)/, after: NUDGE_LINE, text: "Claude checks Codex's work itself, not just its word." }] },
+  { id: "exit", title: "Leave both agents", sub: "Both sessions close, and each pane is its plain shell again." },
+  { id: "remember", title: "Both agents remember", sub: "Two brand new sessions are asked where things were left, and answer from the shared memory.",
+    bubbles: [{ side: "claude", at: /Where were we\?/, text: "A brand new Claude session, nothing carried over but the memory." },
+      { side: "codex", at: /Where were we\?/, text: "Codex, also new, gives the same answer from the same memory." }] },
+];
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -128,10 +148,7 @@ function finish(): Promise<unknown> {
 
 /** The card the person types from, and the three lines that attach to the stage. */
 function printCard() {
-  console.log("stage: type in two terminal tabs of your own, and move the cards from a third:");
-  console.log("stage:   tmux -L sn-watch attach -t claude");
-  console.log("stage:   tmux -L sn-watch attach -t codex");
-  console.log("stage:   tmux -L sn-watch attach        (control: Enter = next scene, q = quit and clean up)");
+  console.log("stage: the runner types the card's lines itself (--autotype); nothing to type. To look in: tmux -L sn-watch attach -r -t claude");
   console.log(`stage: the prompts (${CARD_FILE}):`);
   try { console.log(readFileSync(CARD_FILE, "utf8").trimEnd()); } catch (e) { console.log(`stage: the card could not be read: ${e}`); }
 }
@@ -162,7 +179,7 @@ const sb: TerminalStoryboard = {
     } else {
       logPath = join(home, "stage.log");
       const fd = openSync(logPath, "a");
-      const args = [join(REPO, "tests/live/selftest_live.py"), "--watch", "--scenario", "dance", "--stage"];
+      const args = [join(REPO, "tests/live/selftest_live.py"), "--watch", "--scenario", "dance", "--stage", "--autotype"];
       if (existsSync(LEAK_TERMS)) args.push("--leak-terms", LEAK_TERMS);
       dance = spawn("python3", args, { cwd: REPO, stdio: ["ignore", fd, fd], detached: true });
       closeSync(fd);
@@ -196,47 +213,39 @@ const sb: TerminalStoryboard = {
     if (CHECK) {  // the whole copy, for review
       console.log("cards (title | line under it):");
       console.log(`  ${INSTALL.id}\n    ${INSTALL.title} | ${INSTALL.sub}`);
-      if (INSTALL.note) console.log(`    status | status line ${INSTALL.note.match} | ${INSTALL.note.text}`);
-      for (const c of INSTALL.says ?? []) console.log(`    ${c.side} | ${c.at} | ${c.text}`);
-      console.log(`  ${START.id}\n    ${START.title} | ${START.sub}`);
-      for (const c of CARDS) console.log(`  ${c.id}\n    ${c.title} | ${c.sub}`);
-      console.log(`  ${EXIT.id}\n    ${EXIT.title} | ${EXIT.sub}`);
+      for (const c of INSTALL.says ?? []) console.log(`    ${c.side} | ${c.place ?? "default"} | ${c.at} | ${c.text}`);
+      for (const c of CARDS) {
+        console.log(`  ${c.id}\n    ${c.title} | ${c.sub}`);
+        if (c.wake) console.log(`    wake | ${c.wake.at} | ${c.wake.text}`);
+        for (const b of c.bubbles ?? []) console.log(`    ${b.side} | ${b.at} | ${b.text}`);
+      }
       console.log(`  ${UNINSTALL.id}\n    ${UNINSTALL.title} | ${UNINSTALL.sub}`);
-      if (UNINSTALL.note) console.log(`    status | status line ${UNINSTALL.note.match} | ${UNINSTALL.note.text}`);
       for (const c of UNINSTALL.says ?? []) console.log(`    ${c.side} | ${c.at} | ${c.text}`);
-      console.log(`  realdirs\n    ${REALDIRS} | ${REALDIRS_SUB}`);
+      for (const c of UNINSTALL.caps) console.log(`    status | ${(c.at ?? []).join(" or ")} | ${c.text}`);
     }
 
-    await t.intro("Two agents.\nOne memory.", "Claude Code and Codex work side by side. Everything runs in a throwaway sandbox.", 3400);
+    await t.intro("Two agents.\nOne memory.", "Claude Code and Codex work side by side, share one memory and talk over one bus.", 3400);
 
     if (real) {
       await playScene(io, ui, INSTALL);
-      // The sessions boot (and the person attaches) before the first card: that wait plays at speed.
-      await playStageScene(io, ui, START, (fn) => ui.fast(6, fn));
+      // The wait for each card goes through the same cut and fast spans as a live window (playStageScene): nobody's time is cut,
+      // an agent's own time and mail in flight are sped up. No isolation card: the runner still checks it and fails the run on it.
       for (const c of CARDS) await playStageScene(io, ui, c);
-      await playStageScene(io, ui, EXIT);
       await playScene(io, ui, UNINSTALL);
-      await playStageEnd(io, ui);
+      await playStageEnd(io, ui, { isolation: false });
     } else {
       await t.chapter(INSTALL.title, INSTALL.sub);
       await t.showPanes();
-      if (INSTALL.note) await ui.sayNote(INSTALL.note.text, INSTALL.note.match);
       for (const c of INSTALL.says ?? []) await ui.sayAt!(c, INSTALL);
-      await t.chapter(START.title, START.sub);
-      await t.showPanes();
       for (const c of CARDS) {
         await t.chapter(c.title, c.sub);
         await t.showPanes();
         if (c.wake) await ui.sayAt!({ side: "codex", at: c.wake.at, text: c.wake.text, place: "below" }, INSTALL);
+        for (const b of c.bubbles ?? []) await ui.sayAt!({ ...b, place: "below" }, INSTALL);
       }
-      await t.chapter(EXIT.title, EXIT.sub);
-      await t.showPanes();
       await t.chapter(UNINSTALL.title, UNINSTALL.sub);
       await t.showPanes();
-      if (UNINSTALL.note) await ui.sayNote(UNINSTALL.note.text, UNINSTALL.note.match);
       for (const c of UNINSTALL.says ?? []) await ui.sayAt!(c, UNINSTALL);
-      await t.chapter(REALDIRS, REALDIRS_SUB);
-      await t.showPanes();
     }
     await t.outro("Install once.\nBoth agents remember.", "One setup, one memory, two agents.", 3500);
   },

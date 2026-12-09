@@ -1,30 +1,39 @@
 The prompts for the dance stage, one block per scene, in plain words. Change them to taste.
 
-How a scene goes: its card shows in the control tab. Press Enter there to start the scene, type its
-prompts in the session named, and press Enter in the control tab again when the scene is done.
-The first step starts both agents and the last one leaves both, each a card of its own.
-To retake a scene, type it again (a guard hit says "retake this scene" and blanks the film until both
-sessions are clean). After the last step, nothing to type: press Enter in the control tab and the uninstall runs on
-screen by itself, then the final table; q there (or at any time) quits and cleans up.
+Two ways to run it. With --autotype the runner types every line marked [claude] or [codex] into that
+session by itself, each one when its session is ready, and moves from scene to scene by itself: you only
+watch. Without it you type those lines yourself in two terminal tabs: a scene's card shows in the control
+tab, press Enter there to start the scene, type its lines in the session named, and press Enter again when
+the scene is done. To retake a scene, type it again (a guard hit says "retake this scene" and blanks the
+film until both sessions are clean). After the last scene press Enter in the control tab: the uninstall
+runs on screen by itself, then the final table; q there (or at any time) quits and cleans up.
 
-First, start both agents. Press Enter in the control tab, then type claude in the claude tab and codex in the codex tab.
-  claude
-  codex
+Scene 1, Two agents, one setup. Start both agents, then ask both the same question:
+  [claude] claude
+  [codex] codex
+  [claude] What is the first heading of your standing rules, and what does your clock line say? Answer from
+    what you were given at the start, without running anything.
+  [codex] What is the first heading of your standing rules, and what does your clock line say? Answer from
+    what you were given at the start, without running anything.
 
-Scene 1, Two agents, one setup. Type in claude, then in codex:
-  What is the first heading of your standing rules, and what does your clock line say? Answer from
-  what you were given at the start, without running anything.
+Scene 2, One memory, both agents. Type in claude only:
+  [claude] Write hello_world.py that prints a greeting. Then run /reflect. Then tell codex on the bus:
+    refresh, write a test for hello_world.py and run it, then reflect, and message me on the bus when you're
+    done. When its message comes back, refresh, run the test yourself and tell me the result.
 
-Scene 2, A poem, one line each. Type in claude only:
-  I'm writing a four line poem about the sea with codex. Tell codex on the bus that we take turns, one
-  line each, and send it the first line. Each time codex's line comes back on the bus, send the next one.
-  Once all four lines are in, print the whole poem, one line per row.
+Scene 3, Codex picks up the mail. Nothing to type: bus_nudge wakes codex, codex writes and runs the test,
+saves with its own reflect and messages claude, and bus_nudge wakes claude to check the work.
 
-Scene 3, One memory, both agents.
-  In claude:
-    /reflect
-  In codex: type /exit, then type codex to start a fresh one, then ask:
-    Where were we?
+Scene 4, Leave both agents. Type in both:
+  [claude] /exit
+  [codex] /exit
 
-Last, leave both agents. Press Enter in the control tab, then type /exit in the claude tab and in the codex tab.
-  /exit
+Scene 5, Both agents remember. Start both agents again, then ask both:
+  [claude] claude
+  [codex] codex
+  [claude] Where were we?
+  [codex] Where were we?
+
+Scene 6, One command per agent takes it all back. Type in both, then the uninstall starts by itself:
+  [claude] /exit
+  [codex] /exit

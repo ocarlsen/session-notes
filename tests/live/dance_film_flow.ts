@@ -351,7 +351,10 @@ export function checkGuardHits(io: IO, ui: UI, only?: string) {
 export type StageCard = { id: string; title: string; sub: string;
   /** A caption said once, the first time `at` is on screen in either pane (the poem's bus_nudge wake line): anchored to that
    *  line, never to a time, and played outside any cut or fast span (the span ends when the line shows). */
-  wake?: { at: RegExp; text: string } };
+  wake?: { at: RegExp; text: string };
+  /** Bubbles on an agent's own output, each said once, the first time its target is on screen (optional: one whose anchor never
+   *  shows is not a failure, the take just has no bubble there). `after` and `side` are a Say's. */
+  bubbles?: { text: string; side: Side; at: RegExp; after?: RegExp }[] };
 
 /** The idle rule of a stage scene's live window, while the viewer types and the agents answer at 1x.
  *  A stretch is STILL when the watch screen has not changed (stillSig) for `stillMs`. A still stretch is the AGENTS' time
@@ -360,7 +363,7 @@ export type StageCard = { id: string; title: string; sub: string;
  *  VIEWER's time only when the runner says `agents_busy` is false (both agents show an input box, nothing coming) in a
  *  reading no older than `maxAgeMs` while the runner is not paused: it is cut from the film, no badge, all but TourKit's short tail. Whatever the screen does (typing, an answer) is 1x again. */
 export const STAGE_IDLE = {
-  stillMs: 3000,
+  stillMs: 1000,
   fastSpeed: 6,
   pollMs: 150,
   /** A reading older than this (the runner stamps each look, `agents_busy_at`, seconds) is not trusted: a paused or stalled
@@ -377,18 +380,35 @@ export type IdleRule = typeof STAGE_IDLE;
 export function stillSig(screen: string): string {
   return screen.split("\n").map((row) =>
     row.split("\u2502").filter((cell) => !/esc to interrupt/i.test(cell)).join("\u2502")
+      .replace(ART, " ")  // a welcome logo that animates is drawn in these glyphs: its frames read as one
       .replace(/\b\d+(?:h \d+m \d+s|m \d+s|h \d+m|[hms])\b/g, "#").trimEnd()).join("\n");
 }
+/** Block elements and braille: how the agents draw their animated welcome art (a mascot, a logo). Text is never drawn in them. */
+const ART = /[\u2580-\u259f\u2800-\u28ff]/g;
+
+/** The wake caption waits for the watch screen to be unchanged this long (at most SETTLE_MAX_MS) before it is said. */
+export const SETTLE_MS = 800, SETTLE_MAX_MS = 8000;
 
 /** Waits out a stage scene's live window (until `over`), cutting or speeding up its still stretches (STAGE_IDLE). Each
  *  stretch is one span that lasts until the screen changes, `over` is true, or the busy reading flips (then the other kind
  *  starts at once: the screen is still still). A span never holds a card or the scene's result: it ends the moment the
  *  runner writes the result. False when `rule.sceneMs` ran out first. */
-export async function watchLive(io: IO, ui: UI, over: () => boolean, rule: IdleRule = STAGE_IDLE, wake?: StageCard["wake"]): Promise<boolean> {
+export async function watchLive(io: IO, ui: UI, over: () => boolean, rule: IdleRule = STAGE_IDLE, wake?: StageCard["wake"],
+  bubbles: NonNullable<StageCard["bubbles"]> = []): Promise<boolean> {
   const end = Date.now() + rule.sceneMs;
-  let woke = !wake;
-  /** The side the wake line is on right now (claude's pane first), or undefined. */
-  const wakeSide = (): Side | undefined => (woke || !ui.shows ? undefined : (["claude", "codex"] as Side[]).find((sd) => ui.shows!(wake!.at, sd)));
+  type Pending = { at: RegExp; text: string; side?: Side; after?: RegExp };
+  /** Captions still to say: the wake line (either pane) first, then each bubble. Each is said once. */
+  const pending: Pending[] = [...(wake ? [{ at: wake.at, text: wake.text }] : []), ...bubbles];
+  /** The first pending caption whose target is on screen now, and the side it is on. */
+  const dueNow = (): { i: number; side: Side } | undefined => {
+    if (!ui.shows) return undefined;
+    for (let i = 0; i < pending.length; i++) {
+      const p = pending[i]!;
+      const side = (p.side ? [p.side] : (["claude", "codex"] as Side[])).find((sd) => ui.shows!(p.at, sd, p.after));
+      if (side) return { i, side };
+    }
+    return undefined;
+  };
   const sigNow = () => stillSig(ui.screen!());
   /** A cut only on a current, explicit `false` of a runner that is not paused; anything else is the agents' time. */
   const kind = () => {
@@ -400,11 +420,22 @@ export async function watchLive(io: IO, ui: UI, over: () => boolean, rule: IdleR
   let since = Date.now();
   while (!over()) {
     if (Date.now() > end) return false;
-    const sd = wakeSide();
-    if (sd && ui.sayAt) {  // the line is on screen now: stop the runner, say it at 1x, go on
-      woke = true;
+    const due = dueNow();
+    if (due && ui.sayAt) {  // the line is on screen now: stop the runner, say it at 1x, go on
       io.freeze(true);
-      try { await ui.sayAt({ text: wake!.text, side: sd, at: wake!.at, place: "below" }, { id: "wake", title: "", sub: "", caps: [] }); } finally { io.freeze(false); }
+      // The agents keep printing while the runner is stopped: the caption needs a line that is not still moving (TourKit
+      // fails a caption whose target moved while shown), so wait for the watch screen to hold still first.
+      let calm = sigNow(), calmSince = Date.now();
+      const settleEnd = Date.now() + SETTLE_MAX_MS;
+      while (Date.now() - calmSince < SETTLE_MS && Date.now() < settleEnd) {
+        await io.sleep(100);
+        const cur = sigNow();
+        if (cur !== calm) { calm = cur; calmSince = Date.now(); }
+      }
+      const again = dueNow();
+      if (!again) { io.freeze(false); sig = sigNow(); since = Date.now(); continue; }  // it scrolled away while settling: look again
+      const p = pending.splice(again.i, 1)[0]!;
+      try { await ui.sayAt({ text: p.text, side: again.side, at: p.at, after: p.after, place: "below" }, { id: "wake", title: "", sub: "", caps: [] }); } finally { io.freeze(false); }
       sig = sigNow();
       since = Date.now();
       continue;
@@ -415,7 +446,7 @@ export async function watchLive(io: IO, ui: UI, over: () => boolean, rule: IdleR
       since = Date.now();
     } else if (Date.now() - since >= rule.stillMs) {
       const k = kind();
-      const stretch = () => io.until(() => over() || sigNow() !== sig || kind() !== k || !!wakeSide(), Math.max(1, end - Date.now()), rule.pollMs);
+      const stretch = () => io.until(() => over() || sigNow() !== sig || kind() !== k || !!dueNow(), Math.max(1, end - Date.now()), rule.pollMs);
       await (k === "cut" ? ui.cut!(stretch) : ui.fast(rule.fastSpeed, stretch));
       continue;
     }
@@ -429,28 +460,37 @@ export async function watchLive(io: IO, ui: UI, over: () => boolean, rule: IdleR
  *  (the second Enter). Nothing here reads a model's answer or a prompt: the viewer's own typing is on screen as it is.
  *  The live window plays at 1x except for its still stretches (watchLive). `wait` plays the wait for the title
  *  (sessions booting, a scene being retaken) through a wrapper such as a fast span. */
-export async function playStageScene(io: IO, ui: UI, sc: StageCard, wait: <T>(fn: () => Promise<T>) => Promise<T> = (fn) => fn(),
+export async function playStageScene(io: IO, ui: UI, sc: StageCard, wait?: <T>(fn: () => Promise<T>) => Promise<T>,
   idle: IdleRule = STAGE_IDLE) {
   const here = () => { const s = io.status(); return !!s && s.id === sc.id ? s : null; };
-  const reached = await wait(() => io.until(() => !!here() && here().phase === "title", 3600000, 150));
+  // `running` at this id counts as reached too: an autotype runner leaves its title after a fixed hold, and a film that looks late
+  // must still play the card (the runner is stopped from then on) rather than wait for a phase that has passed.
+  const atTitle = () => !!here() && (here().phase === "title" || here().phase === "running");
+  const smart = !!(ui.screen && ui.cut);
+  // The wait for a card is nobody's time unless an agent is working or mail is in flight: it goes through the same still
+  // stretches as a live window (cut only when the runner says both agents are at rest, else sped up), never a blanket fast span.
+  const reached = wait ? await wait(() => io.until(atTitle, 3600000, 150))
+    : smart ? await watchLive(io, ui, atTitle, idle) : await io.until(atTitle, 3600000, 150);
   ui.must(reached, `${sc.id}: the stage never showed its card`);
   io.freeze(true);
   ui.must(io.status()?.title === sc.title, `${sc.id}: the stage's chapter title is "${io.status()?.title}", not "${sc.title}"`);
   await ui.chapter(sc.title, sc.sub);
   await ui.showPanes();
   io.freeze(false);
-  const over = () => !!here() && here().phase === "result";
-  const ended = ui.screen && ui.cut ? await watchLive(io, ui, over, idle, sc.wake) : await io.until(over, idle.sceneMs, 200);
+  // Over when the runner writes the result, or has already moved on to the next step (an autotype scene ends with no result hold).
+  const over = () => { const s = io.status(); return !!s && (s.id !== sc.id || s.phase === "result"); };
+  const ended = smart ? await watchLive(io, ui, over, idle, sc.wake, sc.bubbles) : await io.until(over, idle.sceneMs, 200);
   ui.must(ended, `${sc.id}: the scene never ended (no second Enter?)`);
   checkGuardHits(io, ui, sc.id);
 }
 
 /** After the last stage scene: the isolation card, then the final table (the runner holds it until q or the film's
  *  SIGTERM). No caption says "every scene passed": a stage checks no scene. */
-export async function playStageEnd(io: IO, ui: UI) {
+export async function playStageEnd(io: IO, ui: UI, o: { isolation?: boolean } = {}) {
   await io.until(() => { const s = io.status(); return !!s && (s.id === "realdirs" || s.phase === "done"); }, 300000);
   io.freeze(true);
-  if (io.status()?.id === "realdirs") {
+  // `isolation: false` (the stage film): the runner still runs the real-dirs check and fails the run on it, the film shows no card for it
+  if (io.status()?.id === "realdirs" && o.isolation !== false) {
     await ui.chapter(REALDIRS, REALDIRS_SUB);
     await ui.showPanes();
   }

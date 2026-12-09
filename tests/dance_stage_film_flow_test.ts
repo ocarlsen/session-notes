@@ -3,7 +3,7 @@
 // each card and again when the scene is done. No TourKit, no models. Run: node tests/dance_stage_film_flow_test.ts
 // The runner honours SIGSTOP/SIGCONT like the real one: stopped, it reads no key and writes no phase, so an Enter
 // pressed during a card waits until the card is over.
-import { checkGuardHits, playStageEnd, playStageScene, REALDIRS, stillSig, STAGE_IDLE, watchLive, type IdleRule, type IO, type StageCard, type UI } from "./live/dance_film_flow.ts";
+import { checkGuardHits, playStageEnd, playStageScene, REALDIRS, stillSig, STAGE_IDLE, SETTLE_MS, watchLive, type IdleRule, type IO, type StageCard, type UI } from "./live/dance_film_flow.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 let bad = 0;
@@ -257,7 +257,7 @@ check("the table is reached, and nothing says a scene passed", final && st.phase
     check("the first scene: sped up while the runner had not looked yet (unknown), then cut once both agents read idle; the second's (agents busy) was sped up",
       spans.filter((sp) => sp.to <= resultAt[0]! + 60).map((sp) => sp.kind).join() === "fast,cut" && spans[last]!.kind === "fast", JSON.stringify(spans));
   }
-  check("the defaults: a still stretch is 3 s, the agents' time plays at 6x", STAGE_IDLE.stillMs === 3000 && STAGE_IDLE.fastSpeed === 6);
+  check("the defaults: a still stretch is 1 s (TourKit keeps 0.5 s of a cut: about 1.5 s survives), the agents' time plays at 6x", STAGE_IDLE.stillMs === 1000 && STAGE_IDLE.fastSpeed === 6);
   // the window stays a plain wait when the UI cannot say what is on screen (an older UI): no spans, same result
   {
     reset();
@@ -301,5 +301,104 @@ check("the table is reached, and nothing says a scene passed", final && st.phase
   const w3 = watchLive(ioW, uiW, () => over, rule, undefined);
   await sleep(300); over = true; await w3;
   check("H: a card with no wake caption says nothing about a wake line", said.length === 0, JSON.stringify(said));
+}
+
+// ---- I: the wake caption waits for the screen to settle (TourKit fails a caption whose target moved while shown)
+{
+  const rule: IdleRule = { stillMs: 100, fastSpeed: 6, pollMs: 10, maxAgeMs: 300, sceneMs: 6000 };
+  const wake = { at: /\[bus-nudge\] You have/, text: "bus_nudge wakes the agent" };
+  let screen = "claude idle | codex idle", over = false, lastChange = 0, saidAt = 0, saidScreen = "";
+  const ioW: IO = { ...io, status: () => ({ id: "poem", phase: "running", agents_busy: true, agents_busy_at: Date.now() / 1000 }),
+    freeze: () => {}, until: async (ok, ms, every = 10) => { const end = Date.now() + ms; while (!ok()) { if (Date.now() > end) return false; await sleep(every); } return true; } };
+  const uiW: UI = { ...ui, screen: () => screen, fast: (_s, fn) => fn(), cut: (fn) => fn(),
+    shows: (at, side) => side === "codex" && at.test(screen.split("|")[1] ?? ""),
+    sayAt: async () => { saidAt = Date.now(); saidScreen = screen; over = true; } };
+  const w = watchLive(ioW, uiW, () => over, rule, wake);
+  await sleep(200);
+  for (let i = 0; i < 12; i++) { screen = "claude idle | [bus-nudge] You have mail " + "x".repeat(i); lastChange = Date.now(); await sleep(100); }
+  await w;
+  check("I: the wake caption is not said while the screen is still moving, only after it held still SETTLE_MS",
+    saidAt > 0 && saidAt - lastChange >= SETTLE_MS - 150 && saidScreen === screen, JSON.stringify({ gap: saidAt - lastChange, SETTLE_MS }));
+}
+
+// ---- J: Codex's and Claude's animated welcome art does not make a still screen read as moving
+{
+  const logoA = "\u2590\u259b\u2588\u2588\u2588\u259c\u258c  Claude Code v2\n\u2819\u2839\u28b8 OpenAI Codex\n$ ready";
+  const logoB = "\u259d\u259c\u2588\u2588\u2588\u259b\u2598  Claude Code v2\n\u28f4\u28e6\u28c4 OpenAI Codex\n$ ready";
+  check("J: two screens that differ only in the welcome art have one stillSig", stillSig(logoA) === stillSig(logoB), stillSig(logoA) + " | " + stillSig(logoB));
+  check("J: NEGATIVE control, a change in text is still a change", stillSig(logoA) !== stillSig(logoB.replace("ready", "done")));
+}
+
+// ---- K: a replay modelled on take 5's spans: no stretch of 1x still survives past the limit
+{
+  // 1 s ticks: [seconds, agents_busy, screen]. Take 5: a still shell read None (sped up, never cut), the title waits, an idle result.
+  const rule: IdleRule = { stillMs: 100, fastSpeed: 6, pollMs: 10, maxAgeMs: 300, sceneMs: 20000 };
+  const script: [number, boolean | null, string][] = [
+    [600, null, "$ \n"],                    // a booting/blank stage shell: unknown, sped up
+    [600, false, "$ \n"],                   // two shells at rest (runner says False): cut
+    [400, true, "claude working \u2590\u2588\u258c a"], // an agent working, screen changing then still: sped up
+    [600, true, "claude working \u2590\u2588\u258c a"],
+    [600, false, "answer shown\n$ \n"],     // idle after an answer: cut
+  ];
+  let screen = "", busy: boolean | null = null, over = false;
+  const spans: { kind: string; from: number; to: number }[] = [];
+  const t0 = Date.now();
+  const io2: IO = { ...io, status: () => ({ id: "x", phase: "running", agents_busy: busy, agents_busy_at: Date.now() / 1000 }),
+    freeze: () => {}, until: async (ok, ms, every = 10) => { const end = Date.now() + ms; while (!ok()) { if (Date.now() > end) return false; await sleep(every); } return true; } };
+  const span = (kind: string) => async (fn: () => Promise<any>) => { const from = Date.now() - t0; try { return await fn(); } finally { spans.push({ kind, from, to: Date.now() - t0 }); } };
+  const ui2: UI = { ...ui, screen: () => screen, fast: (_s, fn) => span("fast")(fn), cut: (fn) => span("cut")(fn), shows: () => false };
+  const w = watchLive(io2, ui2, () => over, rule);
+  const marks: [number, number][] = [];  // [start, end] of each constant-screen, nobody-working stretch the script plays
+  for (const [ms, b, scr] of script) { const at = Date.now() - t0; busy = b; screen = scr; await sleep(ms); marks.push([at, Date.now() - t0]); }
+  over = true; await w;
+  // every viewer-time stretch (busy false) longer than the limit must lie mostly inside a cut span (what is left is the kept tail)
+  const LIMIT = 250;  // stillMs 100 plus the kept tail and a poll, scaled down from the real 1 s + 0.5 s
+  const left = (from: number, to: number) => { let rest = to - from; for (const sp of spans.filter((x) => x.kind === "cut")) rest -= Math.max(0, Math.min(to, sp.to) - Math.max(from, sp.from)); return rest; };
+  const viewerStretches = marks.filter((_, i) => script[i]![1] === false);
+  check("K: every stretch of the viewer's still time is cut, and the 1x rest is under the limit",
+    viewerStretches.length === 2 && viewerStretches.every(([a, b]) => left(a, b) <= LIMIT) && spans.some((sp) => sp.kind === "cut"), JSON.stringify({ spans, marks }));
+  check("K: the unknown and busy stretches are sped up, never cut", spans.filter((sp) => sp.kind === "fast").length >= 1);
+}
+
+// ---- L: an autotype scene ends with no result phase: the film moves on when the runner has gone to the next step
+{
+  const rule: IdleRule = { stillMs: 100, fastSpeed: 6, pollMs: 10, maxAgeMs: 300, sceneMs: 6000 };
+  st = { id: "setup", title: "Two agents, one setup", phase: "title", fail: 0, pass: 1 };
+  frozen = false;
+  setTimeout(() => { st = { ...st, phase: "running" }; }, 100);
+  const sc: StageCard = { id: "setup", title: "Two agents, one setup", sub: "x" };
+  shown.length = 0;
+  setTimeout(() => { st = { id: "memory", title: "t", phase: "title", fail: 0, pass: 1 }; }, 300);  // straight to the next title, no `result`
+  const done = await Promise.race([playStageScene(io, ui, sc, undefined, rule).then(() => true), sleep(3000).then(() => false)]);
+  check("L: a scene whose runner moves on without writing a result still ends", done === true);
+}
+
+// ---- M: bubbles on agent output are said once, when their anchor shows, and a missing anchor is not a failure
+{
+  const rule: IdleRule = { stillMs: 100, fastSpeed: 6, pollMs: 10, maxAgeMs: 300, sceneMs: 6000 };
+  let screen = "claude idle | codex idle", over = false;
+  const said: string[] = [];
+  const ioM: IO = { ...io, status: () => ({ id: "p", phase: "running", agents_busy: true, agents_busy_at: Date.now() / 1000 }), freeze: () => {},
+    until: async (ok, ms, every = 10) => { const end = Date.now() + ms; while (!ok()) { if (Date.now() > end) return false; await sleep(every); } return true; } };
+  const uiM: UI = { ...ui, screen: () => screen, fast: (_s, fn) => fn(), cut: (fn) => fn(),
+    shows: (at, side, after) => { const half = screen.split("|")[side === "claude" ? 0 : 1] ?? ""; return at.test(half) && (!after || true); },
+    sayAt: async (s) => { said.push(`${s.side}:${s.text}`); } };
+  const bubbles = [{ text: "codex saves", side: "codex" as const, at: /\$reflect/ }, { text: "never shown", side: "claude" as const, at: /NEVERSHOWN/ }];
+  const w = watchLive(ioM, uiM, () => over, rule, undefined, bubbles);
+  await sleep(150); screen = "claude idle | $reflect now"; await sleep(1500); over = true; await w;
+  check("M: a bubble is said once, on its side, when its anchor shows; one that never shows says nothing", said.join() === "codex:codex saves", said.join());
+}
+
+// ---- N: the film arrives after the autotype runner already left the title: the card is still played, with the runner stopped
+{
+  st = { id: "setup", title: "Two agents, one setup", phase: "running", fail: 0, pass: 1 };
+  frozen = false; shown.length = 0;
+  const calls: string[] = [];
+  const uiN: UI = { ...ui, chapter: async (t) => { calls.push("chapter:" + t + ":frozen=" + frozen); } };
+  setTimeout(() => { st = { ...st, phase: "result", result: "DONE" }; }, 200);
+  const sc: StageCard = { id: "setup", title: "Two agents, one setup", sub: "x" };
+  const rule: IdleRule = { stillMs: 100, fastSpeed: 6, pollMs: 10, maxAgeMs: 300, sceneMs: 6000 };
+  const done = await Promise.race([playStageScene(io, uiN, sc, undefined, rule).then(() => true), sleep(3000).then(() => false)]);
+  check("N: a runner already past its title (running, same id) still gets its card, played with the runner stopped", done && calls.length === 1 && calls[0]!.endsWith("frozen=true"), JSON.stringify(calls));
 }
 process.exit(bad ? 1 : 0);
