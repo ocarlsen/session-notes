@@ -578,7 +578,7 @@ def peek_scrollback(pane, n=SCROLLBACK_DEFAULT):
 
 
 # ---------------------------------------------------------------- transcripts
-# A Claude session's own record: <claude_home>/projects/<encoded cwd>/<id>.jsonl.
+# A Claude session's own record: <claude_home>/projects/<claude_project_dir(cwd)>/<id>.jsonl.
 # Fuller than the screen (every tool call and result), but it can lag a turn.
 TRANSCRIPTS_ROOT = None  # None = <claude_home>/projects from the config; tests override
 
@@ -1213,6 +1213,14 @@ def selftest():
                 fh.write("{}\n")
             check("transcript_files: cwd -> Claude Code's folder name ('.' too) -> files",
                   transcript_files(fake_cwd) == (d, [f1]) and "--cwd" in d)
+            us_cwd = "/fake/my_peer dir"   # '_' and ' ': only Claude Code's rule maps them to '-'
+            d2 = os.path.join(td, notes_config.claude_project_dir(us_cwd))
+            os.makedirs(d2)
+            f2 = os.path.join(d2, "s2.jsonl")
+            with open(f2, "w") as fh:
+                fh.write("{}\n")
+            check("transcript_files: a cwd with '_' and a space uses Claude Code's folder name",
+                  transcript_files(us_cwd) == (d2, [f2]) and d2.endswith("-fake-my-peer-dir"))
         finally:
             TRANSCRIPTS_ROOT = saved_root
 

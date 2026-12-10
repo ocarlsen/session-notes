@@ -423,8 +423,8 @@ def global_shared(cfg):
 
 
 def global_slug():
-    """The folder name of the shared global store: Claude Code's encoding of the home directory
-    (the process HOME, so a sandboxed HOME gets its own)."""
+    """The folder name of the shared global store: session-notes' own encode_project_dir of the
+    home directory (the process HOME, so a sandboxed HOME gets its own). Not Claude Code's name."""
     return encode_project_dir("~")
 
 

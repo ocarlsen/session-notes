@@ -508,26 +508,45 @@ def unmigrated_findings():
     return out
 
 
+def _memory_files(folder):
+    """Names of the regular, non-hidden files directly in `folder` (empty when it is absent)."""
+    try:
+        return sorted(n for n in os.listdir(folder)
+                      if not n.startswith(".") and os.path.isfile(os.path.join(folder, n)))
+    except OSError:
+        return []
+
+
 def old_name_claude_store_findings(cfg=None):
     """One finding per configured scope whose Claude store sits under the OLD folder name
     (notes_config.encode_project_dir, '/' and '.' only) while Claude Code names it by
-    claude_project_dir, and the old folder holds a MEMORY.md: native auto memory reads the new
-    folder, so the old files are never loaded. Silent when the two names agree (the common case),
-    for a shared or custom-store scope, and when the old folder has no MEMORY.md. Nothing is moved."""
+    claude_project_dir, and the old folder's memory/ holds any file (MEMORY.md, RESUME.md, topic
+    files): native auto memory reads the new folder, so the old files are never loaded. A scope
+    with `shared_store = true` gets its own wording: migration reads the new-name folder, so it
+    will not pick the old files up either. Silent when the two names agree (the common case) and
+    for a scope with a custom Claude `store`. Mode-independent: it keys on the Claude default
+    store, never on the current agent's store. Nothing is moved."""
     cfg = cfg or _cfg()
     home = cfg["paths"]["claude_home"]
     out = []
     for s in cfg.get("scopes", []):
-        if s.get("shared_store"):
-            continue
+        if s.get("custom_claude_store"):
+            continue  # the user named the folder
         new = notes_config.store_for({"root": s["root"]}, "claude", cfg)
-        if os.path.abspath(str(s["store"])) != os.path.abspath(new):
-            continue  # a custom store: the user named the folder
         old = os.path.join(home, "projects", notes_config.encode_project_dir(s["root"]), "memory")
-        if os.path.abspath(old) == os.path.abspath(new) or not os.path.isfile(os.path.join(old, "MEMORY.md")):
+        if os.path.abspath(old) == os.path.abspath(new):
             continue
-        out.append(f"OLD STORE NAME {s['name']}: Claude Code reads auto memory from {_display(new)}, but the "
-                   f"MEMORY.md is in {_display(old)}. Move the files from {_display(old)} to {_display(new)}.")
+        files = _memory_files(old)
+        if not files:
+            continue
+        shown = ", ".join(files[:3]) + (f" (+{len(files) - 3} more)" if len(files) > 3 else "")
+        if s.get("shared_store"):
+            out.append(f"OLD STORE NAME {s['name']}: the old-name Claude store {_display(old)} holds {shown}, but "
+                       f"migration to the shared store reads {_display(new)} and will not pick those files up. "
+                       f"Move them from {_display(old)} to {_display(new)} before migrating.")
+        else:
+            out.append(f"OLD STORE NAME {s['name']}: Claude Code reads auto memory from {_display(new)}, but "
+                       f"{shown} is in {_display(old)}. Move the files from {_display(old)} to {_display(new)}.")
     out.extend(_old_name_global_finding(cfg))
     return out
 
@@ -535,7 +554,7 @@ def old_name_claude_store_findings(cfg=None):
 def _old_name_global_finding(cfg):
     """The same finding for the default global Claude store (the home folder). Silent for a custom
     [paths] global_store (claude_global_store then differs from the default), a shared global
-    store, equal names, or an old folder without a MEMORY.md."""
+    store, equal names, or an old folder with no files."""
     if notes_config.global_shared(cfg):
         return []
     home = cfg["paths"]["claude_home"]
@@ -543,10 +562,10 @@ def _old_name_global_finding(cfg):
     old = os.path.join(home, "projects", notes_config.encode_project_dir("~"), "memory")
     if os.path.abspath(str(cfg["paths"].get("claude_global_store", new))) != os.path.abspath(new):
         return []
-    if os.path.abspath(old) == os.path.abspath(new) or not os.path.isfile(os.path.join(old, "MEMORY.md")):
+    if os.path.abspath(old) == os.path.abspath(new) or not _memory_files(old):
         return []
     return [f"OLD STORE NAME global: Claude Code reads the home folder's auto memory from {_display(new)}, but "
-            f"the MEMORY.md is in {_display(old)}. Move the files from {_display(old)} to {_display(new)}, then "
+            f"the files are in {_display(old)}. Move the files from {_display(old)} to {_display(new)}, then "
             f"rerun `rules_block.py global-import` so the global import block points at the new folder."]
 
 
@@ -1656,6 +1675,22 @@ def selftest_encoding(check):
         check(len(got) == 1 and "sp" in got[0] and "My-Proj" in got[0] and "My Proj" in got[0],
               "old-name finding: fires once, naming both folders, when the old folder holds a MEMORY.md")
         check(os.path.isfile(os.path.join(old, "MEMORY.md")), "old-name finding: moves nothing")
+        # F5: a RESUME.md-only old store is reported too; a shared, unmigrated scope gets the migration wording.
+        os.remove(os.path.join(old, "MEMORY.md"))
+        with open(os.path.join(old, "RESUME.md"), "w") as fh:
+            fh.write("# r\n")
+        got = old_name_claude_store_findings(cfg)
+        check(len(got) == 1 and "RESUME.md" in got[0], "old-name finding: an old store holding only RESUME.md is reported")
+        sh_cfg = dict(cfg, scopes=[dict(scopes[0], shared_store=True)])
+        got = old_name_claude_store_findings(sh_cfg)
+        check(len(got) == 1 and "will not pick those files up" in got[0] and "My-Proj" in got[0] and "My Proj" in got[0],
+              "old-name finding: a shared_store scope names the old folder and says migration will not pick it up")
+        # F4: the Claude default store is what counts, not the current agent's store (Codex mode).
+        cx_cfg = dict(cfg, scopes=[dict(scopes[0], store=nc.store_for({"root": root}, "codex", cfg), custom_claude_store="")])
+        check(len(old_name_claude_store_findings(cx_cfg)) == 1,
+              "old-name finding: fires in Codex mode (the scope's store is the Codex store)")
+        cu_cfg = dict(cfg, scopes=[dict(scopes[0], custom_claude_store=os.path.join(d, "mine"))])
+        check(old_name_claude_store_findings(cu_cfg) == [], "old-name finding: silent for a custom Claude store")
         # Global store: a home path with '_' fires, a plain home is silent, a custom global_store is silent.
         for label, home, custom, want in (("underscore home", os.path.join(d, "h_x"), False, 1),
                                           ("plain home", "/plain/home", False, 0),
