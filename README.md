@@ -111,7 +111,7 @@ tmux; `wt` needs git (and `gh` for `wt pr` and `wt merge`). Full detail:
 | `handoff_session` | the session, when you ask for a child session | Starts a new, named session in tmux and records which session launched it. `--prompt` starts it working; `--spec` parks the task until you type in the new pane. |
 | `session_peers` | the session | Lists the live sessions, working or idle. `--tree` shows who launched whom; `--peek` shows one session's screen. |
 | `bcast` | you only, from your shell or a `!` line | Types one line from you into one session (`--to`) or all of them, and logs it. |
-| `session_bus` | the session or a script sends; a hook delivers | Carries messages to and from Codex sessions (Claude Code's own messaging reaches only Claude Code), parked tasks and mail from scripts, and delivers each on the session's next prompt. |
+| `session_bus` | the session or a script sends; a hook delivers | Carries messages to and from Codex CLI sessions (Claude Code's own messaging reaches only Claude Code), parked tasks and mail from scripts, and delivers each on the session's next prompt. |
 | `bus_nudge` | a background loop | Wakes an idle session that has mail, with one fixed line. |
 | `wt new`, `wt pr`, `wt sync` | the session | Cuts a worktree and branch off the default branch, opens the PR, and brings the branch up to date with its base without a force-push. |
 | `wt merge` | the session, after your yes | Merges only on an APPROVE verdict at the PR's head commit, green CI and your yes, then removes the worktree. |
