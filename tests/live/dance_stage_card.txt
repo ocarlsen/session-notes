@@ -16,24 +16,25 @@ Scene 1, Two agents, one setup. Start both agents, then ask both the same questi
   [codex] What is the first heading of your standing rules, and what does your clock line say? Answer from
     what you were given at the start, without running anything.
 
-Scene 2, One memory, both agents. Type in claude only:
-  [claude] Write hello_world.py that prints a greeting. Then run /reflect. Then tell codex on the bus:
-    refresh, write a test for hello_world.py and run it, then reflect, and message me on the bus when you're
-    done. When its message comes back, refresh, run the test yourself and tell me the result.
+Scene 2, One memory, both agents. Claude writes and saves, then Codex picks it up in its own session:
+  [claude] Write hello_world.py that prints a greeting, and run it.
+  [claude] /reflect
+  [codex] $refresh
+  [codex] Write a test for the hello_world.py claude just wrote, run it, then tell claude on the bus that it's done.
+  [codex] $reflect
+The scene ends after Codex has saved and the background loop has woken Claude for Codex's message: nothing
+is typed into Claude for that.
 
-Scene 3, Codex picks up the mail. Nothing to type: bus_nudge wakes codex, codex writes and runs the test,
-saves with its own reflect and messages claude, and bus_nudge wakes claude to check the work.
-
-Scene 4, Leave both agents. Type in both:
+Scene 3, Leave both agents. Type in both:
   [claude] /exit
   [codex] /exit
 
-Scene 5, Both agents remember. Start both agents again, then ask both:
+Scene 4, Both agents remember. Start both agents again, then ask both:
   [claude] claude
   [codex] codex
   [claude] Where were we?
   [codex] Where were we?
 
-Scene 6, One command per agent takes it all back. Type in both, then the uninstall starts by itself:
+Scene 5, One command per agent takes it all back. Type in both, then the uninstall starts by itself:
   [claude] /exit
   [codex] /exit

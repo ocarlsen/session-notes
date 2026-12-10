@@ -1166,7 +1166,7 @@ With `--autotype` the runner is the typist: it types every `[claude]` / `[codex]
 only when its pane is ready (the shell prompt for `claude` / `codex`, an agent's idle input box for anything else, STAGE_READY_LOOKS looks in a row
 and STAGE_ANSWER_GRACE after the previous line), with bcast's own sender (`bcast.send`: the Codex-safe pause before Enter, the read-back of the
 input box, one retried Enter; a line still in the box after that fails the run loudly). A scene ends by itself when its typed panes are idle
-again (the mail pickup, which types nothing, when both agents have been seen working and are idle with no mail coming); a title is held
+again (the memory scene also needs claude to have been woken by bus_nudge with codex's mail, nothing typed into it, and both agents idle with no mail coming; one in which claude is never woken within `STAGE_WAKE_START` fails loudly; a line for the other pane waits for the previous pane to be done); a title is held
 `STAGE_TITLE_HOLD` seconds with no Enter, and a scene's result is not held. `q` still quits. Without `--autotype` it is as below.
 
 Three terminal tabs of your own (the status header prints these too, and the runner prints them with the prompt card at start):
@@ -1179,7 +1179,7 @@ The two session windows are fixed at the filmed size (`window-size manual`), so 
 what is filmed (use a terminal of at least 90 columns by 47 rows to see all of it). Only the control tab needs the status pane to take keys
 (a bare `attach` lands on it). If a tmux of your own is the parent of the tab, run these with `env -u TMUX`.
 
-Scenes (cards): install (the dance's own, one per pane), `Two agents, one setup` (start both agents, ask both the boot question), `One memory, both agents` (claude only: write `hello_world.py`, `/reflect`, hand a test to codex over the bus), `Codex picks up the mail` (nothing typed: bus_nudge wakes codex, then claude), `Leave both agents`, `Both agents remember` (both restarted, `Where were we?`), then the uninstall (`One command per agent takes it all back`: `/exit` in each, then one uninstall per pane). The poem is not in the stage; there is no guard scene (`make dance-watch` keeps both); the screen guard itself still watches every scene.
+Scenes (cards): install (the dance's own, one per pane), `Two agents, one setup` (start both agents, ask both the boot question), `One memory, both agents` (claude writes `hello_world.py` and runs `/reflect`; codex runs `$refresh`, is asked in plain words to test the file and tell claude on the bus, and runs `$reflect`; bus_nudge then wakes claude for the message, and nothing is typed into claude for that: a person's typed words authorize codex, the bus mail alone is only information), `Leave both agents`, `Both agents remember` (both restarted, `Where were we?`), then the uninstall (`One command per agent takes it all back`: `/exit` in each, then one uninstall per pane). The poem is not in the stage; there is no guard scene (`make dance-watch` keeps both); the screen guard itself still watches every scene.
 Each card shows when you press Enter at its title; type its prompts; press Enter again when it is done. A scene is never checked: the status
 row says `DONE`, and the table has only the install, the uninstall and the isolation check.
 

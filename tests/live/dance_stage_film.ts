@@ -73,18 +73,17 @@ const WAKE = { at: /\[bus-nudge\] You have session-bus mail/, text: "bus_nudge, 
 const sceneOf = (id: string) => SCENES.find((x) => x.id === id)!;
 /** The setup scene's two bubbles are the dance film's own (one source): they sit on the boot question each agent was asked. */
 const BOOT = sceneOf("setup").says!.filter((c) => /first heading/.test(c.at.source)).map((c) => ({ text: c.text, side: c.side, at: c.at }));
-const NUDGE_LINE = /\[bus-nudge\] You have session-bus mail/;
 /** The kept scenes, in the runner's order (dance.py STAGE_KEPT). Titles are the dance film's or the runner's own
  *  (STAGE_EXTRA_CHAPTERS); the bubbles on an agent's own output are anchored to text that agent prints (optional: one whose
  *  anchor never shows says nothing). None of the words says a person typed: with --autotype nobody does. */
 const CARDS: StageCard[] = [
   { id: "setup", title: sceneOf("setup").title, sub: sceneOf("setup").sub, bubbles: BOOT },
-  { id: "memory", title: sceneOf("memory").title, sub: "Claude writes a small program, saves what it did, and hands the next step to Codex.",
-    bubbles: [{ side: "claude", at: /Skill\((?:\w+:)?reflect\)/, text: "Claude saves what it did and what comes next." }] },
-  { id: "pickup", title: "Codex picks up the mail", sub: "A background loop wakes Codex for the mail. Codex writes and runs the test, then Claude checks it.",
+  { id: "memory", title: sceneOf("memory").title, sub: "Claude writes a small program and saves it. Codex loads that memory, tests the program and saves too.",
     wake: WAKE,
-    bubbles: [{ side: "codex", at: /\$reflect|skills\/reflect/, text: "Now Codex saves its part." },
-      { side: "claude", at: /Bash\(.*(?:pytest|unittest|test_hello_world)/, after: NUDGE_LINE, text: "Claude checks Codex's work itself, not just its word." }] },
+    bubbles: [{ side: "claude", at: /Skill\((?:\w+:)?reflect\)/, text: "Claude saves what it did and what comes next." },
+      { side: "codex", at: /\/refresh|\$refresh|skills\/refresh/, text: "Codex loads what Claude just saved, without a restart." },
+      { side: "codex", at: /Write a test for the hello_world/, text: "A person's typed words are the go-ahead; bus mail alone is only information." },
+      { side: "codex", at: /\/reflect|\$reflect|skills\/reflect/, after: /Write a test for the hello_world/, text: "Now Codex saves its part." }] },
   { id: "exit", title: "Leave both agents", sub: "Both sessions close, and each pane is its plain shell again." },
   { id: "remember", title: "Both agents remember", sub: "Two brand new sessions are asked where things were left, and answer from the shared memory.",
     bubbles: [{ side: "claude", at: /Where were we\?/, text: "A brand new Claude session, nothing carried over but the memory." },
@@ -240,7 +239,7 @@ const sb: TerminalStoryboard = {
       for (const c of CARDS) {
         await t.chapter(c.title, c.sub);
         await t.showPanes();
-        if (c.wake) await ui.sayAt!({ side: "codex", at: c.wake.at, text: c.wake.text, place: "below" }, INSTALL);
+        if (c.wake) await ui.sayAt!({ side: c.id === "memory" ? "claude" : "codex", at: c.wake.at, text: c.wake.text, place: "below" }, INSTALL);
         for (const b of c.bubbles ?? []) await ui.sayAt!({ ...b, place: "below" }, INSTALL);
       }
       await t.chapter(UNINSTALL.title, UNINSTALL.sub);
