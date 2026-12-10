@@ -83,8 +83,8 @@ check("stage card: one block per kept scene and the uninstall, in order, each un
       == [(str(i), dict(dance.STAGE_CHAPTERS, **dance.STAGE_EXTRA_CHAPTERS)[f]) for i, f in enumerate(dance.STAGE_KEPT + ("uninstall",), 1)],
       str(re.findall(r"^Scene (\d), (.+?)\.", card, re.M)))
 check("stage card: the memory scene is the five approved lines, claude saves, then codex refreshes, tests and saves; there is no pickup scene",
-      all(w in card for w in ("  [claude] Write hello_world.py that prints a greeting, and run it.\n  [claude] /reflect\n  [codex] $refresh\n"
-                              "  [codex] Write a test for the hello_world.py claude just wrote, run it, then tell claude on the bus that it's done.\n"
+      all(w in card for w in ("  [claude] Write hello_world.py that prints a greeting, run it, and commit it.\n  [claude] /reflect\n  [codex] $refresh\n"
+                              "  [codex] Write a test for the hello_world.py claude just wrote, run it, commit it, then tell claude on the bus that it's done.\n"
                               "  [codex] $reflect\n"))
       and "pickup" not in card.lower() and "picks up" not in card.lower() and "pickup" not in dance.STAGE_SCENES
       and 'id: "pickup"' not in film and "Codex picks up the mail" not in film + card + "".join(dance.STAGE_EXTRA_CHAPTERS.values()))

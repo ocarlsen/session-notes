@@ -81,13 +81,13 @@ const CARDS: StageCard[] = [
   { id: "memory", title: sceneOf("memory").title, sub: "Claude writes a small program and saves it. Codex loads that memory, tests the program and saves too.",
     wake: WAKE,
     bubbles: [{ side: "claude", at: /Skill\((?:\w+:)?reflect\)/, text: "Claude saves what it did and what comes next." },
-      { side: "codex", at: /\/refresh|\$refresh|skills\/refresh/, text: "Codex loads what Claude just saved, without a restart." },
+      { side: "codex", at: /\/refresh|\$refresh|skills\/refresh/, text: "Codex loads what Claude just saved, without a restart.", place: "above" },
       { side: "codex", at: /Write a test for the hello_world/, text: "A person's typed words are the go-ahead; bus mail alone is only information." },
       { side: "codex", at: /\/reflect|\$reflect|skills\/reflect/, after: /Write a test for the hello_world/, text: "Now Codex saves its part." }] },
   { id: "exit", title: "Leave both agents", sub: "Both sessions close, and each pane is its plain shell again." },
   { id: "remember", title: "Both agents remember", sub: "Two brand new sessions are asked where things were left, and answer from the shared memory.",
     bubbles: [{ side: "claude", at: /Where were we\?/, text: "A brand new Claude session, nothing carried over but the memory." },
-      { side: "codex", at: /Where were we\?/, text: "Codex, also new, gives the same answer from the same memory." }] },
+      { side: "codex", at: /Where were we\?/, text: "Codex, also new, gives the same answer from the same memory.", place: "above" }] },
 ];
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -240,7 +240,7 @@ const sb: TerminalStoryboard = {
         await t.chapter(c.title, c.sub);
         await t.showPanes();
         if (c.wake) await ui.sayAt!({ side: c.id === "memory" ? "claude" : "codex", at: c.wake.at, text: c.wake.text, place: "below" }, INSTALL);
-        for (const b of c.bubbles ?? []) await ui.sayAt!({ ...b, place: "below" }, INSTALL);
+        for (const b of c.bubbles ?? []) await ui.sayAt!({ place: "below", ...b }, INSTALL);
       }
       await t.chapter(UNINSTALL.title, UNINSTALL.sub);
       await t.showPanes();

@@ -1393,6 +1393,10 @@ class Dance(sl.Live):
             pid = self.panes_of[side]
             self.tmux("respawn-pane", "-k", "-t", pid, "--", "sh", "-c", "exec sleep 86400")
             self.tmux("clear-history", "-t", pid)
+        try:  # after the panes are blanked: the safety action never waits on, or dies of, the diagnostic file
+            self.keep_guard_hit(name, hits)
+        except Exception as e:
+            self.clean_note("guard hit detail not kept (%s)" % type(e).__name__)
         for n in (self.CLAUDE_PANE, self.CODEX_PANE):
             self.tmux("clear-history", "-t", "=%s:" % n)
         self.focused = {}
@@ -1409,6 +1413,16 @@ class Dance(sl.Live):
         self.clean_note("%s (screen guard: the %s pane showed %s; the agent halves are blank until both sessions are clean)"
                         % (STAGE_RETAKE, name, self.stage_hit))
         self.write_status(note="%s (%s). %s" % (STAGE_RETAKE, self.stage_hit, self.stage_note()), **counts)
+
+    def keep_guard_hit(self, name, hits):
+        """Write what the pane showed to a private file (0600, outside the repo and the sandbox) so a hit can be diagnosed
+        without the text or the term ever reaching a screen or a log; the run log gets the path, which holds no secret."""
+        text, srcs = getattr(self, "last_hit", None) or ("", {})
+        path = sl.write_guard_hit(text, hits, srcs, name, os.path.basename(self.root), getattr(self, "leak_terms_path", None))
+        if path:
+            home = os.path.expanduser("~")
+            path = "~" + path[len(home):] if path.startswith(home.rstrip("/") + "/") else os.path.basename(path)
+        self.clean_note("guard hit detail kept in %s" % (path or "(could not be written)"))
 
     def stage_clean(self):
         """True when neither agent session shows anything the guard looks for, on screen or in scrollback."""
@@ -3237,6 +3251,7 @@ def stage_offline_checks(check, ns):
         d.shared = {"err": None}
         nudged = []
         d.start_nudge = lambda: (nudged.append(1), setattr(d, "nudge_up", True))[1]
+        d.keep_guard_hit = lambda name, hits: None  # the older trip_guard checks never write under the process HOME
         return d, calls, sends, launches, nudged
 
     def quiet(fn, *a):
@@ -3567,6 +3582,95 @@ def stage_offline_checks(check, ns):
         check("stage: stage_clean is true on clean sessions", d2.stage_clean() is True)
         shutil.rmtree(d2.root, ignore_errors=True)
     finally:
+        shutil.rmtree(d.root, ignore_errors=True)
+
+    # -- a stage guard hit keeps the pane's text in a PRIVATE file, and nothing of the term reaches a screen or a log
+    d, calls, sends, launches, nudged = rig()
+    del d.keep_guard_hit  # this block exercises the real writer (the rig stubs it), under a temp HOME
+    saved_home = os.environ.get("HOME")
+    ghome = tempfile.mkdtemp(prefix="sn-guardhit-")
+    try:
+        os.environ["HOME"] = ghome
+        terms = os.path.join(ghome, "terms.txt")
+        with open(terms, "w") as fh:
+            fh.write("# comment\nfirstterm\n\n!allowed phrase\nw:Wordy\nplantedterm\n")
+        spec = sl.load_leak_spec(terms)
+        d.needles = sl.screen_needles([], [], [], spec[0], spec[2], spec[1])
+        d.leak_terms_path = terms
+        pane_text = "line one\nsomething PLANTEDTERM here\nCodex resume abc"
+        hits, srcs = sl.screen_hit_scan(pane_text, d.needles)
+        d.last_hit = (pane_text, srcs)
+        d.focused = {"claude": "claude", "codex": "codex"}
+        d.panes |= {"claude", "codex"}
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            d.trip_guard("codex", hits)
+        gdir = sl.guard_hits_dir(ghome)
+        files = sorted(os.listdir(gdir)) if os.path.isdir(gdir) else []
+        body = open(os.path.join(gdir, files[0])).read() if files else ""
+        check("stage guard hit: the hit is a leak term and the pane text and class are kept in one file",
+              hits == ["leak term"] and len(files) == 1 and pane_text in body and "classes: leak term" in body, str((hits, files)))
+        check("stage guard hit: the file is 0600 and its directory 0700",
+              bool(files) and oct(os.stat(os.path.join(gdir, files[0])).st_mode & 0o777) == "0o600" and oct(os.stat(gdir).st_mode & 0o777) == "0o700")
+        check("stage guard hit: the source is the needle class and the 0-based terms file line (plantedterm is line 5), not the term",
+              "needle class terms, index 1, terms file line 5 (0-based)" in body, body)
+        with open(os.path.join(d.logs, "clean-panes.txt")) as fh:
+            runlog = fh.read()
+        shown = out.getvalue() + err.getvalue() + runlog + json.dumps(d.status_log)
+        check("stage guard hit: NEGATIVE control, the term and the pane text reach no stdout, stderr, run log or status line",
+              "plantedterm" not in shown.lower() and "something" not in shown and "guard hit detail kept in" in runlog and files[0] in runlog, shown)
+        user = os.path.basename(os.path.expanduser("~")) or "?"
+        check("stage guard hit: NEGATIVE control, the logged path is ~-relative: neither the home nor the user name is in the run log or stderr",
+              "guard hit detail kept in ~/" in runlog and ghome not in shown and "/Users/" not in runlog
+              and (user in ("?", "") or user.lower() not in (runlog + err.getvalue()).lower()), runlog)
+        # the isolation scan reads the state home; the guard-hit file (whose pane text shows the run root) must be outside it
+        rootname = os.path.basename(d.root)
+        pane2 = "prompt %s$ ls\n" % d.root
+        p2 = sl.write_guard_hit(pane2, ["home"], {}, "claude", rootname, None, home=ghome)
+        found = sl.scan_for_sandbox(ghome, [rootname, "tok"], 0)
+        gd = os.path.realpath(sl.guard_hits_dir(ghome))
+        under = [r for r in sl.scan_roots(ghome) if gd == os.path.realpath(r) or gd.startswith(os.path.realpath(r) + os.sep)]
+        check("stage guard hit: a guard-hit file naming the run root is not found by the isolation scan, and its dir is under no scan root",
+              bool(p2) and rootname in open(p2).read() and found == [] and under == [], str((found, under)))
+        # a raising writer still blanks the panes and never propagates
+        d.keep_guard_hit = lambda name, hits: (_ for _ in ()).throw(UnicodeEncodeError("utf-8", "x", 0, 1, "boom"))
+        calls.clear()
+        out3, err3 = io.StringIO(), io.StringIO()
+        raised = None
+        try:
+            with contextlib.redirect_stdout(out3), contextlib.redirect_stderr(err3):
+                d.trip_guard("claude", ["username"])
+        except Exception as e:
+            raised = e
+        check("stage guard hit: a raising writer is caught (class name noted) and the panes are still blanked",
+              raised is None and sum(1 for c in calls if c[0] == "respawn-pane") == 2 and "UnicodeEncodeError" in err3.getvalue(),
+              str((raised, err3.getvalue())))
+        del d.keep_guard_hit
+        wl = sl.screen_hit_scan("a Wordy day", d.needles)
+        check("stage guard hit: a `w:` word entry maps to its own terms file line (4)",
+              sl.terms_file_line(terms, "words", wl[1]["leak term"][1]) == 4, str(wl))
+    finally:
+        if saved_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = saved_home
+        shutil.rmtree(ghome, ignore_errors=True)
+        shutil.rmtree(d.root, ignore_errors=True)
+
+    # a direct run: the older trip_guard checks (rig stubs the writer) leave nothing under the process HOME
+    d, calls, sends, launches, nudged = rig()
+    h4 = tempfile.mkdtemp(prefix="sn-guardhit-direct-")
+    saved_home = os.environ.get("HOME")
+    try:
+        os.environ["HOME"] = h4
+        quiet(d.trip_guard, "claude", ["username"])
+        check("stage: a trip_guard in the rig writes no guard-hit file under HOME", not os.path.exists(sl.guard_hits_dir(h4)))
+    finally:
+        if saved_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = saved_home
+        shutil.rmtree(h4, ignore_errors=True)
         shutil.rmtree(d.root, ignore_errors=True)
 
     # -- follow-ups to the review of the stage: hits reach the film, the end waits, the status pane, history, excludes
@@ -3960,8 +4064,8 @@ def stage_offline_checks(check, ns):
           and [t for _p, t in real_lines["setup"][:2]] == ["claude", "codex"] and real_lines["setup"][2][1] == real_lines["setup"][3][1]
           and real_lines["exit"][0][1] == "/exit" == real_lines["uninstall"][1][1] and real_lines["remember"][2][1] == "Where were we?"
           and [t for _p, t in real_lines["memory"]] == [
-              "Write hello_world.py that prints a greeting, and run it.", "/reflect", "$refresh",
-              "Write a test for the hello_world.py claude just wrote, run it, then tell claude on the bus that it's done.", "$reflect"],
+              "Write hello_world.py that prints a greeting, run it, and commit it.", "/reflect", "$refresh",
+              "Write a test for the hello_world.py claude just wrote, run it, commit it, then tell claude on the bus that it's done.", "$reflect"],
           str(real_lines))
     check("autotype: NEGATIVE control, no line the real card types into the codex pane starts with a slash",
           not [t for v in real_lines.values() for p, t in v if p == "codex" and t.startswith("/") and t not in STAGE_CODEX_SLASH], str(real_lines))

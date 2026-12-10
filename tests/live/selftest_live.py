@@ -698,27 +698,101 @@ def _screen_views(text):
 
 def screen_hits(text, needles):
     """Classes (never the matched text) of everything in `text` the guard forbids on screen."""
+    return screen_hit_scan(text, needles)[0]
+
+
+def screen_hit_scan(text, needles):
+    """(classes, sources). `sources` maps a hit class to (needle class, 0-based index in that needle list) of the FIRST
+    needle that matched: where to look, never the needle itself."""
     hits = []
+    src = {}
     views = _screen_views(text)
     lows = [v.lower() for v in views]
     for cls in ("home", "username", "hostname"):
-        if any(n.lower() in low for n in needles.get(cls, []) for low in lows):
-            hits.append(cls)
+        for k, n in enumerate(needles.get(cls, [])):
+            if any(n.lower() in low for low in lows):
+                hits.append(cls)
+                src[cls] = (cls, k)
+                break
     allow = needles.get("allow", [])
-    term_hit = any(rx.search(v) for rx in needles.get("words", []) for v in views)
+    term_hit = False
+    for k, rx in enumerate(needles.get("words", [])):
+        if any(rx.search(v) for v in views):
+            term_hit = True
+            src["leak term"] = ("words", k)
+            break
     for low in lows:
-        for t in needles.get("terms", []):
+        for k, t in enumerate(needles.get("terms", [])):
             t = t.lower()
             i = low.find(t)
             while i != -1 and not term_hit:
                 if not leak_scan_ref()._inside_allowed(low, i, i + len(t), allow):
                     term_hit = True
+                    src["leak term"] = ("terms", k)
                 i = low.find(t, i + 1)
     if term_hit:
         hits.append("leak term")
     if any(KEY_RE.search(v) for v in views):
         hits.append("key shaped string")
-    return hits
+        src["key shaped string"] = ("key pattern", 0)
+    return hits, src
+
+
+def terms_file_line(path, kind, index):
+    """0-based line number in the leak-terms file of the index-th `terms` (plain) or `words` (`w:`) entry, read by the
+    rules leak_scan.load_terms uses; None when the file or the entry is not there."""
+    n = -1
+    try:
+        with open(path) as fh:
+            for ln, line in enumerate(fh):
+                line = line.rstrip("\n").strip()
+                if not line or line.startswith("#") or line.startswith("!"):
+                    continue
+                if line.startswith("w:"):
+                    if kind == "words" and line[2:].strip():
+                        n += 1
+                elif kind == "terms":
+                    n += 1
+                if n == index:
+                    return ln
+    except OSError:
+        return None
+    return None
+
+
+def guard_hits_dir(home=None):
+    """A SIBLING of the state home, never under it: the isolation scan reads every file under
+    ~/.local/state/session-notes for the sandbox's name, and a guard hit file holds pane text that often shows it."""
+    return os.path.join(home or os.path.expanduser("~"), ".local", "state", "session-notes-dance", "guard-hits")
+
+
+def write_guard_hit(text, hits, sources, pane, run, terms_path=None, home=None):
+    """Keep what a guard hit saw, for diagnosis, in a PRIVATE file outside the repo and the sandbox (dir 0700, file 0600):
+    the pane's full captured text, the hit classes, a UTC timestamp and, per class, which needle (class and index; for the
+    leak terms the 0-based line of the terms file), never the needle. Returns the path, or None when it cannot be written."""
+    d = guard_hits_dir(home)
+    try:
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        os.chmod(d, 0o700)
+        n = 0
+        while os.path.exists(os.path.join(d, "%s-%d.txt" % (run, n))):
+            n += 1
+        path = os.path.join(d, "%s-%d.txt" % (run, n))
+        lines = ["time: %s" % time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "pane: %s" % pane,
+                 "classes: %s" % ", ".join(hits)]
+        for cls in hits:
+            kind, idx = sources.get(cls, ("?", 0))
+            ln = terms_file_line(terms_path, kind, idx) if terms_path and kind in ("terms", "words") else None
+            lines.append("source: %s -> needle class %s, index %d%s" % (
+                cls, kind, idx, ", terms file line %d (0-based)" % ln if ln is not None else ""))
+        lines += ["--- pane text ---", text]
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write("\n".join(lines) + "\n")
+        os.chmod(path, 0o600)
+        return path
+    except OSError:
+        return None
 
 
 def leak_scan_ref():
@@ -2691,6 +2765,8 @@ class Live:
         self.hold_final = not getattr(a, "no_hold_final", False)
         spec = load_leak_spec(a.leak_terms) if getattr(a, "leak_terms", None) else ([], [], [])
         self.leak_terms = spec[0]
+        self.leak_terms_path = getattr(a, "leak_terms", None)
+        self.last_hit = None
         homes, names = real_identity()
         self.user = names[0] if names else ""
         self.needles = screen_needles([self.real_home] + homes, names, host_names(), spec[0], spec[2], spec[1])
@@ -3028,8 +3104,10 @@ class Live:
         self.last_scan = now
         for name in ("status", "claude", "codex"):
             r = self.tmux("capture-pane", "-p", "-J", "-t", self.panes_of[name])
-            hits = screen_hits(r.stdout if r.returncode == 0 else "", self.needles)
+            text = r.stdout if r.returncode == 0 else ""
+            hits, srcs = screen_hit_scan(text, self.needles)
             if hits:
+                self.last_hit = (text, srcs)
                 self.trip_guard(name, hits)
 
     def trip_guard(self, name, hits):
