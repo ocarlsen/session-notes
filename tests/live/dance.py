@@ -527,6 +527,23 @@ def timeline_lines(msgs, width=86):
     return out
 
 
+def stable_launcher(real, name, home):
+    """The path to start `name` by: the launcher `<home>/.local/bin/<name>` when it exists, is executable and resolves to the
+    SAME binary as `real` (find_real_binary resolves every link, so `real` is a versioned release path whose platform
+    triple can contain a private term, and the pane shows that path in the function it prints). Otherwise `real` itself:
+    on a machine with no such launcher nothing changes, and the offline guard check (tests/test_stage_guard.py) says
+    whether the shown text is still clean there."""
+    if not real:
+        return real
+    cand = os.path.join(home, ".local", "bin", name)
+    try:
+        if os.path.isfile(cand) and os.access(cand, os.X_OK) and os.path.realpath(cand) == os.path.realpath(real):
+            return cand
+    except OSError:
+        pass
+    return real
+
+
 class Dance(sl.Live):
     FEATURES = FEATURES
     CHAPTERS = CHAPTERS
@@ -542,6 +559,8 @@ class Dance(sl.Live):
         super().__init__(a)
         if "SELFTEST_CLAUDE_MODEL" not in os.environ:
             self.claude_model = "sonnet"  # the plan: Sonnet for Claude, gpt-6.2-sol for Codex
+        if not os.environ.get("SELFTEST_CODEX_BIN"):
+            self.codex_bin = stable_launcher(self.codex_bin, "codex", self.real_home)
         self.stage = bool(getattr(a, "stage", False))
         self.stage_hit = None       # the guard classes of a hit the stage is still blanked for
         self.stage_checked = 0.0
@@ -3382,6 +3401,23 @@ def stage_offline_checks(check, ns):
         finally:
             d.claude_bin, d.codex_bin = saved_bins
             d.stage_shell_script()
+        lh = tempfile.mkdtemp(prefix="sn-launcher-", dir=d.root)
+        rel = os.path.join(lh, "releases", "1.0.0-triple", "bin")
+        os.makedirs(rel)
+        real_bin = os.path.join(rel, "codex")
+        with open(real_bin, "w") as fh:
+            fh.write("\x7fELF-not-a-script\n")
+        os.chmod(real_bin, 0o755)
+        os.makedirs(os.path.join(lh, ".local", "bin"))
+        check("stage: with no launcher on the home the resolved path is kept (nothing changes on such a machine)",
+              stable_launcher(real_bin, "codex", lh) == real_bin and stable_launcher(None, "codex", lh) is None)
+        os.symlink(real_bin, os.path.join(lh, ".local", "bin", "codex"))
+        check("stage: a launcher that resolves to the same binary is what the shown function starts (the release path stays off screen)",
+              stable_launcher(real_bin, "codex", lh) == os.path.join(lh, ".local", "bin", "codex"))
+        other = os.path.join(rel, "other")
+        shutil.copy(real_bin, other)
+        check("stage: NEGATIVE control, a launcher that resolves to a different binary is not used",
+              stable_launcher(other, "codex", lh) == other)
         if shutil.which("zsh"):
             zenv = {"HOME": d.root, "ZDOTDIR": os.path.join(d.root, "stage-zdot"), "PATH": "/usr/bin:/bin", "TERM": "dumb"}
             def zshell():

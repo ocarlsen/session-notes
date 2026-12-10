@@ -1,7 +1,7 @@
-.PHONY: test leak check hooks drift selftest-live selftest-watch dance-watch dance-stage
+.PHONY: test leak check hooks drift selftest-live selftest-watch dance-watch dance-stage stage-guard
 
 # Everything CI runs, plus the private-term leak scan.
-check: test leak
+check: test leak stage-guard
 
 test:
 	sh tests/run_selftests.sh
@@ -9,6 +9,11 @@ test:
 
 leak:
 	python3 tests/leak_scan.py
+
+# The dance stage's on-screen function text against the REAL screen-guard needles (needs the real HOME and the leak-terms
+# file; prints a skip line without it). Read-only.
+stage-guard:
+	python3 tests/test_stage_guard.py
 
 # Upstream changes not yet ported or marked local-only (maintainers with an upstream config).
 drift:

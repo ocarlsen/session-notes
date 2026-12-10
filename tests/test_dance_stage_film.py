@@ -91,6 +91,11 @@ check("stage card: the memory scene is the five approved lines, claude saves, th
 check("stage film: the memory card carries the wake caption and the bubbles for claude's save, codex's refresh, the go-ahead line and codex's save",
       all(w in cards for w in ("wake: WAKE", "Claude saves what it did and what comes next.", "Codex loads what Claude just saved, without a restart.",
                                "A person's typed words are the go-ahead; bus mail alone is only information.", "Now Codex saves its part.")))
+check("stage film: the memory card has the hello world bubble anchored to the card's own line, and the boot bubbles carry a `to` from the card's question",
+      "Claude writes a hello world program." in film and "cardLine(sceneOf(\"memory\").title" in film and "HELLO" in cards
+      and "tailOf(BOOT_QUESTION(" in film and "Write hello_world.py" not in film)
+check("stage film: the wake and every bubble wait for their target's row to hold still (rowOf) and are skipped, with a log line, when it never does",
+      "rowOf" in flow and "ROW_STABLE_MS" in flow and "caption skipped" in flow)
 check("stage card: the poem is gone from the stage (card, plan, storyboard)",
       "poem" not in card.lower() and "poem" not in code.lower() and "poem" not in "".join(dance.STAGE_SCENES))
 check("stage card: scene 4 restarts both agents by hand-typed names and asks Where were we?",

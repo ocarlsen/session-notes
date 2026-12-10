@@ -74,6 +74,9 @@ export type UI = {
   shows?(at: RegExp, side: Side, after?: RegExp): boolean;
   /** The caption of a Say, on its side, framed on its target. */
   sayAt?(say: Say, scene: Scene): Promise<void>;
+  /** The screen row (0-based) of the newest line matching `at` on that side, null when it is not there. Absent in a test or an
+   *  older UI: then a caption does not wait for its target's row to hold still. */
+  rowOf?(at: RegExp, side: Side, after?: RegExp): number | null;
   /** Plays what fn waits for at `speed` times, badged. */
   fast<T>(speed: number, fn: () => Promise<T>): Promise<T>;
   /** Removes what fn waits for from the film (all but its last half second), with NO badge: only ever the viewer's own
@@ -163,6 +166,15 @@ export function makeUi(t: any, real: boolean): UI {
       let from = -1;
       rows.forEach((r, i) => { if (after.test(r)) from = i; });
       return from >= 0 && rows.slice(from + 1).some((r) => at.test(r));
+    },
+    rowOf: (at, side, after) => {
+      const c = colsOf(side);
+      if (c === null) return null;
+      const rows = rowsIn(t.paneScreen("watch"), c);
+      let from = -1;
+      if (after) rows.forEach((r, i) => { if (after.test(r)) from = i; });
+      for (let i = rows.length - 1; i > from; i--) if (at.test(rows[i]!)) return i;
+      return null;
     },
     sayAt: async (s) => {
       const c = colsOf(s.side);
@@ -353,8 +365,8 @@ export type StageCard = { id: string; title: string; sub: string;
    *  line, never to a time, and played outside any cut or fast span (the span ends when the line shows). */
   wake?: { at: RegExp; text: string };
   /** Bubbles on an agent's own output, each said once, the first time its target is on screen (optional: one whose anchor never
-   *  shows is not a failure, the take just has no bubble there). `after`, `side` and `place` are a Say's (place defaults to below; an anchor at the bottom of its pane says "above"). */
-  bubbles?: { text: string; side: Side; at: RegExp; after?: RegExp; place?: Say["place"] }[] };
+   *  shows is not a failure, the take just has no bubble there). `after`, `side` and `place` are a Say's (place defaults to below; an anchor at the bottom of its pane says "above"). `to` frames from `at` through the first later line matching it (a wrapped line), and the bubble is said only once both show. */
+  bubbles?: { text: string; side: Side; at: RegExp; to?: RegExp; after?: RegExp; place?: Say["place"] }[] };
 
 /** The idle rule of a stage scene's live window, while the viewer types and the agents answer at 1x.
  *  A stretch is STILL when the watch screen has not changed (stillSig) for `stillMs`. A still stretch is the AGENTS' time
@@ -372,7 +384,7 @@ export const STAGE_IDLE = {
   /** The longest a scene's window may last before the film gives up on it. */
   sceneMs: 7200000,
 };
-export type IdleRule = typeof STAGE_IDLE;
+export type IdleRule = typeof STAGE_IDLE & { rowStableMs?: number; rowMaxMs?: number };
 
 /** The watch screen with what moves on its own taken out, so a thinking agent reads as a still screen: the cell that
  *  carries a running turn's hint ("esc to interrupt", with its spinner, timer and token count) and every duration
@@ -388,6 +400,9 @@ const ART = /[\u2580-\u259f\u2800-\u28ff]/g;
 
 /** The wake caption waits for the watch screen to be unchanged this long (at most SETTLE_MAX_MS) before it is said. */
 export const SETTLE_MS = 800, SETTLE_MAX_MS = 8000;
+/** And its target's own row must have stayed the same row for ROW_STABLE_MS (a line that scrolls as an agent starts its turn is
+ *  still moving even when the rest of the screen reads as calm). Not stable within ROW_MAX_MS: the caption is skipped and logged. */
+export const ROW_STABLE_MS = 1200, ROW_MAX_MS = 10000;
 
 /** Waits out a stage scene's live window (until `over`), cutting or speeding up its still stretches (STAGE_IDLE). Each
  *  stretch is one span that lasts until the screen changes, `over` is true, or the busy reading flips (then the other kind
@@ -396,7 +411,7 @@ export const SETTLE_MS = 800, SETTLE_MAX_MS = 8000;
 export async function watchLive(io: IO, ui: UI, over: () => boolean, rule: IdleRule = STAGE_IDLE, wake?: StageCard["wake"],
   bubbles: NonNullable<StageCard["bubbles"]> = []): Promise<boolean> {
   const end = Date.now() + rule.sceneMs;
-  type Pending = { at: RegExp; text: string; side?: Side; after?: RegExp; place?: Say["place"] };
+  type Pending = { at: RegExp; to?: RegExp; text: string; side?: Side; after?: RegExp; place?: Say["place"] };
   /** Captions still to say: the wake line (either pane) first, then each bubble. Each is said once. */
   const pending: Pending[] = [...(wake ? [{ at: wake.at, text: wake.text }] : []), ...bubbles];
   /** The first pending caption whose target is on screen now, and the side it is on. */
@@ -404,7 +419,7 @@ export async function watchLive(io: IO, ui: UI, over: () => boolean, rule: IdleR
     if (!ui.shows) return undefined;
     for (let i = 0; i < pending.length; i++) {
       const p = pending[i]!;
-      const side = (p.side ? [p.side] : (["claude", "codex"] as Side[])).find((sd) => ui.shows!(p.at, sd, p.after));
+      const side = (p.side ? [p.side] : (["claude", "codex"] as Side[])).find((sd) => ui.shows!(p.at, sd, p.after) && (!p.to || ui.shows!(p.to, sd, p.at)));
       if (side) return { i, side };
     }
     return undefined;
@@ -434,8 +449,23 @@ export async function watchLive(io: IO, ui: UI, over: () => boolean, rule: IdleR
       }
       const again = dueNow();
       if (!again) { io.freeze(false); sig = sigNow(); since = Date.now(); continue; }  // it scrolled away while settling: look again
-      const p = pending.splice(again.i, 1)[0]!;
-      try { await ui.sayAt({ text: p.text, side: again.side, at: p.at, after: p.after, place: p.place ?? "below" }, { id: "wake", title: "", sub: "", caps: [] }); } finally { io.freeze(false); }
+      const p = pending[again.i]!;
+      if (ui.rowOf) {  // the target's row must hold still too: TourKit fails a caption whose target moves while it is shown
+        const stableMs = rule.rowStableMs ?? ROW_STABLE_MS, giveUpAt = Date.now() + (rule.rowMaxMs ?? ROW_MAX_MS);
+        let row = ui.rowOf(p.at, again.side, p.after), rowSince = Date.now();
+        while (row !== null && Date.now() - rowSince < stableMs && Date.now() < giveUpAt) {
+          await io.sleep(100);
+          const cur = ui.rowOf(p.at, again.side, p.after);
+          if (cur !== row) { row = cur; rowSince = Date.now(); }
+        }
+        if (row === null || Date.now() - rowSince < stableMs) {  // gone, or never stopped moving: no drifting caption
+          pending.splice(again.i, 1);
+          console.log(`film: caption skipped, its target ${row === null ? "scrolled away" : "never held still"}: ${p.text}`);
+          io.freeze(false); sig = sigNow(); since = Date.now(); continue;
+        }
+      }
+      pending.splice(again.i, 1);
+      try { await ui.sayAt({ text: p.text, side: again.side, at: p.at, to: p.to, after: p.after, place: p.place ?? "below" }, { id: "wake", title: "", sub: "", caps: [] }); } finally { io.freeze(false); }
       sig = sigNow();
       since = Date.now();
       continue;
