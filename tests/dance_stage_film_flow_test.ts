@@ -321,6 +321,31 @@ check("the table is reached, and nothing says a scene passed", final && st.phase
     saidAt > 0 && saidAt - lastChange >= SETTLE_MS - 150 && saidScreen === screen, JSON.stringify({ gap: saidAt - lastChange, SETTLE_MS }));
 }
 
+// ---- I2: the wake caption also waits for its target's ROW to hold still; a row that never does is skipped and logged
+{
+  const rule: IdleRule = { stillMs: 100, fastSpeed: 6, pollMs: 10, maxAgeMs: 300, sceneMs: 6000, rowStableMs: 300, rowMaxMs: 1500 };
+  const wake = { at: /\[bus-nudge\] You have/, text: "bus_nudge wakes the agent" };
+  const run = async (moving: boolean) => {
+    let row = 36, over = false, saidAt = 0, saidRow = -1, lastMove = 0;
+    const ioW: IO = { ...io, status: () => ({ id: "poem", phase: "running", agents_busy: true, agents_busy_at: Date.now() / 1000 }),
+      freeze: () => {}, until: async (ok, ms, every = 10) => { const end = Date.now() + ms; while (!ok()) { if (Date.now() > end) return false; await sleep(every); } return true; } };
+    const uiW: UI = { ...ui, screen: () => "codex idle | still", fast: (_s, fn) => fn(), cut: (fn) => fn(),
+      shows: (at, side) => side === "codex" && at.test("[bus-nudge] You have mail"),
+      rowOf: () => row,
+      sayAt: async () => { saidAt = Date.now(); saidRow = row; over = true; } };
+    const w = watchLive(ioW, uiW, () => over, rule, wake);
+    const mover = (async () => { for (let i = 0; i < (moving ? 40 : 3); i++) { await sleep(60); if (moving || i < 3) { row -= 1; lastMove = Date.now(); } } })();
+    if (moving) { await mover; over = true; } else { await mover; }
+    await w;
+    return { saidAt, saidRow, lastMove };
+  };
+  const settled = await run(false);
+  check("I2: a moving target is not captioned until its row has held still, then it is said on the settled row",
+    settled.saidAt > 0 && settled.saidAt - settled.lastMove >= 250 && settled.saidRow === 33, JSON.stringify(settled));
+  const drifting = await run(true);
+  check("I2: NEGATIVE control, a target that never holds still within the bound is skipped, not shown drifting", drifting.saidAt === 0, JSON.stringify(drifting));
+}
+
 // ---- J: Codex's and Claude's animated welcome art does not make a still screen read as moving
 {
   const logoA = "\u2590\u259b\u2588\u2588\u2588\u259c\u258c  Claude Code v2\n\u2819\u2839\u28b8 OpenAI Codex\n$ ready";
@@ -400,5 +425,45 @@ check("the table is reached, and nothing says a scene passed", final && st.phase
   const rule: IdleRule = { stillMs: 100, fastSpeed: 6, pollMs: 10, maxAgeMs: 300, sceneMs: 6000 };
   const done = await Promise.race([playStageScene(io, uiN, sc, undefined, rule).then(() => true), sleep(3000).then(() => false)]);
   check("N: a runner already past its title (running, same id) still gets its card, played with the runner stopped", done && calls.length === 1 && calls[0]!.endsWith("frozen=true"), JSON.stringify(calls));
+}
+
+// ---- O: the storyboard's bubbles on typed lines come from the card: the boot question's frame covers both rows, the hello line has its bubble
+{
+  const film = await import("./live/dance_stage_film.ts");
+  const { readFileSync } = await import("node:fs");
+  const cardText = readFileSync(new URL("./live/dance_stage_card.txt", import.meta.url), "utf8");
+  const lines = film.cardLines(cardText);
+  const q = lines["Two agents, one setup"]!.find((l) => l.pane === "claude" && /first heading/.test(l.text))!.text;
+  // the agent's TUI breaks the question into rows at its width; try several widths, as the two agents differ
+  const wrap = (text: string, w: number) => { const rows: string[] = []; let cur = ""; for (const wd of text.split(" ")) { if ((cur + " " + wd).trim().length > w) { rows.push(cur); cur = wd; } else cur = (cur + " " + wd).trim(); } rows.push(cur); return rows; };
+  const boot = film.CARDS.find((c) => c.id === "setup")!.bubbles!;
+  const two = [70, 76, 82].every((w) => {
+    const rows = wrap(q, w);
+    return rows.length >= 2 && boot.length === 2 && boot.every((b) => b.to && b.at.test(rows[0]!) && !b.to.test(rows[0]!) && b.to.test(rows[rows.length - 1]!) && !b.at.test(rows[rows.length - 1]!) && b.place === "below");
+  });
+  check("O: the boot bubbles frame from the question's first row through its LAST row (a `to` that matches the tail and not the first row), bubble below", two, JSON.stringify(boot.map((b) => [String(b.at), String(b.to), b.place])));
+  check("O: NEGATIVE control, a `to` made from the question's first words would match its first row", film.headOf(q, 3).test(wrap(q, 76)[0]!));
+  const hello = lines["One memory, both agents"]!.find((l) => l.pane === "claude")!.text;
+  const hb = film.CARDS.find((c) => c.id === "memory")!.bubbles!.find((b) => b.text === "Claude writes a hello world program.");
+  check("O: the memory card has the requested bubble on Claude's hello world line, anchored to the card's own line",
+    !!hb && hb.side === "claude" && hello === "Write hello_world.py that prints a greeting, run it, and commit it." && hb.at.test(hello) && !hb.at.test("Write a test for the hello_world.py"),
+    JSON.stringify(hb));
+}
+
+// ---- P: a bubble with a `to` is said only once the later row shows too
+{
+  const rule: IdleRule = { stillMs: 100, fastSpeed: 6, pollMs: 10, maxAgeMs: 300, sceneMs: 6000 };
+  let rows = ["What is the first heading"], over = false, said = 0, sawBoth = false;
+  const ioW: IO = { ...io, status: () => ({ id: "setup", phase: "running", agents_busy: true, agents_busy_at: Date.now() / 1000 }), freeze: () => {},
+    until: async (ok, ms, every = 10) => { const end = Date.now() + ms; while (!ok()) { if (Date.now() > end) return false; await sleep(every); } return true; } };
+  const uiW: UI = { ...ui, screen: () => rows.join("\n"), fast: (_s, fn) => fn(), cut: (fn) => fn(),
+    shows: (at, side, after) => { if (side !== "claude") return false; const i = after ? rows.map((r) => after.test(r)).lastIndexOf(true) : -1; return (after && i < 0) ? false : rows.slice(i + 1).some((r) => at.test(r)); },
+    sayAt: async () => { said++; sawBoth = rows.length === 2; over = true; } };
+  const w = watchLive(ioW, uiW, () => over, rule, undefined, [{ side: "claude", at: /first heading/, to: /anything/, text: "b" }]);
+  await sleep(400);
+  const before = said;
+  rows = ["What is the first heading", "without running anything."];
+  await w;
+  check("P: a bubble with `to` waits for the later row, then is said once", before === 0 && said === 1 && sawBoth, JSON.stringify({ before, said, sawBoth }));
 }
 process.exit(bad ? 1 : 0);

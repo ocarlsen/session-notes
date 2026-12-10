@@ -30,7 +30,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { closeSync, existsSync, lstatSync, mkdtempSync, openSync, readFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { guardSignals, makeEnder, makeUi, playScene, playStageEnd, playStageScene, type IO, type Say, type Scene, type StageCard } from "./dance_film_flow.ts";
+import { esc, guardSignals, makeEnder, makeUi, playScene, playStageEnd, playStageScene, type IO, type Say, type Scene, type StageCard } from "./dance_film_flow.ts";
 import { SCENES } from "./dance_film.ts";
 
 type TermTour = any;
@@ -71,16 +71,49 @@ const UNINSTALL: Scene = (() => {
 /** The first bus_nudge wake line in a pane gets one caption, anchored to the line itself. */
 const WAKE = { at: /\[bus-nudge\] You have session-bus mail/, text: "bus_nudge, a background loop, wakes the agent when mail arrives." };
 const sceneOf = (id: string) => SCENES.find((x) => x.id === id)!;
-/** The setup scene's two bubbles are the dance film's own (one source): they sit on the boot question each agent was asked. */
-const BOOT = sceneOf("setup").says!.filter((c) => /first heading/.test(c.at.source)).map((c) => ({ text: c.text, side: c.side, at: c.at }));
+/** The lines the card has each pane type, by scene card title (dance.py stage_card_lines, same rules: a `Scene N, <title>.` header,
+ *  `  [claude] text` / `  [codex] text` lines, a deeper-indented line continues the one above). The card file is the one source of
+ *  every typed line: no prompt text is copied into this film. */
+export function cardLines(text: string): Record<string, { pane: string; text: string }[]> {
+  const out: Record<string, { pane: string; text: string }[]> = {};
+  let cur: { pane: string; text: string }[] | null = null, open = false;
+  for (const raw of text.split("\n")) {
+    const head = /^Scene \d+, (.+?)\.(?: |$)/.exec(raw), m = /^  \[(claude|codex)\] (.*)$/.exec(raw);
+    if (head) { cur = out[head[1]!] = out[head[1]!] ?? []; open = false; }
+    else if (m && cur) { cur.push({ pane: m[1]!, text: m[2]!.trim() }); open = true; }
+    else if (open && cur && raw.startsWith("    ") && raw.trim()) cur[cur.length - 1]!.text += " " + raw.trim();
+    else open = false;
+  }
+  return out;
+}
+const CARD = cardLines(readFileSync(CARD_FILE, "utf8"));
+const wordsRx = (words: string[]) => new RegExp(words.map(esc).join("\\s+"));
+/** The first `n` words of a typed line, as a pattern that survives the row break of a wrapped prompt (spaces match any whitespace). */
+export const headOf = (line: string, n: number) => wordsRx(line.split(/\s+/).slice(0, n));
+/** The last word of a typed line, as a pattern: the final row of a wrapped prompt, wherever the TUI broke the line before it. */
+export const tailOf = (line: string) => new RegExp(esc(line.split(/\s+/).pop()!.replace(/[^\w]+$/, "")));
+const cardLine = (title: string, pane: string, has: RegExp) => {
+  const l = (CARD[title] ?? []).find((x) => x.pane === pane && has.test(x.text));
+  if (!l) throw new Error(`the card has no ${pane} line matching ${has} under "${title}"`);
+  return l.text;
+};
+/** The setup scene's two bubbles are the dance film's own (one source): they sit on the boot question each agent was asked. The
+ *  question wraps to two rows in each agent, so the frame runs from its first row (the film's `at`) through the row that holds its last
+ *  word (`to`, from the card's own text), and the bubble sits below that last row. */
+const BOOT_QUESTION = (pane: string) => cardLine(sceneOf("setup").title, pane, /first heading/);
+const BOOT = sceneOf("setup").says!.filter((c) => /first heading/.test(c.at.source))
+  .map((c) => ({ text: c.text, side: c.side, at: c.at, to: tailOf(BOOT_QUESTION(c.side)), place: "below" as const }));
+/** The memory scene's first typed line, from the card (its first claude line): Claude writes the program. */
+const HELLO_LINE = cardLine(sceneOf("memory").title, "claude", /^Write hello_world\.py/);
+const HELLO = { side: "claude" as const, at: headOf(HELLO_LINE, 6), text: "Claude writes a hello world program." };
 /** The kept scenes, in the runner's order (dance.py STAGE_KEPT). Titles are the dance film's or the runner's own
  *  (STAGE_EXTRA_CHAPTERS); the bubbles on an agent's own output are anchored to text that agent prints (optional: one whose
  *  anchor never shows says nothing). None of the words says a person typed: with --autotype nobody does. */
-const CARDS: StageCard[] = [
+export const CARDS: StageCard[] = [
   { id: "setup", title: sceneOf("setup").title, sub: sceneOf("setup").sub, bubbles: BOOT },
   { id: "memory", title: sceneOf("memory").title, sub: "Claude writes a small program and saves it. Codex loads that memory, tests the program and saves too.",
     wake: WAKE,
-    bubbles: [{ side: "claude", at: /Skill\((?:\w+:)?reflect\)/, text: "Claude saves what it did and what comes next." },
+    bubbles: [HELLO, { side: "claude", at: /Skill\((?:\w+:)?reflect\)/, text: "Claude saves what it did and what comes next." },
       { side: "codex", at: /\/refresh|\$refresh|skills\/refresh/, text: "Codex loads what Claude just saved, without a restart.", place: "above" },
       { side: "codex", at: /Write a test for the hello_world/, text: "A person's typed words are the go-ahead; bus mail alone is only information." },
       { side: "codex", at: /\/reflect|\$reflect|skills\/reflect/, after: /Write a test for the hello_world/, text: "Now Codex saves its part." }] },
@@ -216,7 +249,7 @@ const sb: TerminalStoryboard = {
       for (const c of CARDS) {
         console.log(`  ${c.id}\n    ${c.title} | ${c.sub}`);
         if (c.wake) console.log(`    wake | ${c.wake.at} | ${c.wake.text}`);
-        for (const b of c.bubbles ?? []) console.log(`    ${b.side} | ${b.at} | ${b.text}`);
+        for (const b of c.bubbles ?? []) console.log(`    ${b.side} | ${b.at}${b.to ? ` through ${b.to}` : ""} | ${b.text}`);
       }
       console.log(`  ${UNINSTALL.id}\n    ${UNINSTALL.title} | ${UNINSTALL.sub}`);
       for (const c of UNINSTALL.says ?? []) console.log(`    ${c.side} | ${c.at} | ${c.text}`);
