@@ -51,10 +51,20 @@ except ImportError:  # Python < 3.11
 
 
 def encode_project_dir(path):
-    """Claude Code's on-disk name for a project folder: the absolute path with
-    every '/' and '.' replaced by '-'. ~/.claude/projects/<this>/ holds that
-    folder's transcripts and, by convention, its memory/ store."""
+    """session-notes' OWN folder name for a project: the absolute path with every '/' and '.'
+    replaced by '-'. It names only folders session-notes owns (the shared stores, the Codex
+    stores, the reflect lock) and must not change, because existing stores live under it. It is
+    NOT Claude Code's rule (see claude_project_dir)."""
     return re.sub(r"[/.]", "-", os.path.abspath(os.path.expanduser(path)))
+
+
+def claude_project_dir(path):
+    """Claude Code's on-disk name for a project folder under <config>/projects/: the absolute,
+    ~-expanded path with EVERY character outside [A-Za-z0-9-] replaced by '-' (a non-ASCII
+    character becomes one '-'). Measured on Claude Code 2.1.322; very long paths were not
+    probed, so no shortening is modelled. Use it for every name that must match a folder Claude
+    Code itself creates and reads."""
+    return re.sub(r"[^A-Za-z0-9-]", "-", os.path.abspath(os.path.expanduser(path)))
 
 
 AGENTS = ("claude", "codex")
@@ -413,8 +423,8 @@ def global_shared(cfg):
 
 
 def global_slug():
-    """The folder name of the shared global store: Claude Code's encoding of the home directory
-    (the process HOME, so a sandboxed HOME gets its own)."""
+    """The folder name of the shared global store: session-notes' own encode_project_dir of the
+    home directory (the process HOME, so a sandboxed HOME gets its own). Not Claude Code's name."""
     return encode_project_dir("~")
 
 
@@ -425,7 +435,7 @@ def shared_global_store(cfg):
 
 
 def codex_project_store(root, codex_home):
-    """The Codex store for a project folder: same encoding as Claude's projects/."""
+    """The Codex store for a project folder, named by session-notes' own encode_project_dir."""
     return os.path.join(codex_home, "session-notes", "projects",
                         encode_project_dir(root))
 
@@ -444,12 +454,12 @@ def store_for(scope, agent, cfg):
         raise ConfigError("store_for: agent must be one of %s, got %r" % ("/".join(AGENTS), agent))
     p = cfg["paths"]
     root = scope["root"]
-    slug = encode_project_dir(root)
     if scope.get("shared_store"):
-        return os.path.join(p["shared_stores_dir"], slug)
+        return os.path.join(p["shared_stores_dir"], encode_project_dir(root))
     if agent == "codex":
         return codex_project_store(root, cfg["agent"]["codex_home"])
-    return scope.get("claude_store") or os.path.join(p["claude_home"], "projects", slug, "memory")
+    return scope.get("claude_store") or os.path.join(
+        p["claude_home"], "projects", claude_project_dir(root), "memory")
 
 
 def _resolve(cfg, base=None, env=None):
@@ -490,7 +500,7 @@ def _resolve(cfg, base=None, env=None):
     # The two per-agent global stores, whatever the switch below does: the sources a migration
     # reads (never written by it). `claude_global_store` honors a custom paths.global_store.
     p["claude_global_store"] = _abs(p["global_store"], base) if p["global_store"].strip() else os.path.join(
-        p["claude_home"], "projects", encode_project_dir("~"), "memory")
+        p["claude_home"], "projects", claude_project_dir("~"), "memory")
     p["codex_global_store"] = os.path.join(a["codex_home"], "session-notes", "global")
     if kind == "codex":
         notes = os.path.join(a["codex_home"], "session-notes")
@@ -499,7 +509,7 @@ def _resolve(cfg, base=None, env=None):
         p["global_store"] = os.path.join(notes, "global")
     elif not p["global_store"]:
         p["global_store"] = os.path.join(
-            p["claude_home"], "projects", encode_project_dir("~"), "memory")
+            p["claude_home"], "projects", claude_project_dir("~"), "memory")
     p["global_store"] = _abs(p["global_store"], base)
     if not isinstance(p["shared_stores_dir"], str) or not p["shared_stores_dir"].strip():
         raise ConfigError("paths.shared_stores_dir must be a non-empty path string, got %r"
@@ -1657,7 +1667,7 @@ store = "/tmp/beta-store"
                 fh.write(head)
             old_c, old_x = (load(f, env={"SESSION_NOTES_AGENT": k})["paths"]["global_store"] for k in AGENTS)
             check("global.shared off: per-agent global stores, as before",
-                  old_c == os.path.join(d, "c", "projects", encode_project_dir("~"), "memory")
+                  old_c == os.path.join(d, "c", "projects", claude_project_dir("~"), "memory")
                   and old_x == os.path.join(d, "x", "session-notes", "global"))
             with open(f, "w") as fh:
                 fh.write(head + '[global]\nshared = true\n[[budget_file]]\npath = "%s/RESUME.md"\nbytes = 9000\n'

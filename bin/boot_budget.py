@@ -434,8 +434,8 @@ def boot_files_for_scope(root):
 
 
 def scope_slug(root):
-    """Claude Code's projects/ folder name for a scope root (one shared encoder)."""
-    return notes_config.encode_project_dir(os.path.abspath(_tilde(root)))
+    """Claude Code's projects/ folder name for a scope root (a Claude folder)."""
+    return notes_config.claude_project_dir(os.path.abspath(_tilde(root)))
 
 
 def shared_scope_for(root):
@@ -506,6 +506,67 @@ def unmigrated_findings():
                        f"shared store has no completed migration, so writes to it are refused. "
                        f"{shared_store.remedy_text(s['name'], _cfg(), s, include_existing=shared_store.has_content(s['store']))}")
     return out
+
+
+def _memory_files(folder):
+    """Names of the regular, non-hidden files directly in `folder` (empty when it is absent)."""
+    try:
+        return sorted(n for n in os.listdir(folder)
+                      if not n.startswith(".") and os.path.isfile(os.path.join(folder, n)))
+    except OSError:
+        return []
+
+
+def old_name_claude_store_findings(cfg=None):
+    """One finding per configured scope whose Claude store sits under the OLD folder name
+    (notes_config.encode_project_dir, '/' and '.' only) while Claude Code names it by
+    claude_project_dir, and the old folder's memory/ holds any file (MEMORY.md, RESUME.md, topic
+    files): native auto memory reads the new folder, so the old files are never loaded. A scope
+    with `shared_store = true` gets its own wording: migration reads the new-name folder, so it
+    will not pick the old files up either. Silent when the two names agree (the common case) and
+    for a scope with a custom Claude `store`. Mode-independent: it keys on the Claude default
+    store, never on the current agent's store. Nothing is moved."""
+    cfg = cfg or _cfg()
+    home = cfg["paths"]["claude_home"]
+    out = []
+    for s in cfg.get("scopes", []):
+        if s.get("custom_claude_store"):
+            continue  # the user named the folder
+        new = notes_config.store_for({"root": s["root"]}, "claude", cfg)
+        old = os.path.join(home, "projects", notes_config.encode_project_dir(s["root"]), "memory")
+        if os.path.abspath(old) == os.path.abspath(new):
+            continue
+        files = _memory_files(old)
+        if not files:
+            continue
+        shown = ", ".join(files[:3]) + (f" (+{len(files) - 3} more)" if len(files) > 3 else "")
+        if s.get("shared_store"):
+            out.append(f"OLD STORE NAME {s['name']}: the old-name Claude store {_display(old)} holds {shown}, but "
+                       f"migration to the shared store reads {_display(new)} and will not pick those files up. "
+                       f"Move them from {_display(old)} to {_display(new)} before migrating.")
+        else:
+            out.append(f"OLD STORE NAME {s['name']}: Claude Code reads auto memory from {_display(new)}, but "
+                       f"{shown} is in {_display(old)}. Move the files from {_display(old)} to {_display(new)}.")
+    out.extend(_old_name_global_finding(cfg))
+    return out
+
+
+def _old_name_global_finding(cfg):
+    """The same finding for the default global Claude store (the home folder). Silent for a custom
+    [paths] global_store (claude_global_store then differs from the default), a shared global
+    store, equal names, or an old folder with no files."""
+    if notes_config.global_shared(cfg):
+        return []
+    home = cfg["paths"]["claude_home"]
+    new = os.path.join(home, "projects", notes_config.claude_project_dir("~"), "memory")
+    old = os.path.join(home, "projects", notes_config.encode_project_dir("~"), "memory")
+    if os.path.abspath(str(cfg["paths"].get("claude_global_store", new))) != os.path.abspath(new):
+        return []
+    if os.path.abspath(old) == os.path.abspath(new) or not _memory_files(old):
+        return []
+    return [f"OLD STORE NAME global: Claude Code reads the home folder's auto memory from {_display(new)}, but "
+            f"the files are in {_display(old)}. Move the files from {_display(old)} to {_display(new)}, then "
+            f"rerun `rules_block.py global-import` so the global import block points at the new folder."]
 
 
 LATE_LIST_MAX = 5
@@ -1294,6 +1355,7 @@ def check_mode():
     violations.extend(unmigrated_findings())
     violations.extend(late_write_findings())
     violations.extend(old_store_path_findings())
+    violations.extend(old_name_claude_store_findings())
     violations.extend(shared_store_findings())
     violations.extend(global_store_findings())
     violations.extend(blind_lines())
@@ -1570,6 +1632,90 @@ def selftest_codex(check):
               "claude report is identical with and without --agent claude")
         rc, out = run("check-file", os.path.join(d, "none.md"), agent_env="codex")
         check(rc == 0 and "skipped in codex mode" in out, "check-file is still a planned skip in codex mode")
+
+
+def selftest_encoding(check):
+    """Claude Code's folder-name rule (claude_project_dir) vs session-notes' own (encode_project_dir)
+    for a scope whose path has a space; the old-name finding. Pure functions on a sandbox config."""
+    nc = notes_config
+    probes = {"My Proj": "My-Proj", "my_proj": "my-proj", "a+b@c": "a-b-c", "x~y": "x-y",
+              "Caf\u00e9": "Caf-", "a.b": "a-b"}
+    check(all(nc.claude_project_dir("/" + k) == "-" + v for k, v in probes.items()),
+          "claude_project_dir: the measured probe table (space, _, +, @, ~, non-ASCII, '.')")
+    check(nc.encode_project_dir("/My Proj/a_b.c") == "-My Proj-a_b-c",
+          "encode_project_dir: session-notes' own rule is unchanged ('/' and '.' only)")
+    with tempfile.TemporaryDirectory() as d:
+        d = os.path.realpath(d)
+        root = os.path.join(d, "My Proj")
+        plain = "/plain/x"  # no character the two rules treat differently
+        cfg = {"paths": {"claude_home": os.path.join(d, "c"), "shared_stores_dir": os.path.join(d, "st")},
+               "agent": {"codex_home": os.path.join(d, "x")}}
+        new = os.path.join(d, "c", "projects", nc.claude_project_dir(root), "memory")
+        old = os.path.join(d, "c", "projects", nc.encode_project_dir(root), "memory")
+        check(nc.store_for({"root": root}, "claude", cfg) == new and "My-Proj" in new,
+              "store_for: the default Claude store for a root with a space uses Claude Code's name")
+        check(nc.store_for({"root": root, "shared_store": True}, "claude", cfg)
+              == os.path.join(d, "st", nc.encode_project_dir(root))
+              and nc.store_for({"root": root}, "codex", cfg).endswith(os.path.join("projects", nc.encode_project_dir(root))),
+              "store_for: shared and Codex stores keep session-notes' own (old) name")
+        scopes = [{"name": "sp", "root": root, "store": new},
+                  {"name": "pl", "root": plain, "store": nc.store_for({"root": plain}, "claude", cfg)}]
+        cfg["scopes"] = scopes
+        pdir = os.path.join(d, "c", "projects", nc.claude_project_dir(plain), "memory")
+        check(nc.claude_project_dir(plain) == nc.encode_project_dir(plain), "fixture: the two names agree for the plain root")
+        os.makedirs(pdir)
+        with open(os.path.join(pdir, "MEMORY.md"), "w") as fh:
+            fh.write("# i\n")
+        check(old_name_claude_store_findings(cfg) == [],
+              "old-name finding: silent when no old folder holds a MEMORY.md, and when the names agree")
+        os.makedirs(old)
+        with open(os.path.join(old, "MEMORY.md"), "w") as fh:
+            fh.write("# i\n")
+        got = old_name_claude_store_findings(cfg)
+        check(len(got) == 1 and "sp" in got[0] and "My-Proj" in got[0] and "My Proj" in got[0],
+              "old-name finding: fires once, naming both folders, when the old folder holds a MEMORY.md")
+        check(os.path.isfile(os.path.join(old, "MEMORY.md")), "old-name finding: moves nothing")
+        # F5: a RESUME.md-only old store is reported too; a shared, unmigrated scope gets the migration wording.
+        os.remove(os.path.join(old, "MEMORY.md"))
+        with open(os.path.join(old, "RESUME.md"), "w") as fh:
+            fh.write("# r\n")
+        got = old_name_claude_store_findings(cfg)
+        check(len(got) == 1 and "RESUME.md" in got[0], "old-name finding: an old store holding only RESUME.md is reported")
+        sh_cfg = dict(cfg, scopes=[dict(scopes[0], shared_store=True)])
+        got = old_name_claude_store_findings(sh_cfg)
+        check(len(got) == 1 and "will not pick those files up" in got[0] and "My-Proj" in got[0] and "My Proj" in got[0],
+              "old-name finding: a shared_store scope names the old folder and says migration will not pick it up")
+        # F4: the Claude default store is what counts, not the current agent's store (Codex mode).
+        cx_cfg = dict(cfg, scopes=[dict(scopes[0], store=nc.store_for({"root": root}, "codex", cfg), custom_claude_store="")])
+        check(len(old_name_claude_store_findings(cx_cfg)) == 1,
+              "old-name finding: fires in Codex mode (the scope's store is the Codex store)")
+        cu_cfg = dict(cfg, scopes=[dict(scopes[0], custom_claude_store=os.path.join(d, "mine"))])
+        check(old_name_claude_store_findings(cu_cfg) == [], "old-name finding: silent for a custom Claude store")
+        # Global store: a home path with '_' fires, a plain home is silent, a custom global_store is silent.
+        for label, home, custom, want in (("underscore home", os.path.join(d, "h_x"), False, 1),
+                                          ("plain home", "/plain/home", False, 0),
+                                          ("custom global_store", os.path.join(d, "h_x"), True, 0)):
+            saved = os.environ.get("HOME")
+            os.environ["HOME"] = home
+            try:
+                gnew = os.path.join(d, "c", "projects", nc.claude_project_dir("~"), "memory")
+                gold = os.path.join(d, "c", "projects", nc.encode_project_dir("~"), "memory")
+                os.makedirs(gold, exist_ok=True)
+                with open(os.path.join(gold, "MEMORY.md"), "w") as fh:
+                    fh.write("# i\n")
+                gcfg = {"paths": dict(cfg["paths"], claude_global_store=(os.path.join(d, "mine") if custom else gnew)),
+                        "agent": cfg["agent"], "global": {"shared": False}, "scopes": []}
+                got = old_name_claude_store_findings(gcfg)
+                check(len(got) == want and (want == 0 or ("global-import" in got[0] and "OLD STORE NAME global" in got[0])),
+                      f"old-name global finding: {label}: " + ("fires once" if want else "silent"))
+                if label == "underscore home":
+                    gcfg["global"]["shared"] = True
+                    check(old_name_claude_store_findings(gcfg) == [], "old-name global finding: silent when the global store is shared")
+            finally:
+                if saved is None:
+                    os.environ.pop("HOME", None)
+                else:
+                    os.environ["HOME"] = saved
 
 
 def selftest():
@@ -2421,6 +2567,7 @@ def selftest():
             os.environ["SESSION_NOTES_CONFIG"] = orig_env_config
         reload_config()
 
+    selftest_encoding(check)
     selftest_codex(check)
     print("\nSELFTEST:", "PASS" if ok else "FAIL")
     return 0 if ok else 1

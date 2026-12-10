@@ -1968,7 +1968,7 @@ def selftest():
                     'shared_stores_dir = "%s"\n[live]\npath = "%s/live.md"\n'
                     '[agent]\ncodex_home = "%s/codex"\n[budgets]\nresume_bytes = 300\n'
                     % (d, d, d, shared_root, d, d))
-        manifest = os.path.join(d, "claude", "projects", notes_config.encode_project_dir(pilot), "memory", "reflect-scope.md")
+        manifest = os.path.join(d, "claude", "projects", notes_config.claude_project_dir(pilot), "memory", "reflect-scope.md")
         scopes = ('[[scopes]]\nname = "pilot"\nroot = "%s"\nshared_store = true\nmanifest = "%s"\n'
                   '[[scopes]]\nname = "plain"\nroot = "%s"\n' % (pilot, manifest, plain))
         w(cfgf, base_cfg + scopes)
@@ -1995,7 +1995,7 @@ def selftest():
               sc["claude"]["pilot"]["store"] == sc["codex"]["pilot"]["store"] == shared)
         plain_slug = notes_config.encode_project_dir(plain)
         check("non-opted scope: today's per-harness stores, byte for byte the old formula",
-              sc["claude"]["plain"]["store"] == os.path.join(d, "claude", "projects", plain_slug, "memory")
+              sc["claude"]["plain"]["store"] == os.path.join(d, "claude", "projects", notes_config.claude_project_dir(plain), "memory")
               and sc["codex"]["plain"]["store"] == os.path.join(d, "codex", "session-notes", "projects", plain_slug))
         check("store_for(shared, either agent) agrees with the resolved scope",
               notes_config.store_for(sc["claude"]["pilot"], "codex", cc) == shared
@@ -2048,7 +2048,7 @@ sys.exit(c.main(sys.argv[1:]))""" % (BIN, queue)
         def cs(args, stdin=""):
             return sub([sys.executable, "-c", codex_save_py] + args, stdin, penv, cwd=pilot)
 
-        plain_before = snap(os.path.join(d, "claude", "projects", plain_slug), os.path.join(d, "codex", "session-notes", "projects", plain_slug))
+        plain_before = snap(os.path.join(d, "claude", "projects", notes_config.claude_project_dir(plain)), os.path.join(d, "codex", "session-notes", "projects", plain_slug))
         # Codex writes a fact; Claude's side (claude-mode store) reads it from the same files
         rc, out, err = cs(["stage", "--store", "project", "--file", "project_from_codex.md", "--base", "absent"],
                           "---\nname: from codex\ndescription: d\nmetadata:\n  type: project\n---\ncodex fact\n")
@@ -2095,10 +2095,10 @@ sys.exit(c.main(sys.argv[1:]))""" % (BIN, queue)
         check("Codex session start loads the Claude-written index line and RESUME",
               rc == 0 and "learned in Claude" in out and "claude was here" in out and "learned in Codex" in out, (rc, out[-300:], err))
         check("no per-harness store was created for the opted-in scope",
-              not os.path.exists(os.path.join(d, "claude", "projects", slug))
+              not os.path.exists(os.path.join(d, "claude", "projects", notes_config.claude_project_dir(pilot)))
               and not os.path.exists(os.path.join(d, "codex", "session-notes", "projects", slug)))
         check("non-opted scope's stores are byte-identical after both writers ran",
-              plain_before == snap(os.path.join(d, "claude", "projects", plain_slug), os.path.join(d, "codex", "session-notes", "projects", plain_slug)))
+              plain_before == snap(os.path.join(d, "claude", "projects", notes_config.claude_project_dir(plain)), os.path.join(d, "codex", "session-notes", "projects", plain_slug)))
 
         # --- harness label: present for both, marked in the index
         rc, _, err = cs(["stage", "--store", "project", "--file", "feedback_codex_quirk.md", "--base", "absent", "--harness", "codex"],
@@ -2156,7 +2156,7 @@ sys.exit(c.main(sys.argv[1:]))""" % (BIN, queue)
         rc, out, err = sub(bb + ["check"], e=benv)
         check("claude check is silent once the setting points at the shared store", rc == 0 and out == "", (rc, out))
         # B2: the CLAUDE.md import still pointing at the old store, or at no RESUME at all
-        old_resume = os.path.join(d, "claude", "projects", slug, "memory", "RESUME.md")
+        old_resume = os.path.join(d, "claude", "projects", notes_config.claude_project_dir(pilot), "memory", "RESUME.md")
         w(old_resume, "# RESUME\n\n- stale\n")
         w(os.path.join(pilot, "CLAUDE.md"), "# pilot\n@%s\n" % old_resume)
         rc, out, err = sub(bb + ["check"], e=benv)
@@ -2192,7 +2192,7 @@ sys.exit(c.main(sys.argv[1:]))""" % (BIN, queue)
         old_c = sc["claude"]["pilot"]
         legacy = legacy_stores(cc, old_c)
         check("legacy stores come from the same resolver as the plain scope's",
-              legacy["claude"] == os.path.join(d, "claude", "projects", slug, "memory")
+              legacy["claude"] == os.path.join(d, "claude", "projects", notes_config.claude_project_dir(pilot), "memory")
               and legacy["codex"] == os.path.join(d, "codex", "session-notes", "projects", slug))
         shutil.rmtree(shared)
         cdir, xdir = legacy["claude"], legacy["codex"]

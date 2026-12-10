@@ -72,7 +72,7 @@ class Box:
         os.environ["HOME"] = self.home          # in-process load() expands ~ from the PROCESS home
         self.slug = notes_config.encode_project_dir("~")
         self.shared = os.path.join(self.home, ".local", "share", "session-notes", "stores", self.slug)
-        self.old_claude = os.path.join(self.claude, "projects", self.slug, "memory")
+        self.old_claude = os.path.join(self.claude, "projects", notes_config.claude_project_dir("~"), "memory")
         self.old_codex = os.path.join(self.codex, "session-notes", "global")
 
     def run(self, script, *args, agent=None, cwd=None, stdin=""):
@@ -656,7 +656,7 @@ def test_project_migration_retry(tmp):
     os.makedirs(project)
     w(b.cfg, '[[scopes]]\nname = "pilot"\nroot = "%s"\nshared_store = true\n' % project)
     slug = notes_config.encode_project_dir(project)
-    old = os.path.join(b.claude, "projects", slug, "memory")
+    old = os.path.join(b.claude, "projects", notes_config.claude_project_dir(project), "memory")
     w(os.path.join(old, "fact.md"), "copied fact\n")
     os.makedirs(os.path.join(b.codex, "session-notes", "projects", slug))
     dest = os.path.join(os.path.dirname(b.shared), slug)
