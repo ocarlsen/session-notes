@@ -5,7 +5,8 @@
 [![A worker session turns down a yes relayed by another session, then commits on the one the user types with bcast](docs/media/session-notes.gif)](docs/media/session-notes.mp4)
 
 The whole film, about five minutes of real Claude Code sessions in tmux:
-[docs/media/session-notes.mp4](docs/media/session-notes.mp4).
+
+https://github.com/user-attachments/assets/8569621d-815e-4ed3-9a10-558507650a99
 
 Claude Code sessions can already message each other, and each project gets
 auto memory. If you run several sessions side by side, two jobs are still
