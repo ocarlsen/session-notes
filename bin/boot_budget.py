@@ -136,16 +136,35 @@ NATIVE_AUTO_MEMORY_CAP = 24_986
 NATIVE_AUTO_MEMORY_LINES = 200  # native auto memory also stops at the first 200 lines
 
 
+def native_split(text):
+    """THE way native auto memory's load is counted: one string, lines split on "\n" only (a CRLF
+    file counts like an LF one, and nothing else splits a line). Returns
+    (total_chars, loaded_chars, total_lines, full_lines, partial): the first NATIVE_AUTO_MEMORY_LINES
+    lines, cut at NATIVE_AUTO_MEMORY_CAP chars; `full_lines` of them load whole, and `partial` is
+    True when the char cap ends inside the next line."""
+    rows = text.split("\n")
+    if rows and rows[-1] == "":
+        rows.pop()
+    total_lines = len(rows)
+    head = "".join(r + "\n" for r in rows[:NATIVE_AUTO_MEMORY_LINES])
+    if len(text) < len(head):  # the last line has no newline
+        head = head[:-1]
+    loaded = head[:NATIVE_AUTO_MEMORY_CAP]
+    full = loaded.count("\n")
+    partial = bool(loaded) and not loaded.endswith("\n") and len(loaded) < len(head)
+    return len(text), len(loaded), total_lines, full, partial
+
+
 def native_load_chars(path):
     """Chars of `path` that native auto memory actually loads: the first 200 lines, at most
     NATIVE_AUTO_MEMORY_CAP chars (docs: "first 200 lines ... or the first 25KB, whichever comes
     first")."""
     try:
-        with open(path, encoding="utf-8", errors="replace") as fh:
-            head = "".join(line for _, line in zip(range(NATIVE_AUTO_MEMORY_LINES), fh))
+        with open(path, "rb") as fh:
+            text = fh.read().decode("utf-8", errors="replace")
     except OSError:
         return 0
-    return min(len(head), NATIVE_AUTO_MEMORY_CAP)
+    return native_split(text)[1]
 
 # A line whose first non-whitespace char is "@" is a Claude Code import.
 _IMPORT_RE = re.compile(r"^[ \t]*@(\S.*)$")
@@ -783,20 +802,35 @@ def native_cut_findings():
             if rp in seen:
                 continue
             seen.add(rp)
-            total = char_count(path, rep["root"])
-            try:
-                with open(path, encoding="utf-8", errors="replace") as fh:
-                    text = fh.read()
-            except OSError:
+            text = read_text_or_blind(path, rep["root"])
+            if text is None:
                 continue
-            lines = text.splitlines(True)
-            if native_load_chars(path) >= total and len(lines) <= NATIVE_AUTO_MEMORY_LINES:
+            total, loaded, nlines, full, partial = native_split(text)
+            if loaded >= total:
                 continue
-            loaded = "".join(lines[:NATIVE_AUTO_MEMORY_LINES])[:NATIVE_AUTO_MEMORY_CAP].splitlines()
-            out.append(f"NATIVE CUT {_display(path)}: {len(loaded)} of {len(lines)} lines load natively "
+            cut = f" (line {full + 1} is cut part way)" if partial else ""
+            out.append(f"NATIVE CUT {_display(path)}: {full} of {nlines} lines load natively{cut} "
                        f"(Claude Code stops at {NATIVE_AUTO_MEMORY_LINES} lines or {NATIVE_AUTO_MEMORY_CAP:,} chars). "
                        f"Trim it, or @import it by the native path (`@{_display(path)}`), which loads it once, in full.")
     return out
+
+
+def _memory_unreached_cause(root, native):
+    """(why, fix) for a scope whose store is not where native auto memory reads: the actual cause,
+    most specific first. The `@import` fix is always valid and is added by the caller."""
+    if _auto_memory_directory(root):
+        return ("an autoMemoryDirectory setting points it there",
+                "point autoMemoryDirectory at the scope's store, or remove it")
+    home = _cfg()["paths"]["claude_home"]
+    if os.path.realpath(_config_dir()) != os.path.realpath(_tilde(home)):
+        return (f"the config dir in use, {_display(_config_dir())}, is not paths.claude_home {_display(home)}",
+                "set [paths] claude_home to that config dir")
+    repo = _repo_root(root)
+    if repo and os.path.realpath(repo) != os.path.realpath(os.path.abspath(_tilde(root))):
+        return (f"the scope root is inside the git repo {_display(repo)}",
+                "make the repo root the scope root")
+    return ("Claude Code names the folder differently",
+            "make the scope root the folder Claude Code names")
 
 
 def scope_memory_unreached_findings():
@@ -818,10 +852,10 @@ def scope_memory_unreached_findings():
         native = native_memory_path(s["root"])
         if os.path.realpath(native) == os.path.realpath(mem):
             continue
+        why, fix = _memory_unreached_cause(s["root"], native)
         out.append(f"MEMORY NOT LOADED {s['name']}: {_display(mem)} is not imported, and Claude Code's auto memory "
-                   f"reads {_display(native)} for sessions started in {_display(_tilde(s['root']))} (the scope root "
-                   f"is inside a git repo, or Claude Code names the folder differently). @import it "
-                   f"(`@{_display(mem)}` in {_scope_claude_md(s['root'])}), or make the repo root the scope root.")
+                   f"reads {_display(native)} for sessions started in {_display(_tilde(s['root']))} ({why}). @import it "
+                   f"(`@{_display(mem)}` in {_scope_claude_md(s['root'])}), or {fix}.")
     return out
 
 
@@ -1856,9 +1890,6 @@ def selftest_install_checks(check):
             stores = {s["name"]: s["store"] for s in _cfg()["scopes"]}
             plain_resume = os.path.join(stores["plain"], "RESUME.md")
             plain_mem = os.path.join(stores["plain"], "MEMORY.md")
-            before = set()
-            for r, _, fs in os.walk(d):
-                before.update(os.path.join(r, f) for f in fs)
 
             # --- gap 1: RESUME.md that no CLAUDE.md imports ---
             check(scope_resume_findings() == [], "resume finding: silent with no RESUME.md")
@@ -1889,6 +1920,22 @@ def selftest_install_checks(check):
             _w(plain_mem, "x" * (NATIVE_AUTO_MEMORY_CAP + 500) + "\n")
             got = native_cut_findings()
             check(len(got) == 1 and "NATIVE CUT" in got[0], "native cut finding: fires past the character cap too")
+            _w(plain_mem, "- one\r\n- two\r\n- three\r\n")
+            check(native_cut_findings() == [], "native cut finding: silent for a CRLF file that loads in full")
+            _w(plain_mem, "".join(f"- line {i}\r\n" for i in range(250)))
+            got = native_cut_findings()
+            check(len(got) == 1 and "200 of 250 lines load natively" in got[0] and "cut part way" not in got[0],
+                  "native cut finding: a CRLF file past 200 lines counts the same lines as an LF one")
+            _w(plain_mem, ("y" * 199 + "\n") * 126)
+            got = native_cut_findings()
+            check(len(got) == 1 and "124 of 126 lines load natively (line 125 is cut part way)" in got[0],
+                  "native cut finding: a cut inside a line by the char cap reports the whole lines and the cut one")
+            _w(plain_mem, "z" * 30_000)
+            got = native_cut_findings()
+            check(len(got) == 1 and "0 of 1 lines load natively (line 1 is cut part way)" in got[0],
+                  "native cut finding: one line past the char cap is not reported as loaded")
+            _w(plain_mem, "- a\x0b- b\x85- c\u2028- d\n")
+            check(native_cut_findings() == [], "native cut finding: only a newline splits a line")
             _w(plain_mem, "".join(f"- line {i}\n" for i in range(250)))
             _w(os.path.join(claude, "settings.json"), '{"autoMemoryEnabled": false}')
             check(native_cut_findings() == [], "native cut finding: silent with auto memory off (nothing loads natively)")
@@ -1910,6 +1957,22 @@ def selftest_install_checks(check):
             _w(os.path.join(stores["sh"], "MEMORY.md"), "# s\n")
             _w(os.path.join(stores["cu"], "MEMORY.md"), "# c\n")
             check(len(scope_memory_unreached_findings()) == 1, "unreached finding: shared and custom-store scopes stay silent")
+            mono_only = lambda: [g for g in scope_memory_unreached_findings() if "MEMORY NOT LOADED mono" in g]  # noqa: E731
+            got = mono_only()
+            check(len(got) == 1 and "inside the git repo" in got[0] and "autoMemoryDirectory" not in got[0]
+                  and "claude_home" not in got[0], "unreached cause: a git repo above the scope root is named as the cause")
+            _w(os.path.join(claude, "settings.json"), json.dumps({"autoMemoryDirectory": os.path.join(d, "elsewhere")}))
+            got = mono_only()
+            check(len(got) == 1 and "an autoMemoryDirectory setting points it there" in got[0] and "git repo" not in got[0]
+                  and f"`@{_display(mono_mem)}`" in got[0], "unreached cause: a user-level autoMemoryDirectory is named, the @import fix stays")
+            _w(os.path.join(claude, "settings.json"), "{}")
+            other_cfg = os.path.join(d, "other-claude")
+            CONFIG_DIR_OVERRIDE = other_cfg
+            got = mono_only()
+            CONFIG_DIR_OVERRIDE = claude
+            check(len(got) == 1 and "is not paths.claude_home" in got[0] and "set [paths] claude_home" in got[0]
+                  and "git repo" not in got[0] and f"`@{_display(mono_mem)}`" in got[0],
+                  "unreached cause: a config dir other than paths.claude_home is named, the @import fix stays")
             _w(os.path.join(claude, "settings.json"), '{"autoMemoryEnabled": false}')
             check(scope_memory_unreached_findings() == [], "unreached finding: silent with auto memory off")
             _w(os.path.join(claude, "settings.json"), "{}")
@@ -1919,18 +1982,19 @@ def selftest_install_checks(check):
 
             # --- the findings reach `check`, and write nothing ---
             os.remove(plain_mem)
+
+            def listing():
+                return {(os.path.join(r, f), os.stat(os.path.join(r, f)).st_size, os.stat(os.path.join(r, f)).st_mtime_ns)
+                        for r, _, fs in os.walk(d) for f in fs}
+            before = listing()
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 rc = check_mode()
             out = buf.getvalue()
             check(rc == 1 and "RESUME NOT LOADED plain" in out and "MEMORY NOT LOADED mono" in out,
                   "check: prints the new findings and exits 1")
-            after = set()
-            for r, _, fs in os.walk(d):
-                after.update(os.path.join(r, f) for f in fs)
-            written = after - before
-            check(all(w.startswith(d) for w in written) and not any(n.endswith(".bak") for n in written),
-                  "install checks: nothing is written or moved by the findings (the fixture's own files only)")
+            check(before and listing() == before,
+                  "install checks: nothing is written, moved or touched by the findings (same files, sizes, mtimes)")
 
             # --- #264 N1-N3: old-name finding ---
             import shared_store

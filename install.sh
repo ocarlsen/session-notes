@@ -294,17 +294,37 @@ offer_global_store() {
   fi
 }
 
-# Last step of the Claude install: show what `boot_budget.py check` finds (read-only; it inherits
-# CLAUDE_CONFIG_DIR). An unloaded RESUME.md, a cut MEMORY.md or a missing autoMemoryDirectory line
-# is named with the exact fix. Never fails the install on the check's exit code.
+# One note, print only (never writes): this install used a Claude dir other than the config's
+# [paths] claude_home, so the checks (which read claude_home unless CLAUDE_CONFIG_DIR is set) would
+# look at another folder than the one the skills and hooks went into.
+config_dir_note() {
+  CH_HOME=$(python3 -c 'import os, sys
+sys.path.insert(0, sys.argv[1])
+import notes_config
+h = notes_config.load()["paths"]["claude_home"]
+if os.path.realpath(h) != os.path.realpath(sys.argv[2]):
+    print(h)' "$REPO/bin" "$CLAUDE_DIR" 2>/dev/null) || CH_HOME=""
+  [ -n "$CH_HOME" ] || return 0
+  echo
+  echo "Note: this install used $(tilde "$CLAUDE_DIR"), but [paths] claude_home in your config is $(tilde "$CH_HOME")."
+  echo "  Set [paths] claude_home = \"$(tilde "$CLAUDE_DIR")\" so the checks read this folder. For a second login whose"
+  echo "  projects/ is a symlink to the first login's, keep claude_home as it is and add the home guard line"
+  echo "  (\"autoMemoryEnabled\": false) to ~/.claude/settings.local.json."
+}
+
+# Last step of the Claude install: show what `boot_budget.py check` finds (read-only). It reads the
+# directory this install wrote to (CLAUDE_CONFIG_DIR, else CLAUDE_HOME, else ~/.claude), in Claude
+# mode whatever the shell or config says. An unloaded RESUME.md, a cut MEMORY.md or a missing
+# autoMemoryDirectory line is named with the exact fix. Never fails the install on the check's exit code.
 post_install_check() {
+  config_dir_note
   echo
   if [ "$DRY" = 1 ]; then
-    echo "would: run python3 $SHOWN/bin/boot_budget.py check (read-only) and print its findings"
+    echo "would: run python3 $SHOWN/bin/boot_budget.py --agent claude check (read-only) and print its findings"
     return 0
   fi
-  echo "Auto memory and boot-set check (python3 $SHOWN/bin/boot_budget.py check, read-only):"
-  out=$(python3 "$REPO/bin/boot_budget.py" check 2>&1) || true
+  echo "Auto memory and boot-set check (python3 $SHOWN/bin/boot_budget.py --agent claude check, read-only):"
+  out=$(CLAUDE_CONFIG_DIR="$CLAUDE_DIR" python3 "$REPO/bin/boot_budget.py" --agent claude check 2>&1) || true
   if [ -n "$out" ]; then echo "$out"; else echo "  no findings."; fi
 }
 
@@ -598,23 +618,24 @@ EOF
   exit 0
 fi
 
+CD_SHOWN=$(tilde "$CLAUDE_DIR")
 cat <<EOF
 
 Next steps (by hand, on purpose):
-1. In ~/.claude/settings.json, so the skills find the tools, add to "env":  "SESSION_NOTES": "$REPO"
+1. In $CD_SHOWN/settings.json, so the skills find the tools, add to "env":  "SESSION_NOTES": "$REPO"
    and, unless it already has a value, "CLAUDE_CODE_SUBAGENT_EFFORT": "medium" (the default effort for sub-agents)
 
-2. Merge into the "hooks" object of ~/.claude/settings.json:
+2. Merge into the "hooks" object of $CD_SHOWN/settings.json:
 $HOOKS_JSON
 
-3. Paste into a CLAUDE.md (~/.claude/CLAUDE.md, or one project's), so Claude knows the commands:
+3. Paste into a CLAUDE.md ($CD_SHOWN/CLAUDE.md, or one project's), so Claude knows the commands:
 $(python3 "$REPO/bin/rules_block.py" snippet --file "$REPO/CLAUDE.snippet.md" 2>&1)
 
-4. Add the standing rules to the same CLAUDE.md (or run: python3 $SHOWN/bin/rules_block.py claude-apply --file ~/.claude/CLAUDE.md):
+4. Add the standing rules to the same CLAUDE.md (or run: python3 $SHOWN/bin/rules_block.py claude-apply --file $CD_SHOWN/CLAUDE.md):
 $(python3 "$REPO/bin/rules_block.py" claude-lines 2>&1)
 
 5. So Claude loads the global memory store (a marked block; run after any switch to the shared store below):
-   python3 $SHOWN/bin/rules_block.py global-import --file ~/.claude/CLAUDE.md
+   python3 $SHOWN/bin/rules_block.py global-import --file $CD_SHOWN/CLAUDE.md
 
 Optional: config.example.toml lists project scopes. Check, inside tmux: python3 $SHOWN/bin/session_peers.py
 EOF

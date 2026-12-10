@@ -156,7 +156,8 @@ def configured_stores(cfg):
 def _entry_points_scoped(cfg):
     """[(entry point, scope it speaks for)]: the scope root, or "global"."""
     home = os.path.expanduser("~")
-    pts = [(os.path.join(cfg["paths"]["claude_home"], "CLAUDE.md"), "global"),
+    import boot_budget  # lazy, like reached_files: the one place that resolves Claude's config dir
+    pts = [(os.path.join(boot_budget._config_dir(cfg), "CLAUDE.md"), "global"),
            (os.path.join(home, "CLAUDE.md"), "global")]
     for s in cfg.get("scopes", []):
         # Claude Code boots from either <root>/CLAUDE.md or <root>/.claude/CLAUDE.md.

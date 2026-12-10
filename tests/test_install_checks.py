@@ -54,6 +54,79 @@ def under(home, paths):
     return all(os.path.realpath(p).startswith(os.path.realpath(home) + os.sep) for p in paths)
 
 
+def settings_line_cfg(tmp, name, extra=""):
+    home, env = sandbox(tmp, name)
+    root = os.path.join(home, "Projects", "Pilot")
+    os.makedirs(root)
+    w(os.path.join(home, "config.toml"),
+      '%s[[scopes]]\nname = "pilot"\nroot = "%s"\nshared_store = true\n' % (extra, root))
+    return home, env
+
+
+def more_tests(tmp):
+    ss = os.path.join(BIN, "shared_store.py")
+    # --- gap 8: settings-line when auto memory is off, and for an unshared global store ---
+    home, env = settings_line_cfg(tmp, "sl_on")
+    rc, on, err = run([sys.executable, ss, "settings-line", "--scope", "pilot"], env, home)
+    check("settings-line, auto memory on: two lines, no MEMORY.md import, 'both'",
+          rc == 0 and "MEMORY.md" not in on and "3." not in on and "Until both are done" in on, on + err)
+    home, env = settings_line_cfg(tmp, "sl_off")
+    w(os.path.join(home, ".claude", "settings.json"), '{"autoMemoryEnabled": false}')
+    before = tree(home)
+    rc, off, err = run([sys.executable, ss, "settings-line", "--scope", "pilot"], env, home)
+    shown = [ln for ln in off.splitlines() if ln.startswith("  @") and ln.endswith("/MEMORY.md")]
+    check("settings-line, auto memory off: also prints the MEMORY.md @import line, and says all 3",
+          rc == 0 and len(shown) == 1 and "3. Auto memory is off" in off and "all 3 are done" in off and "both" not in off, off + err)
+    check("settings-line, auto memory off: the RESUME line and the JSON line are the same as with it on",
+          [ln.replace("sl_off", "sl_on") for ln in off.splitlines() if ln.startswith("  @") and "RESUME" in ln]
+          == [ln for ln in on.splitlines() if ln.startswith("  @") and "RESUME" in ln], off)
+    check("settings-line writes nothing", tree(home) == before, tree(home))
+    home, env = sandbox(tmp, "sl_glob")
+    before = tree(home)
+    rc, out, err = run([sys.executable, ss, "settings-line", "--scope", "global"], env, home)
+    check("settings-line --scope global with [global] shared off: refused, one line naming the global store, nonzero",
+          rc != 0 and out == "" and len(err.strip().splitlines()) == 1 and "global store is not shared" in err
+          and "scope" not in err.replace("--scope", ""), (rc, out, err))
+    check("the refusal writes nothing", tree(home) == before, tree(home))
+    src = open(ss, encoding="utf-8").read()
+    check("one home for the autoMemoryDirectory JSON line literal in shared_store.py",
+          src.count("'  \"autoMemoryDirectory\": \"%s\"'") == 1, src.count("'  \"autoMemoryDirectory\": \"%s\"'"))
+    # --- N2/N6: the end-of-install check runs in Claude mode against the dir the install used ---
+    text = open(os.path.join(ROOT, "install.sh"), encoding="utf-8").read()
+    check("install.sh's end-of-install check passes --agent claude and the install's own dir",
+          'CLAUDE_CONFIG_DIR="$CLAUDE_DIR" python3 "$REPO/bin/boot_budget.py" --agent claude check' in text)
+    # --- gap 7: a separate CLAUDE_CONFIG_DIR ---
+    home, env = sandbox(tmp, "cd_other")
+    other = os.path.join(home, ".claude-other")
+    before = tree(home)
+    rc, out, err = run(["sh", os.path.join(ROOT, "install.sh"), "--dry-run"], dict(env, CLAUDE_CONFIG_DIR=other), home)
+    note = [ln for ln in out.splitlines() if ln.startswith("Note: this install used")]
+    check("install --dry-run with another CLAUDE_CONFIG_DIR: one note naming claude_home, the symlink case and the guard line",
+          rc == 0 and len(note) == 1 and "~/.claude-other" in note[0] and "claude_home" in note[0]
+          and "symlink" in out and "autoMemoryEnabled" in out and "settings.local.json" in out, out[-900:])
+    check("install --dry-run with another CLAUDE_CONFIG_DIR: by-hand steps use the real dir, the dry-run line stays last",
+          "In ~/.claude-other/settings.json," in out and "--file ~/.claude-other/CLAUDE.md" in out
+          and "~/.claude/settings.json" not in out.split("Next steps", 1)[1].split("Optional:", 1)[0]
+          and out.rstrip().splitlines()[-1].startswith("would: run"), out[-900:])
+    check("the note writes nothing", tree(home) == before, tree(home))
+    home, env = sandbox(tmp, "cd_same")
+    rc, out, err = run(["sh", os.path.join(ROOT, "install.sh"), "--dry-run"],
+                       dict(env, CLAUDE_CONFIG_DIR=os.path.join(home, ".claude")), home)
+    check("install --dry-run with CLAUDE_CONFIG_DIR equal to claude_home: no note", rc == 0 and "Note: this install used" not in out, out[-500:])
+    # --- the canary reads the same global CLAUDE.md as boot_budget, set or unset ---
+    home, env = sandbox(tmp, "canary")
+    probe = ("import sys, json; sys.path.insert(0, %r); import notes_config, memory_hygiene_canary as m; "
+             "print(json.dumps(m._entry_points_scoped(notes_config.load())))" % BIN)
+    claude = os.path.join(home, ".claude")
+    rc1, unset, e1 = run([sys.executable, "-c", probe], env, home)
+    rc2, same, e2 = run([sys.executable, "-c", probe], dict(env, CLAUDE_CONFIG_DIR=claude), home)
+    rc3, moved, e3 = run([sys.executable, "-c", probe], dict(env, CLAUDE_CONFIG_DIR=os.path.join(home, "x")), home)
+    check("canary entry points: identical with CLAUDE_CONFIG_DIR unset and set to claude_home",
+          rc1 == rc2 == 0 and unset == same and claude in unset, (e1, e2, unset, same))
+    check("canary entry points: follow CLAUDE_CONFIG_DIR exactly like boot_budget does",
+          rc3 == 0 and os.path.join(home, "x", "CLAUDE.md") in moved, (e3, moved))
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         tmp = os.path.realpath(tmp)
@@ -62,11 +135,13 @@ def main():
         before = tree(home)
         rc, out, err = run(["sh", os.path.join(ROOT, "install.sh"), "--dry-run"], env, home)
         check("install --dry-run exits 0", rc == 0, out + err)
-        lines = [ln for ln in out.splitlines() if "boot_budget.py check" in ln]
-        check("install --dry-run says it would run boot_budget.py check at the end, read-only",
+        lines = [ln for ln in out.splitlines() if "boot_budget.py --agent claude check" in ln]
+        check("install --dry-run says it would run boot_budget.py --agent claude check at the end, read-only",
               len(lines) == 1 and lines[0].startswith("would: run") and "read-only" in lines[0]
               and out.rstrip().splitlines()[-1] == lines[0], out[-600:])
         check("install --dry-run runs no check and writes nothing", tree(home) == before and "no findings" not in out, tree(home))
+        check("install --dry-run on the default dir prints no config-dir note and the by-hand steps name ~/.claude",
+              "Note: this install used" not in out and "In ~/.claude/settings.json," in out, out[-800:])
         check("the check's heading never prints under --dry-run", "Auto memory and boot-set check" not in out, out[-400:])
         # --codex refuses a linked worktree, so read the script: the check is called only after the Claude paths.
         text = open(os.path.join(ROOT, "install.sh"), encoding="utf-8").read()
@@ -78,6 +153,7 @@ def main():
 
         # --- gap 6: enable-global prints the home autoMemoryDirectory line ---
         home, env = sandbox(tmp, "glob")
+        outside = tree(tmp)
         import notes_config  # noqa: E402
         os.environ["HOME"] = home  # in-process load expands ~ from the PROCESS home
         old_claude = os.path.join(home, ".claude", "projects", notes_config.claude_project_dir("~"), "memory")
@@ -100,7 +176,9 @@ def main():
         rc, sl, _ = run([sys.executable, ss, "settings-line", "--scope", "global"], env, home)
         check("settings-line --scope global (once shared) prints that same line",
               rc == 0 and want in sl.splitlines(), sl)
-        check("every path written sits under the sandbox", under(home, tree(home)))
+        new = sorted(set(tree(tmp)) - set(outside))
+        check("every path written sits under the sandbox (and the run did write)",
+              bool(new) and under(home, new) and not any(n.endswith(".bak") for n in new), new)
         # a marked block edited to shared = false: the home line is NOT printed (the store is not shared)
         home2, env2 = sandbox(tmp, "notshared")
         w(os.path.join(home2, "config.toml"), "[global]\nshared = false\n")
@@ -109,6 +187,7 @@ def main():
         rc, out, err = run([sys.executable, ss, "enable-global"], env2, home2)
         check("enable-global stays silent about the home line when the store is not shared",
               "autoMemoryDirectory" not in out, out + err)
+        more_tests(tmp)
     if FAILS:
         print("\nFAILED: %d" % len(FAILS))
         return 1

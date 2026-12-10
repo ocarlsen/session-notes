@@ -74,6 +74,10 @@ def job_spec(job, python, home=None, which=shutil.which):
         "StandardErrorPath": os.path.join(log_dir(home), job + ".err"),
         "ProcessType": "Background",
     }
+    # A Claude config dir other than ~/.claude: the job must read the same one the install did.
+    cfg_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+    if cfg_dir:
+        spec["EnvironmentVariables"]["CLAUDE_CONFIG_DIR"] = cfg_dir
     if job == "nightly-check":
         spec["StartCalendarInterval"] = {"Hour": NIGHTLY_HOUR, "Minute": 0}
     else:
@@ -225,6 +229,25 @@ def selftest():
         check("nightly-check: a calendar job, not kept alive",
               nc["StartCalendarInterval"] == {"Hour": NIGHTLY_HOUR, "Minute": 0}
               and "KeepAlive" not in nc)
+
+        saved_cd = os.environ.pop("CLAUDE_CONFIG_DIR", None)
+        try:
+            without = job_spec("nightly-check", "/usr/bin/python3", home, which)
+            os.environ["CLAUDE_CONFIG_DIR"] = os.path.join(home, ".claude-other")
+            with_var = job_spec("nightly-check", "/usr/bin/python3", home, which)
+            with_bus = job_spec("bus-nudge", "/usr/bin/python3", home, which)
+        finally:
+            os.environ.pop("CLAUDE_CONFIG_DIR", None)
+            if saved_cd is not None:
+                os.environ["CLAUDE_CONFIG_DIR"] = saved_cd
+        check("plist: no CLAUDE_CONFIG_DIR in the job when the variable is unset",
+              "CLAUDE_CONFIG_DIR" not in without["EnvironmentVariables"])
+        check("plist: CLAUDE_CONFIG_DIR is written into both jobs when set at install time",
+              with_var["EnvironmentVariables"].get("CLAUDE_CONFIG_DIR") == os.path.join(home, ".claude-other")
+              and with_bus["EnvironmentVariables"].get("CLAUDE_CONFIG_DIR") == os.path.join(home, ".claude-other"))
+        check("plist: the variable adds nothing else to the job",
+              {k: v for k, v in with_var["EnvironmentVariables"].items() if k != "CLAUDE_CONFIG_DIR"}
+              == without["EnvironmentVariables"])
 
         b = Buf()
         install("bus-nudge", dry=True, home=home, out=b, run=run, platform="darwin")
