@@ -761,7 +761,9 @@ def terms_file_line(path, kind, index):
 
 
 def guard_hits_dir(home=None):
-    return os.path.join(home or os.path.expanduser("~"), ".local", "state", "session-notes", "dance", "guard-hits")
+    """A SIBLING of the state home, never under it: the isolation scan reads every file under
+    ~/.local/state/session-notes for the sandbox's name, and a guard hit file holds pane text that often shows it."""
+    return os.path.join(home or os.path.expanduser("~"), ".local", "state", "session-notes-dance", "guard-hits")
 
 
 def write_guard_hit(text, hits, sources, pane, run, terms_path=None, home=None):

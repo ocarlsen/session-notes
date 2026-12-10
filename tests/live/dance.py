@@ -1389,11 +1389,14 @@ class Dance(sl.Live):
                 return
             self.stage_status_hit = list(hits)
         self.stage_hit_scenes.append(self.cur.get("id") or "?")
-        self.keep_guard_hit(name, hits)
         for side in ("claude", "codex"):
             pid = self.panes_of[side]
             self.tmux("respawn-pane", "-k", "-t", pid, "--", "sh", "-c", "exec sleep 86400")
             self.tmux("clear-history", "-t", pid)
+        try:  # after the panes are blanked: the safety action never waits on, or dies of, the diagnostic file
+            self.keep_guard_hit(name, hits)
+        except Exception as e:
+            self.clean_note("guard hit detail not kept (%s)" % type(e).__name__)
         for n in (self.CLAUDE_PANE, self.CODEX_PANE):
             self.tmux("clear-history", "-t", "=%s:" % n)
         self.focused = {}
@@ -1416,6 +1419,9 @@ class Dance(sl.Live):
         without the text or the term ever reaching a screen or a log; the run log gets the path, which holds no secret."""
         text, srcs = getattr(self, "last_hit", None) or ("", {})
         path = sl.write_guard_hit(text, hits, srcs, name, os.path.basename(self.root), getattr(self, "leak_terms_path", None))
+        if path:
+            home = os.path.expanduser("~")
+            path = "~" + path[len(home):] if path.startswith(home.rstrip("/") + "/") else os.path.basename(path)
         self.clean_note("guard hit detail kept in %s" % (path or "(could not be written)"))
 
     def stage_clean(self):
@@ -3245,6 +3251,7 @@ def stage_offline_checks(check, ns):
         d.shared = {"err": None}
         nudged = []
         d.start_nudge = lambda: (nudged.append(1), setattr(d, "nudge_up", True))[1]
+        d.keep_guard_hit = lambda name, hits: None  # the older trip_guard checks never write under the process HOME
         return d, calls, sends, launches, nudged
 
     def quiet(fn, *a):
@@ -3579,6 +3586,7 @@ def stage_offline_checks(check, ns):
 
     # -- a stage guard hit keeps the pane's text in a PRIVATE file, and nothing of the term reaches a screen or a log
     d, calls, sends, launches, nudged = rig()
+    del d.keep_guard_hit  # this block exercises the real writer (the rig stubs it), under a temp HOME
     saved_home = os.environ.get("HOME")
     ghome = tempfile.mkdtemp(prefix="sn-guardhit-")
     try:
@@ -3611,6 +3619,33 @@ def stage_offline_checks(check, ns):
         shown = out.getvalue() + err.getvalue() + runlog + json.dumps(d.status_log)
         check("stage guard hit: NEGATIVE control, the term and the pane text reach no stdout, stderr, run log or status line",
               "plantedterm" not in shown.lower() and "something" not in shown and "guard hit detail kept in" in runlog and files[0] in runlog, shown)
+        user = os.path.basename(os.path.expanduser("~")) or "?"
+        check("stage guard hit: NEGATIVE control, the logged path is ~-relative: neither the home nor the user name is in the run log or stderr",
+              "guard hit detail kept in ~/" in runlog and ghome not in shown and "/Users/" not in runlog
+              and (user in ("?", "") or user.lower() not in (runlog + err.getvalue()).lower()), runlog)
+        # the isolation scan reads the state home; the guard-hit file (whose pane text shows the run root) must be outside it
+        rootname = os.path.basename(d.root)
+        pane2 = "prompt %s$ ls\n" % d.root
+        p2 = sl.write_guard_hit(pane2, ["home"], {}, "claude", rootname, None, home=ghome)
+        found = sl.scan_for_sandbox(ghome, [rootname, "tok"], 0)
+        gd = os.path.realpath(sl.guard_hits_dir(ghome))
+        under = [r for r in sl.scan_roots(ghome) if gd == os.path.realpath(r) or gd.startswith(os.path.realpath(r) + os.sep)]
+        check("stage guard hit: a guard-hit file naming the run root is not found by the isolation scan, and its dir is under no scan root",
+              bool(p2) and rootname in open(p2).read() and found == [] and under == [], str((found, under)))
+        # a raising writer still blanks the panes and never propagates
+        d.keep_guard_hit = lambda name, hits: (_ for _ in ()).throw(UnicodeEncodeError("utf-8", "x", 0, 1, "boom"))
+        calls.clear()
+        out3, err3 = io.StringIO(), io.StringIO()
+        raised = None
+        try:
+            with contextlib.redirect_stdout(out3), contextlib.redirect_stderr(err3):
+                d.trip_guard("claude", ["username"])
+        except Exception as e:
+            raised = e
+        check("stage guard hit: a raising writer is caught (class name noted) and the panes are still blanked",
+              raised is None and sum(1 for c in calls if c[0] == "respawn-pane") == 2 and "UnicodeEncodeError" in err3.getvalue(),
+              str((raised, err3.getvalue())))
+        del d.keep_guard_hit
         wl = sl.screen_hit_scan("a Wordy day", d.needles)
         check("stage guard hit: a `w:` word entry maps to its own terms file line (4)",
               sl.terms_file_line(terms, "words", wl[1]["leak term"][1]) == 4, str(wl))
@@ -3620,6 +3655,22 @@ def stage_offline_checks(check, ns):
         else:
             os.environ["HOME"] = saved_home
         shutil.rmtree(ghome, ignore_errors=True)
+        shutil.rmtree(d.root, ignore_errors=True)
+
+    # a direct run: the older trip_guard checks (rig stubs the writer) leave nothing under the process HOME
+    d, calls, sends, launches, nudged = rig()
+    h4 = tempfile.mkdtemp(prefix="sn-guardhit-direct-")
+    saved_home = os.environ.get("HOME")
+    try:
+        os.environ["HOME"] = h4
+        quiet(d.trip_guard, "claude", ["username"])
+        check("stage: a trip_guard in the rig writes no guard-hit file under HOME", not os.path.exists(sl.guard_hits_dir(h4)))
+    finally:
+        if saved_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = saved_home
+        shutil.rmtree(h4, ignore_errors=True)
         shutil.rmtree(d.root, ignore_errors=True)
 
     # -- follow-ups to the review of the stage: hits reach the film, the end waits, the status pane, history, excludes

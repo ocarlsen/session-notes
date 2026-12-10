@@ -1187,7 +1187,7 @@ A screen-guard hit (the same needles and leak terms as the dance) does NOT end t
 status pane keeps the keys), the status line says `guard hit: retake this scene` with the classes (never the text), the run log
 (`clean-panes.txt`, and stderr) says it too, and the halves come back once both sessions are clean again on screen and in scrollback
 (clear them yourself with Ctrl+L and `/clear`, then type the scene again). The window of your own tabs is not guarded: a hit is blanked only in the film.
-The hit is also written to the status file (`guard_hits`, and `guard_scenes`: the scene ids), and the film reports a problem naming
+The pane's text and the hit's classes are kept in a private file (0600, dir 0700) at `~/.local/state/session-notes-dance/guard-hits/<run>-<n>.txt`, a sibling of the state home so the isolation check never scans it; the run log names it `~`-relative. The hit is also written to the status file (`guard_hits`, and `guard_scenes`: the scene ids), and the film reports a problem naming
 each scene, so a take with a hit is known to need a retake or a cut (frames are never edited out). The runner's own re-check clears tmux
 history first, so "clean again" does not depend on how a TUI cleared its screen. Pressing Enter to end while a hit is unresolved waits
 (the status line says why) until both sessions are clean. A hit during the install or the uninstall has no session to clear: it is marked
