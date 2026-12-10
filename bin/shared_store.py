@@ -728,7 +728,8 @@ def _do_migrate(cfg, scope, labels, over, budget_cfg=None, retry=None, include_e
     print("migrated %d files into %s; every original entry landed exactly once." % (len(outputs), dest))
     print("The old stores were not touched.")
     if not scope.get("is_global"):
-        print("Next: shared_store.py settings-line --scope %s (it prints BOTH lines Claude needs)" % scope["name"])
+        print("Next: shared_store.py settings-line --scope %s (it prints the %s)"
+              % (scope["name"], _settings_lines_phrase(scope)))
     return 0
 
 
@@ -773,21 +774,47 @@ def _global_home_sentence(scope):
             % os.path.join(scope["root"], ".claude", "settings.local.json"))
 
 
+def _memory_json_line(store):
+    """THE autoMemoryDirectory JSON line for settings.local.json, with the store spelled with ~."""
+    return '  "autoMemoryDirectory": "%s"' % _tilde_shown(store)
+
+
+def _auto_memory_off(scope):
+    """True when native auto memory is off for sessions started at the scope root, so nothing
+    loads the shared MEMORY.md unless a CLAUDE.md imports it."""
+    import boot_budget
+    return not boot_budget.is_auto_memory_enabled(scope["root"])
+
+
+def _settings_lines_phrase(scope):
+    return "3 lines Claude needs" if _auto_memory_off(scope) else "2 lines Claude needs"
+
+
 def cmd_settings_line(args):
     cfg, scope = _scope_args(name=args.scope)
+    if scope.get("is_global") and not notes_config.global_shared(cfg):
+        print("shared_store: the global store is not shared ([global] shared is off); "
+              "run enable-global first, then settings-line --scope global", file=sys.stderr)
+        return 2
     if not scope.get("shared_store"):
         print("shared_store: scope %s is not opted in; nothing to point Claude at" % scope["name"], file=sys.stderr)
         return 2
     store = scope["store"]
     shown = _tilde_shown(store)
     old = legacy_stores(cfg, scope)["claude"]
+    off = _auto_memory_off(scope)
     print("1. Add to %s (this file only: Claude Code ignores the key in the checked-in settings.json):"
           % os.path.join(scope["root"], ".claude", "settings.local.json"))
-    print('  "autoMemoryDirectory": "%s"' % shown)
+    print(_memory_json_line(store))
     print("2. In the CLAUDE.md that imports this scope's RESUME, REPLACE the old import line "
           "(`@%s/RESUME.md`, or its ~ form) with:" % old)
     print("  @%s/RESUME.md" % shown)
-    print("Until both are done Claude boots the old store; `boot_budget.py check` reports it.")
+    if off:
+        print("3. Auto memory is off for this scope, so Claude Code does not load its MEMORY.md natively. "
+              "In the same CLAUDE.md, also add:")
+        print("  @%s/MEMORY.md" % shown)
+    print("Until %s are done Claude boots the old store; `boot_budget.py check` reports it."
+          % ("all 3" if off else "both"))
     return 0
 
 
@@ -1853,7 +1880,7 @@ def _enable_global(cfg, over, confirm_legacy):
     if cfg["global"]["shared"]:
         print("Global store is now shared: %s" % scope["store"])
         print(_global_home_sentence(scope))
-        print('  "autoMemoryDirectory": "%s"' % _tilde_shown(scope["store"]))
+        print(_memory_json_line(scope["store"]))
     else:
         print("Global store is NOT shared: the config has [global] shared = false (the marked block was edited). "
               "The old stores were copied into %s. Set `shared = true` in %s to switch." % (scope["store"], path))

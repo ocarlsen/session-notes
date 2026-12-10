@@ -74,6 +74,12 @@ def job_spec(job, python, home=None, which=shutil.which):
         "StandardErrorPath": os.path.join(log_dir(home), job + ".err"),
         "ProcessType": "Background",
     }
+    # A Claude config dir other than ~/.claude: the job must read the same one the install did.
+    # Resolved the way install.sh resolves its CLAUDE_DIR (CLAUDE_CONFIG_DIR, else CLAUDE_HOME), and
+    # absolute: the job runs from the home folder, not the folder the install ran in.
+    cfg_dir = os.environ.get("CLAUDE_CONFIG_DIR") or os.environ.get("CLAUDE_HOME")
+    if cfg_dir:
+        spec["EnvironmentVariables"]["CLAUDE_CONFIG_DIR"] = os.path.abspath(os.path.expanduser(cfg_dir))
     if job == "nightly-check":
         spec["StartCalendarInterval"] = {"Hour": NIGHTLY_HOUR, "Minute": 0}
     else:
@@ -225,6 +231,45 @@ def selftest():
         check("nightly-check: a calendar job, not kept alive",
               nc["StartCalendarInterval"] == {"Hour": NIGHTLY_HOUR, "Minute": 0}
               and "KeepAlive" not in nc)
+
+        saved_cd = os.environ.pop("CLAUDE_CONFIG_DIR", None)
+        saved_ch = os.environ.pop("CLAUDE_HOME", None)
+        try:
+            without = job_spec("nightly-check", "/usr/bin/python3", home, which)
+            os.environ["CLAUDE_CONFIG_DIR"] = os.path.join(home, ".claude-other")
+            with_var = job_spec("nightly-check", "/usr/bin/python3", home, which)
+            with_bus = job_spec("bus-nudge", "/usr/bin/python3", home, which)
+        finally:
+            os.environ.pop("CLAUDE_CONFIG_DIR", None)
+            if saved_cd is not None:
+                os.environ["CLAUDE_CONFIG_DIR"] = saved_cd
+            if saved_ch is not None:
+                os.environ["CLAUDE_HOME"] = saved_ch
+        check("plist: no CLAUDE_CONFIG_DIR in the job when the variable is unset",
+              "CLAUDE_CONFIG_DIR" not in without["EnvironmentVariables"])
+        check("plist: CLAUDE_CONFIG_DIR is written into both jobs when set at install time",
+              with_var["EnvironmentVariables"].get("CLAUDE_CONFIG_DIR") == os.path.join(home, ".claude-other")
+              and with_bus["EnvironmentVariables"].get("CLAUDE_CONFIG_DIR") == os.path.join(home, ".claude-other"))
+        saved_h = os.environ.pop("CLAUDE_HOME", None)
+        saved_c = os.environ.pop("CLAUDE_CONFIG_DIR", None)
+        try:
+            os.environ["CLAUDE_HOME"] = "~/.claude-h"
+            via_home = job_spec("nightly-check", "/usr/bin/python3", home, which)
+            os.environ["CLAUDE_CONFIG_DIR"] = "rel-dir"
+            rel = job_spec("nightly-check", "/usr/bin/python3", home, which)
+        finally:
+            os.environ.pop("CLAUDE_HOME", None)
+            os.environ.pop("CLAUDE_CONFIG_DIR", None)
+            for k, v in (("CLAUDE_HOME", saved_h), ("CLAUDE_CONFIG_DIR", saved_c)):
+                if v is not None:
+                    os.environ[k] = v
+        check("plist: CLAUDE_HOME alone is carried as CLAUDE_CONFIG_DIR, expanded and absolute",
+              via_home["EnvironmentVariables"].get("CLAUDE_CONFIG_DIR") == os.path.expanduser("~/.claude-h"))
+        check("plist: a relative CLAUDE_CONFIG_DIR is written absolute",
+              os.path.isabs(rel["EnvironmentVariables"]["CLAUDE_CONFIG_DIR"]))
+        check("plist: the variable adds nothing else to the job",
+              {k: v for k, v in with_var["EnvironmentVariables"].items() if k != "CLAUDE_CONFIG_DIR"}
+              == without["EnvironmentVariables"])
 
         b = Buf()
         install("bus-nudge", dry=True, home=home, out=b, run=run, platform="darwin")

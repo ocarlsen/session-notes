@@ -30,7 +30,7 @@ fact either agent saves is meant to reach the other's next session. The Codex si
 SessionStart hook, `codex_save.py` and `boot_budget.py --agent codex` all read the resolved store.
 `codex_save.py` accepts that root (and still refuses any other path outside the Codex home). The
 Claude side needs `autoMemoryDirectory` in the scope's `.claude/settings.local.json`:
-`python3 bin/shared_store.py settings-line --scope NAME` prints it. See `docs/tools.md` (shared store).
+`python3 bin/shared_store.py settings-line --scope NAME` prints it, with the `@import` lines that go with it. See `docs/tools.md` (shared store).
 
 **Shared global store (`[global] shared = true`).** The global store (index, REFERENCE.md,
 RESUME.md, memory files) can be ONE store for both agents too, at
