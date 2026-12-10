@@ -62,6 +62,11 @@ if out=$(python3 "$ROOT/tests/test_install_agents.py" 2>&1); then
 else
   echo "FAIL tests/test_install_agents.py"; echo "$out" | grep -v '^ok' | sed 's/^/    /'; fail=1
 fi
+if out=$(python3 "$ROOT/tests/test_install_checks.py" 2>&1); then
+  echo "PASS tests/test_install_checks.py"
+else
+  echo "FAIL tests/test_install_checks.py"; echo "$out" | grep -v '^ok' | sed 's/^/    /'; fail=1
+fi
 if out=$(python3 "$ROOT/tests/test_uninstall.py" 2>&1); then
   echo "PASS tests/test_uninstall.py"
 else

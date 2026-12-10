@@ -760,14 +760,26 @@ def verify_dir(cfg, scope, directory, labels, over=None, existing=None):
     return [b for b in verify(cfg, scope, directory, labels, over, existing)]
 
 
+def _tilde_shown(store):
+    home = os.path.expanduser("~")
+    return "~" + store[len(home):] if store.startswith(home.rstrip("/") + "/") else store
+
+
+def _global_home_sentence(scope):
+    """THE sentence about the home folder's autoMemoryDirectory line: the plan preview and the
+    end of enable-global both print it."""
+    return ("sessions started in your home folder: also set autoMemoryDirectory to the shared store in "
+            "%s (shared_store.py settings-line --scope global); otherwise Claude also reads the old home store natively."
+            % os.path.join(scope["root"], ".claude", "settings.local.json"))
+
+
 def cmd_settings_line(args):
     cfg, scope = _scope_args(name=args.scope)
     if not scope.get("shared_store"):
         print("shared_store: scope %s is not opted in; nothing to point Claude at" % scope["name"], file=sys.stderr)
         return 2
     store = scope["store"]
-    home = os.path.expanduser("~")
-    shown = "~" + store[len(home):] if store.startswith(home.rstrip("/") + "/") else store
+    shown = _tilde_shown(store)
     old = legacy_stores(cfg, scope)["claude"]
     print("1. Add to %s (this file only: Claude Code ignores the key in the checked-in settings.json):"
           % os.path.join(scope["root"], ".claude", "settings.local.json"))
@@ -1771,9 +1783,7 @@ def cmd_global_plan(args):
     for line, _t in old_global_imports(cfg):
         print("  - REMOVE `%s` from your CLAUDE.md by hand: it loads the OLD store beside the shared one "
               "(rules_block.py global-import adds the shared lines in a marked block)." % line)
-    print("  - sessions started in your home folder: also set autoMemoryDirectory to the shared store in "
-          "%s (shared_store.py settings-line --scope global); otherwise Claude also reads the old home store natively."
-          % os.path.join(scope["root"], ".claude", "settings.local.json"))
+    print("  - " + _global_home_sentence(scope))
     print("plan only: nothing was written." if not problems else "RED: fix the PROBLEM lines first.")
     return 1 if problems else 0
 
@@ -1842,6 +1852,8 @@ def _enable_global(cfg, over, confirm_legacy):
         print("the config at %s already holds the marked [global] block; it was not changed" % path)
     if cfg["global"]["shared"]:
         print("Global store is now shared: %s" % scope["store"])
+        print(_global_home_sentence(scope))
+        print('  "autoMemoryDirectory": "%s"' % _tilde_shown(scope["store"]))
     else:
         print("Global store is NOT shared: the config has [global] shared = false (the marked block was edited). "
               "The old stores were copied into %s. Set `shared = true` in %s to switch." % (scope["store"], path))

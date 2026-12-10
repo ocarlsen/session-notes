@@ -536,17 +536,28 @@ def old_name_claude_store_findings(cfg=None):
         old = os.path.join(home, "projects", notes_config.encode_project_dir(s["root"]), "memory")
         if os.path.abspath(old) == os.path.abspath(new):
             continue
-        files = _memory_files(old)
+        if s.get("shared_store"):
+            import shared_store
+            if shared_store._read_migration_manifest(s["store"]) is not None:
+                continue  # already migrated: the files are in the shared store, nothing to move
+        manifest = s.get("manifest") or ""
+        kept = ""
+        if manifest and os.path.realpath(os.path.dirname(manifest)) == os.path.realpath(old):
+            kept = os.path.basename(manifest)  # the config's `manifest` key points at it: not a file to move
+        files = [f for f in _memory_files(old) if f != kept]
         if not files:
             continue
         shown = ", ".join(files[:3]) + (f" (+{len(files) - 3} more)" if len(files) > 3 else "")
+        verb = "is" if len(files) == 1 else "are"
+        leave = (f" Leave {kept} where it is, or update the scope's `manifest` key in the config if you move it."
+                 if kept else "")
         if s.get("shared_store"):
             out.append(f"OLD STORE NAME {s['name']}: the old-name Claude store {_display(old)} holds {shown}, but "
                        f"migration to the shared store reads {_display(new)} and will not pick those files up. "
-                       f"Move them from {_display(old)} to {_display(new)} before migrating.")
+                       f"Move them from {_display(old)} to {_display(new)} before migrating.{leave}")
         else:
             out.append(f"OLD STORE NAME {s['name']}: Claude Code reads auto memory from {_display(new)}, but "
-                       f"{shown} is in {_display(old)}. Move the files from {_display(old)} to {_display(new)}.")
+                       f"{shown} {verb} in {_display(old)}. Move the files from {_display(old)} to {_display(new)}.{leave}")
     out.extend(_old_name_global_finding(cfg))
     return out
 
@@ -728,6 +739,89 @@ def shared_store_findings():
             for f in stale:
                 out.append(f"SHARED STORE {s['name']}: Claude's boot set still imports {_display(f)} from the "
                            f"old store; replace it with the shared store's file (settings-line prints the line)")
+    return out
+
+
+def _scope_claude_md(root):
+    return _display(os.path.join(_tilde(root), "CLAUDE.md"))
+
+
+def scope_resume_findings():
+    """One finding per configured (non-shared) Claude scope whose store holds a non-empty RESUME.md
+    that the scope's boot set does not import. Native auto memory reads MEMORY.md only, so a
+    RESUME.md loads only through an @import. Shared scopes have their own finding
+    (shared_store_findings). Names the exact line to add. Nothing is written."""
+    out = []
+    for s in _cfg().get("scopes", []):
+        if s.get("shared_store") or not os.path.isdir(_tilde(s["root"])):
+            continue
+        resume = os.path.join(s["store"], "RESUME.md")
+        text = read_text_or_blind(resume, s["root"]) if os.path.isfile(resume) else None
+        if not text or not text.strip():
+            continue
+        boot = {os.path.realpath(f) for f in boot_files_for_scope(s["root"])}
+        if os.path.realpath(resume) in boot:
+            continue
+        out.append(f"RESUME NOT LOADED {s['name']}: {_display(resume)} is never loaded (native auto memory reads "
+                   f"MEMORY.md only, and no CLAUDE.md in the scope's boot set imports it). Add the line "
+                   f"`@{_display(resume)}` to {_scope_claude_md(s['root'])}.")
+    return out
+
+
+def native_cut_findings():
+    """One finding per MEMORY.md that native auto memory loads (not @imported) and cuts: more than
+    NATIVE_AUTO_MEMORY_LINES lines, or past NATIVE_AUTO_MEMORY_CAP chars. The default scope_index_bytes
+    budget sits above the native cap, so the budget never notices. Silent when it all loads."""
+    out = []
+    seen = set()
+    for rep in all_scope_reports():
+        for e in rep["entries"]:
+            if not e.get("native"):
+                continue
+            path = e["path"]
+            rp = os.path.realpath(path)
+            if rp in seen:
+                continue
+            seen.add(rp)
+            total = char_count(path, rep["root"])
+            try:
+                with open(path, encoding="utf-8", errors="replace") as fh:
+                    text = fh.read()
+            except OSError:
+                continue
+            lines = text.splitlines(True)
+            if native_load_chars(path) >= total and len(lines) <= NATIVE_AUTO_MEMORY_LINES:
+                continue
+            loaded = "".join(lines[:NATIVE_AUTO_MEMORY_LINES])[:NATIVE_AUTO_MEMORY_CAP].splitlines()
+            out.append(f"NATIVE CUT {_display(path)}: {len(loaded)} of {len(lines)} lines load natively "
+                       f"(Claude Code stops at {NATIVE_AUTO_MEMORY_LINES} lines or {NATIVE_AUTO_MEMORY_CAP:,} chars). "
+                       f"Trim it, or @import it by the native path (`@{_display(path)}`), which loads it once, in full.")
+    return out
+
+
+def scope_memory_unreached_findings():
+    """One finding per configured scope (auto memory on, default non-shared Claude store) whose
+    store has a MEMORY.md that nothing loads: it is not in the boot set and is not the file native
+    auto memory reads for the scope root (the root is a subfolder of a git repo, so Claude Code
+    names the repo root's folder). Names both paths. Nothing is moved."""
+    out = []
+    for s in _cfg().get("scopes", []):
+        if s.get("shared_store") or s.get("custom_claude_store") or not os.path.isdir(_tilde(s["root"])):
+            continue
+        if not is_auto_memory_enabled(s["root"]):
+            continue
+        mem = os.path.join(s["store"], "MEMORY.md")
+        if not os.path.isfile(mem):
+            continue
+        if os.path.realpath(mem) in {os.path.realpath(f) for f in boot_files_for_scope(s["root"])}:
+            continue
+        native = native_memory_path(s["root"])
+        if os.path.realpath(native) == os.path.realpath(mem):
+            continue
+        out.append(f"MEMORY NOT LOADED {s['name']}: {_display(mem)} is not imported, and Claude Code's auto memory "
+                   f"reads {_display(native)} for sessions started in {_display(_tilde(s['root']))} (the scope root "
+                   f"is inside a git repo, or Claude Code names the folder differently). @import it "
+                   f"(`@{_display(mem)}` in {_scope_claude_md(s['root'])}), or make the repo root the scope root.")
     return out
 
 
@@ -1290,6 +1384,7 @@ def codex_check_mode():
     violations.extend(unmigrated_findings())
     violations.extend(late_write_findings())
     violations.extend(old_store_path_findings(include_boot=False))
+    violations.extend(old_name_claude_store_findings())  # a Claude store finding, reported from either agent
     violations.extend(global_common_findings())
     violations.extend(registered_limit_findings())
     violations.extend(blind_lines())
@@ -1357,6 +1452,9 @@ def check_mode():
     violations.extend(old_store_path_findings())
     violations.extend(old_name_claude_store_findings())
     violations.extend(shared_store_findings())
+    violations.extend(scope_resume_findings())
+    violations.extend(native_cut_findings())
+    violations.extend(scope_memory_unreached_findings())
     violations.extend(global_store_findings())
     violations.extend(blind_lines())
     if not violations:
@@ -1716,6 +1814,183 @@ def selftest_encoding(check):
                     os.environ.pop("HOME", None)
                 else:
                     os.environ["HOME"] = saved
+
+
+def selftest_install_checks(check):
+    """The install-and-check findings (#262): an unimported RESUME.md, a cut native MEMORY.md, a
+    MEMORY.md nothing loads, and the old-name finding's migrated / manifest / plural cases. Each fires,
+    and each is silent in the clean case (and with auto memory off, where it is about native load)."""
+    global HOME, CONFIG_DIR_OVERRIDE, SCOPES
+    _w = lambda path, text: _write(Path(path), text)  # noqa: E731
+    saved = (HOME, CONFIG_DIR_OVERRIDE, SCOPES, os.environ.get("SESSION_NOTES_CONFIG"),
+             os.environ.pop("CLAUDE_CODE_DISABLE_AUTO_MEMORY", None), os.environ.pop("CLAUDE_CONFIG_DIR", None))
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            home = os.path.join(d, "home")
+            claude = os.path.join(home, ".claude")
+            HOME, CONFIG_DIR_OVERRIDE, SCOPES = home, claude, None
+            plain = os.path.join(home, "Projects", "Plain")
+            repo = os.path.join(home, "Projects", "Mono")
+            sub = os.path.join(repo, "svc")
+            sh = os.path.join(home, "Projects", "Sh")
+            cu = os.path.join(home, "Projects", "Cu")
+            for r in (plain, sub, sh, cu):
+                os.makedirs(r)
+            os.makedirs(os.path.join(repo, ".git"))
+            os.makedirs(claude)
+            _w(os.path.join(claude, "settings.json"), "{}")
+            cfg_file = os.path.join(d, "config.toml")
+            _w(cfg_file, (
+                "[paths]\n"
+                f'claude_home = "{claude}"\n'
+                f'shared_stores_dir = "{os.path.join(d, "shared")}"\n'
+                f'global_store = "{os.path.join(claude, "projects", scope_slug("~"), "memory")}"\n'
+                "[[scopes]]\nname = \"plain\"\n" + f'root = "{plain}"\n'
+                "[[scopes]]\nname = \"mono\"\n" + f'root = "{sub}"\n'
+                "[[scopes]]\nname = \"sh\"\nshared_store = true\n" + f'root = "{sh}"\n'
+                "[[scopes]]\nname = \"cu\"\n" + f'root = "{cu}"\nstore = "{os.path.join(d, "custom")}"\n'
+            ))
+            os.environ["SESSION_NOTES_CONFIG"] = cfg_file
+            reload_config()
+            stores = {s["name"]: s["store"] for s in _cfg()["scopes"]}
+            plain_resume = os.path.join(stores["plain"], "RESUME.md")
+            plain_mem = os.path.join(stores["plain"], "MEMORY.md")
+            before = set()
+            for r, _, fs in os.walk(d):
+                before.update(os.path.join(r, f) for f in fs)
+
+            # --- gap 1: RESUME.md that no CLAUDE.md imports ---
+            check(scope_resume_findings() == [], "resume finding: silent with no RESUME.md")
+            _w(plain_resume, "   \n")
+            check(scope_resume_findings() == [], "resume finding: silent for an empty (whitespace-only) RESUME.md")
+            _w(plain_resume, "# where we left off\n")
+            got = scope_resume_findings()
+            check(len(got) == 1 and "RESUME NOT LOADED plain" in got[0] and f"`@{_display(plain_resume)}`" in got[0]
+                  and _display(os.path.join(plain, "CLAUDE.md")) in got[0],
+                  "resume finding: fires for a plain scope, naming the exact @import line and the CLAUDE.md")
+            _w(os.path.join(plain, "CLAUDE.md"), f"# plain\n@{plain_resume}\n")
+            check(scope_resume_findings() == [], "resume finding: silent once the scope's CLAUDE.md imports it")
+            os.remove(os.path.join(plain, "CLAUDE.md"))
+            _w(os.path.join(stores["sh"], "RESUME.md"), "# r\n")
+            check(not any("RESUME NOT LOADED sh" in g for g in scope_resume_findings()),
+                  "resume finding: a shared scope is left to shared_store_findings")
+            os.remove(os.path.join(stores["sh"], "RESUME.md"))
+            _w(plain_resume, "# where we left off\n")
+
+            # --- gap 2: a natively loaded MEMORY.md that the native load cuts ---
+            _w(plain_mem, "".join(f"- line {i}\n" for i in range(250)))
+            got = native_cut_findings()
+            check(len(got) == 1 and "200 of 250 lines load natively" in got[0] and "@import it by the native path" in got[0]
+                  and f"`@{_display(plain_mem)}`" in got[0],
+                  "native cut finding: fires for a 250-line MEMORY.md, naming N of M lines and the native path")
+            _w(plain_mem, "- short\n" * 20)
+            check(native_cut_findings() == [], "native cut finding: silent when the whole file loads")
+            _w(plain_mem, "x" * (NATIVE_AUTO_MEMORY_CAP + 500) + "\n")
+            got = native_cut_findings()
+            check(len(got) == 1 and "NATIVE CUT" in got[0], "native cut finding: fires past the character cap too")
+            _w(plain_mem, "".join(f"- line {i}\n" for i in range(250)))
+            _w(os.path.join(claude, "settings.json"), '{"autoMemoryEnabled": false}')
+            check(native_cut_findings() == [], "native cut finding: silent with auto memory off (nothing loads natively)")
+            _w(os.path.join(claude, "settings.json"), "{}")
+            _w(os.path.join(plain, "CLAUDE.md"), f"# plain\n@{plain_mem}\n")
+            check(native_cut_findings() == [], "native cut finding: silent when the file is @imported by the native path (loads once, in full)")
+            os.remove(os.path.join(plain, "CLAUDE.md"))
+
+            # --- gap 3: a MEMORY.md that nothing loads ---
+            mono_mem = os.path.join(stores["mono"], "MEMORY.md")
+            _w(mono_mem, "# mono index\n")
+            got = scope_memory_unreached_findings()
+            native = native_memory_path(sub)
+            check(len(got) == 1 and "MEMORY NOT LOADED mono" in got[0] and _display(mono_mem) in got[0]
+                  and _display(native) in got[0] and native != mono_mem and "make the repo root the scope root" in got[0],
+                  "unreached finding: fires for a scope root inside a git repo, naming both paths")
+            check(not any("plain" in g or "MEMORY NOT LOADED sh" in g or "MEMORY NOT LOADED cu" in g for g in got),
+                  "unreached finding: silent for a plain scope whose store IS the native path (and shared / custom scopes)")
+            _w(os.path.join(stores["sh"], "MEMORY.md"), "# s\n")
+            _w(os.path.join(stores["cu"], "MEMORY.md"), "# c\n")
+            check(len(scope_memory_unreached_findings()) == 1, "unreached finding: shared and custom-store scopes stay silent")
+            _w(os.path.join(claude, "settings.json"), '{"autoMemoryEnabled": false}')
+            check(scope_memory_unreached_findings() == [], "unreached finding: silent with auto memory off")
+            _w(os.path.join(claude, "settings.json"), "{}")
+            _w(os.path.join(sub, "CLAUDE.md"), f"# mono\n@{mono_mem}\n")
+            check(scope_memory_unreached_findings() == [], "unreached finding: silent once the scope's CLAUDE.md imports it")
+            os.remove(os.path.join(sub, "CLAUDE.md"))
+
+            # --- the findings reach `check`, and write nothing ---
+            os.remove(plain_mem)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = check_mode()
+            out = buf.getvalue()
+            check(rc == 1 and "RESUME NOT LOADED plain" in out and "MEMORY NOT LOADED mono" in out,
+                  "check: prints the new findings and exits 1")
+            after = set()
+            for r, _, fs in os.walk(d):
+                after.update(os.path.join(r, f) for f in fs)
+            written = after - before
+            check(all(w.startswith(d) for w in written) and not any(n.endswith(".bak") for n in written),
+                  "install checks: nothing is written or moved by the findings (the fixture's own files only)")
+
+            # --- #264 N1-N3: old-name finding ---
+            import shared_store
+            odd = os.path.join(home, "Projects", "my_odd")
+            os.makedirs(odd)
+            nc = notes_config
+            _w(cfg_file, open(cfg_file).read() + "[[scopes]]\nname = \"odd\"\n" + f'root = "{odd}"\n'
+                   + "[[scopes]]\nname = \"oddsh\"\nshared_store = true\n"
+                   + f'root = "{os.path.join(home, "Projects", "my_sh")}"\n')
+            os.makedirs(os.path.join(home, "Projects", "my_sh"))
+            reload_config()
+            old_odd = os.path.join(claude, "projects", nc.encode_project_dir(odd), "memory")
+            for n in ("MEMORY.md", "RESUME.md"):
+                _w(os.path.join(old_odd, n), "# x\n")
+            got = [g for g in old_name_claude_store_findings() if "OLD STORE NAME odd:" in g]
+            check(len(got) == 1 and "MEMORY.md, RESUME.md are in" in got[0],
+                  "old-name wording: several files read 'are in'")
+            os.remove(os.path.join(old_odd, "RESUME.md"))
+            got = [g for g in old_name_claude_store_findings() if "OLD STORE NAME odd:" in g]
+            check(len(got) == 1 and "MEMORY.md is in" in got[0], "old-name wording: one file reads 'is in'")
+            # the manifest the config points at is not a file to move
+            man = os.path.join(old_odd, "reflect-scope.md")
+            _w(man, "# m\n")
+            _w(cfg_file, open(cfg_file).read().replace(f'root = "{odd}"\n', f'root = "{odd}"\nmanifest = "{man}"\n', 1))
+            reload_config()
+            got = [g for g in old_name_claude_store_findings() if "OLD STORE NAME odd:" in g]
+            check(len(got) == 1 and "MEMORY.md is in" in got[0] and "reflect-scope.md is" not in got[0]
+                  and "reflect-scope.md," not in got[0] and "Leave reflect-scope.md where it is" in got[0],
+                  "old-name finding: the config's manifest file is left out of 'move the files' and named as the one to leave")
+            os.remove(os.path.join(old_odd, "MEMORY.md"))
+            check(not [g for g in old_name_claude_store_findings() if "OLD STORE NAME odd:" in g],
+                  "old-name finding: silent when only the manifest is left in the old folder")
+            # a shared scope already migrated stays silent; unmigrated still fires
+            old_sh = os.path.join(claude, "projects", nc.encode_project_dir(os.path.join(home, "Projects", "my_sh")), "memory")
+            _w(os.path.join(old_sh, "MEMORY.md"), "# x\n")
+            check(any("OLD STORE NAME oddsh" in g for g in old_name_claude_store_findings()),
+                  "old-name finding: a shared scope not yet migrated still fires")
+            sh_store = [s for s in _cfg()["scopes"] if s["name"] == "oddsh"][0]["store"]
+            _w(os.path.join(sh_store, shared_store.MIGRATION_MANIFEST), "migrated\n")
+            check(shared_store._read_migration_manifest(sh_store) is not None
+                  and not any("OLD STORE NAME oddsh" in g for g in old_name_claude_store_findings()),
+                  "old-name finding: silent for a shared scope that is already migrated")
+            import subprocess
+            # Codex mode reports it too (the finding is about a Claude store)
+            env = dict(os.environ, HOME=home, SESSION_NOTES_CONFIG=cfg_file, PATH="/usr/bin:/bin:" + os.environ.get("PATH", ""))
+            env.pop("CLAUDE_CONFIG_DIR", None)
+            _w(os.path.join(old_odd, "MEMORY.md"), "# x\n")
+            p = subprocess.run([sys.executable, os.path.abspath(__file__), "--agent", "codex", "check"],
+                               capture_output=True, text=True, env=env)
+            check("OLD STORE NAME odd" in p.stdout and "Claude" in p.stdout,
+                  "old-name finding: `--agent codex check` reports it, saying Claude")
+    finally:
+        HOME, CONFIG_DIR_OVERRIDE, SCOPES = saved[0], saved[1], saved[2]
+        for k, v in (("SESSION_NOTES_CONFIG", saved[3]), ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", saved[4]),
+                     ("CLAUDE_CONFIG_DIR", saved[5])):
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        reload_config()
 
 
 def selftest():
@@ -2568,6 +2843,7 @@ def selftest():
         reload_config()
 
     selftest_encoding(check)
+    selftest_install_checks(check)
     selftest_codex(check)
     print("\nSELFTEST:", "PASS" if ok else "FAIL")
     return 0 if ok else 1

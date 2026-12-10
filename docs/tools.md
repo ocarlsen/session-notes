@@ -594,7 +594,9 @@ still never shares its SCOPE store. `notes_config` resolves the one path for bot
   `rules_block.py global-import`, a marked block in CLAUDE.md.
 - **Claude** loads it through that block of `@import` lines (issue #118: install wires them);
   `boot_budget.py check` reports a `GLOBAL STORE` finding for a boot set that lacks them or still
-  imports the old store.
+  imports the old store. For sessions started in your home folder, also add the
+  `"autoMemoryDirectory"` line (`enable-global` prints it when it finishes; it goes in
+  `<home>/.claude/settings.local.json`): without it Claude also reads the old home store natively.
 - **Codex** loads it through a second SessionStart handler (`hooks/codex_global_start.py`) with
   `additionalContextLimit = 30000` tokens, the full index plus the global RESUME. The project
   handler loads only the project store and live context.

@@ -294,6 +294,20 @@ offer_global_store() {
   fi
 }
 
+# Last step of the Claude install: show what `boot_budget.py check` finds (read-only; it inherits
+# CLAUDE_CONFIG_DIR). An unloaded RESUME.md, a cut MEMORY.md or a missing autoMemoryDirectory line
+# is named with the exact fix. Never fails the install on the check's exit code.
+post_install_check() {
+  echo
+  if [ "$DRY" = 1 ]; then
+    echo "would: run python3 $SHOWN/bin/boot_budget.py check (read-only) and print its findings"
+    return 0
+  fi
+  echo "Auto memory and boot-set check (python3 $SHOWN/bin/boot_budget.py check, read-only):"
+  out=$(python3 "$REPO/bin/boot_budget.py" check 2>&1) || true
+  if [ -n "$out" ]; then echo "$out"; else echo "  no findings."; fi
+}
+
 # Background jobs as macOS LaunchAgents (bin/launch_agents.py), one [y/N] each:
 # the memory checks every night, and the bus_nudge loop kept running.
 offer_jobs() {
@@ -580,6 +594,7 @@ EOF
   offer_environment
   offer_state_home
   offer_jobs
+  post_install_check
   exit 0
 fi
 
@@ -607,3 +622,4 @@ offer_environment
 offer_state_home
 offer_global_store
 offer_jobs
+post_install_check
