@@ -1389,6 +1389,7 @@ class Dance(sl.Live):
                 return
             self.stage_status_hit = list(hits)
         self.stage_hit_scenes.append(self.cur.get("id") or "?")
+        self.keep_guard_hit(name, hits)
         for side in ("claude", "codex"):
             pid = self.panes_of[side]
             self.tmux("respawn-pane", "-k", "-t", pid, "--", "sh", "-c", "exec sleep 86400")
@@ -1409,6 +1410,13 @@ class Dance(sl.Live):
         self.clean_note("%s (screen guard: the %s pane showed %s; the agent halves are blank until both sessions are clean)"
                         % (STAGE_RETAKE, name, self.stage_hit))
         self.write_status(note="%s (%s). %s" % (STAGE_RETAKE, self.stage_hit, self.stage_note()), **counts)
+
+    def keep_guard_hit(self, name, hits):
+        """Write what the pane showed to a private file (0600, outside the repo and the sandbox) so a hit can be diagnosed
+        without the text or the term ever reaching a screen or a log; the run log gets the path, which holds no secret."""
+        text, srcs = getattr(self, "last_hit", None) or ("", {})
+        path = sl.write_guard_hit(text, hits, srcs, name, os.path.basename(self.root), getattr(self, "leak_terms_path", None))
+        self.clean_note("guard hit detail kept in %s" % (path or "(could not be written)"))
 
     def stage_clean(self):
         """True when neither agent session shows anything the guard looks for, on screen or in scrollback."""
@@ -3569,6 +3577,51 @@ def stage_offline_checks(check, ns):
     finally:
         shutil.rmtree(d.root, ignore_errors=True)
 
+    # -- a stage guard hit keeps the pane's text in a PRIVATE file, and nothing of the term reaches a screen or a log
+    d, calls, sends, launches, nudged = rig()
+    saved_home = os.environ.get("HOME")
+    ghome = tempfile.mkdtemp(prefix="sn-guardhit-")
+    try:
+        os.environ["HOME"] = ghome
+        terms = os.path.join(ghome, "terms.txt")
+        with open(terms, "w") as fh:
+            fh.write("# comment\nfirstterm\n\n!allowed phrase\nw:Wordy\nplantedterm\n")
+        spec = sl.load_leak_spec(terms)
+        d.needles = sl.screen_needles([], [], [], spec[0], spec[2], spec[1])
+        d.leak_terms_path = terms
+        pane_text = "line one\nsomething PLANTEDTERM here\nCodex resume abc"
+        hits, srcs = sl.screen_hit_scan(pane_text, d.needles)
+        d.last_hit = (pane_text, srcs)
+        d.focused = {"claude": "claude", "codex": "codex"}
+        d.panes |= {"claude", "codex"}
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            d.trip_guard("codex", hits)
+        gdir = sl.guard_hits_dir(ghome)
+        files = sorted(os.listdir(gdir)) if os.path.isdir(gdir) else []
+        body = open(os.path.join(gdir, files[0])).read() if files else ""
+        check("stage guard hit: the hit is a leak term and the pane text and class are kept in one file",
+              hits == ["leak term"] and len(files) == 1 and pane_text in body and "classes: leak term" in body, str((hits, files)))
+        check("stage guard hit: the file is 0600 and its directory 0700",
+              bool(files) and oct(os.stat(os.path.join(gdir, files[0])).st_mode & 0o777) == "0o600" and oct(os.stat(gdir).st_mode & 0o777) == "0o700")
+        check("stage guard hit: the source is the needle class and the 0-based terms file line (plantedterm is line 5), not the term",
+              "needle class terms, index 1, terms file line 5 (0-based)" in body, body)
+        with open(os.path.join(d.logs, "clean-panes.txt")) as fh:
+            runlog = fh.read()
+        shown = out.getvalue() + err.getvalue() + runlog + json.dumps(d.status_log)
+        check("stage guard hit: NEGATIVE control, the term and the pane text reach no stdout, stderr, run log or status line",
+              "plantedterm" not in shown.lower() and "something" not in shown and "guard hit detail kept in" in runlog and files[0] in runlog, shown)
+        wl = sl.screen_hit_scan("a Wordy day", d.needles)
+        check("stage guard hit: a `w:` word entry maps to its own terms file line (4)",
+              sl.terms_file_line(terms, "words", wl[1]["leak term"][1]) == 4, str(wl))
+    finally:
+        if saved_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = saved_home
+        shutil.rmtree(ghome, ignore_errors=True)
+        shutil.rmtree(d.root, ignore_errors=True)
+
     # -- follow-ups to the review of the stage: hits reach the film, the end waits, the status pane, history, excludes
     d, calls, sends, launches, nudged = rig()
     try:
@@ -3960,8 +4013,8 @@ def stage_offline_checks(check, ns):
           and [t for _p, t in real_lines["setup"][:2]] == ["claude", "codex"] and real_lines["setup"][2][1] == real_lines["setup"][3][1]
           and real_lines["exit"][0][1] == "/exit" == real_lines["uninstall"][1][1] and real_lines["remember"][2][1] == "Where were we?"
           and [t for _p, t in real_lines["memory"]] == [
-              "Write hello_world.py that prints a greeting, and run it.", "/reflect", "$refresh",
-              "Write a test for the hello_world.py claude just wrote, run it, then tell claude on the bus that it's done.", "$reflect"],
+              "Write hello_world.py that prints a greeting, run it, and commit it.", "/reflect", "$refresh",
+              "Write a test for the hello_world.py claude just wrote, run it, commit it, then tell claude on the bus that it's done.", "$reflect"],
           str(real_lines))
     check("autotype: NEGATIVE control, no line the real card types into the codex pane starts with a slash",
           not [t for v in real_lines.values() for p, t in v if p == "codex" and t.startswith("/") and t not in STAGE_CODEX_SLASH], str(real_lines))

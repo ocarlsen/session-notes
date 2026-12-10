@@ -353,8 +353,8 @@ export type StageCard = { id: string; title: string; sub: string;
    *  line, never to a time, and played outside any cut or fast span (the span ends when the line shows). */
   wake?: { at: RegExp; text: string };
   /** Bubbles on an agent's own output, each said once, the first time its target is on screen (optional: one whose anchor never
-   *  shows is not a failure, the take just has no bubble there). `after` and `side` are a Say's. */
-  bubbles?: { text: string; side: Side; at: RegExp; after?: RegExp }[] };
+   *  shows is not a failure, the take just has no bubble there). `after`, `side` and `place` are a Say's (place defaults to below; an anchor at the bottom of its pane says "above"). */
+  bubbles?: { text: string; side: Side; at: RegExp; after?: RegExp; place?: Say["place"] }[] };
 
 /** The idle rule of a stage scene's live window, while the viewer types and the agents answer at 1x.
  *  A stretch is STILL when the watch screen has not changed (stillSig) for `stillMs`. A still stretch is the AGENTS' time
@@ -396,7 +396,7 @@ export const SETTLE_MS = 800, SETTLE_MAX_MS = 8000;
 export async function watchLive(io: IO, ui: UI, over: () => boolean, rule: IdleRule = STAGE_IDLE, wake?: StageCard["wake"],
   bubbles: NonNullable<StageCard["bubbles"]> = []): Promise<boolean> {
   const end = Date.now() + rule.sceneMs;
-  type Pending = { at: RegExp; text: string; side?: Side; after?: RegExp };
+  type Pending = { at: RegExp; text: string; side?: Side; after?: RegExp; place?: Say["place"] };
   /** Captions still to say: the wake line (either pane) first, then each bubble. Each is said once. */
   const pending: Pending[] = [...(wake ? [{ at: wake.at, text: wake.text }] : []), ...bubbles];
   /** The first pending caption whose target is on screen now, and the side it is on. */
@@ -435,7 +435,7 @@ export async function watchLive(io: IO, ui: UI, over: () => boolean, rule: IdleR
       const again = dueNow();
       if (!again) { io.freeze(false); sig = sigNow(); since = Date.now(); continue; }  // it scrolled away while settling: look again
       const p = pending.splice(again.i, 1)[0]!;
-      try { await ui.sayAt({ text: p.text, side: again.side, at: p.at, after: p.after, place: "below" }, { id: "wake", title: "", sub: "", caps: [] }); } finally { io.freeze(false); }
+      try { await ui.sayAt({ text: p.text, side: again.side, at: p.at, after: p.after, place: p.place ?? "below" }, { id: "wake", title: "", sub: "", caps: [] }); } finally { io.freeze(false); }
       sig = sigNow();
       since = Date.now();
       continue;
