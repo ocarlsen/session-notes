@@ -927,6 +927,17 @@ class _Capture(object):
 
 
 def selftest():
+    """Run the selftest with CLAUDE_CONFIG_DIR unset, so the sandbox config decides the config dir
+    (boot_budget._config_dir prefers the variable); restored afterwards."""
+    saved = os.environ.pop("CLAUDE_CONFIG_DIR", None)
+    try:
+        return _selftest()
+    finally:
+        if saved is not None:
+            os.environ["CLAUDE_CONFIG_DIR"] = saved
+
+
+def _selftest():
     ok = [True]
     # Before ANY report_mode case: keep every selftest off the host's real ~/.codex.
     globals()["_DEFAULT_CODEX_HOME"] = os.path.join(tempfile.gettempdir(), "no-such-codex-home-selftest")

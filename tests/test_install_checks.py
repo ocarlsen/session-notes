@@ -113,6 +113,11 @@ def more_tests(tmp):
     rc, out, err = run(["sh", os.path.join(ROOT, "install.sh"), "--dry-run"],
                        dict(env, CLAUDE_CONFIG_DIR=os.path.join(home, ".claude")), home)
     check("install --dry-run with CLAUDE_CONFIG_DIR equal to claude_home: no note", rc == 0 and "Note: this install used" not in out, out[-500:])
+    # --- the canary's own selftest ignores a CLAUDE_CONFIG_DIR set in the caller's shell ---
+    home, env = sandbox(tmp, "canary_env")
+    rc, out, err = run([sys.executable, os.path.join(BIN, "memory_hygiene_canary.py"), "--selftest"],
+                       dict(env, CLAUDE_CONFIG_DIR=os.path.join(home, ".claude-other")), home)
+    check("canary --selftest passes with CLAUDE_CONFIG_DIR set in the shell", rc == 0 and "SELFTEST: PASS" in out, out[-600:] + err)
     # --- the canary reads the same global CLAUDE.md as boot_budget, set or unset ---
     home, env = sandbox(tmp, "canary")
     probe = ("import sys, json; sys.path.insert(0, %r); import notes_config, memory_hygiene_canary as m; "

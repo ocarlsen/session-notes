@@ -302,7 +302,9 @@ config_dir_note() {
 sys.path.insert(0, sys.argv[1])
 import notes_config
 h = notes_config.load()["paths"]["claude_home"]
-if os.path.realpath(h) != os.path.realpath(sys.argv[2]):
+a, b = os.path.realpath(h), os.path.realpath(sys.argv[2])
+same = a == b or (os.path.exists(a) and os.path.exists(b) and os.path.samefile(a, b))
+if not same:
     print(h)' "$REPO/bin" "$CLAUDE_DIR" 2>/dev/null) || CH_HOME=""
   [ -n "$CH_HOME" ] || return 0
   echo

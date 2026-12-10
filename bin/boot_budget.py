@@ -822,7 +822,9 @@ def _memory_unreached_cause(root, native):
         return ("an autoMemoryDirectory setting points it there",
                 "point autoMemoryDirectory at the scope's store, or remove it")
     home = _cfg()["paths"]["claude_home"]
-    if os.path.realpath(_config_dir()) != os.path.realpath(_tilde(home)):
+    # Compare where the two dirs' projects/ resolve: a second login whose projects/ is a symlink to
+    # the first's reads the same native path, so its dir is not the cause.
+    if os.path.realpath(os.path.join(_config_dir(), "projects")) != os.path.realpath(os.path.join(_tilde(home), "projects")):
         return (f"the config dir in use, {_display(_config_dir())}, is not paths.claude_home {_display(home)}",
                 "set [paths] claude_home to that config dir")
     repo = _repo_root(root)
@@ -1973,6 +1975,14 @@ def selftest_install_checks(check):
             check(len(got) == 1 and "is not paths.claude_home" in got[0] and "set [paths] claude_home" in got[0]
                   and "git repo" not in got[0] and f"`@{_display(mono_mem)}`" in got[0],
                   "unreached cause: a config dir other than paths.claude_home is named, the @import fix stays")
+            second = os.path.join(d, "second-login")
+            os.makedirs(second)
+            os.symlink(os.path.join(claude, "projects"), os.path.join(second, "projects"))
+            CONFIG_DIR_OVERRIDE = second
+            got = mono_only()
+            CONFIG_DIR_OVERRIDE = claude
+            check(len(got) == 1 and "inside the git repo" in got[0] and "claude_home" not in got[0],
+                  "unreached cause: a second login whose projects/ is a symlink to claude_home's is not blamed, the repo is")
             _w(os.path.join(claude, "settings.json"), '{"autoMemoryEnabled": false}')
             check(scope_memory_unreached_findings() == [], "unreached finding: silent with auto memory off")
             _w(os.path.join(claude, "settings.json"), "{}")
