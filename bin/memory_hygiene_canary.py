@@ -156,7 +156,8 @@ def configured_stores(cfg):
 def _entry_points_scoped(cfg):
     """[(entry point, scope it speaks for)]: the scope root, or "global"."""
     home = os.path.expanduser("~")
-    pts = [(os.path.join(cfg["paths"]["claude_home"], "CLAUDE.md"), "global"),
+    import boot_budget  # lazy, like reached_files: the one place that resolves Claude's config dir
+    pts = [(os.path.join(boot_budget._config_dir(cfg), "CLAUDE.md"), "global"),
            (os.path.join(home, "CLAUDE.md"), "global")]
     for s in cfg.get("scopes", []):
         # Claude Code boots from either <root>/CLAUDE.md or <root>/.claude/CLAUDE.md.
@@ -508,8 +509,8 @@ def _scope_roots_for_store(cfg, store_dir):
 
 
 def _decode_slug_dir(slug):
-    """The existing directory whose projects/ folder name (notes_config.encode_project_dir)
-    is `slug`, or None. The encoding is lossy ('/' and '.' both become '-'), so walk the
+    """The existing directory whose projects/ folder name (notes_config.claude_project_dir)
+    is `slug`, or None. The encoding is lossy (every non-alphanumeric character becomes '-'), so walk the
     filesystem instead of inverting it: descend only into a directory whose own encoding
     is a prefix of the slug."""
     def walk(dirpath, depth=0):
@@ -520,7 +521,7 @@ def _decode_slug_dir(slug):
         except OSError:
             return None
         for e in entries:
-            enc = notes_config.encode_project_dir(e.path)
+            enc = notes_config.claude_project_dir(e.path)
             if not e.is_dir():
                 continue
             if enc == slug:
@@ -926,6 +927,17 @@ class _Capture(object):
 
 
 def selftest():
+    """Run the selftest with CLAUDE_CONFIG_DIR unset, so the sandbox config decides the config dir
+    (boot_budget._config_dir prefers the variable); restored afterwards."""
+    saved = os.environ.pop("CLAUDE_CONFIG_DIR", None)
+    try:
+        return _selftest()
+    finally:
+        if saved is not None:
+            os.environ["CLAUDE_CONFIG_DIR"] = saved
+
+
+def _selftest():
     ok = [True]
     # Before ANY report_mode case: keep every selftest off the host's real ~/.codex.
     globals()["_DEFAULT_CODEX_HOME"] = os.path.join(tempfile.gettempdir(), "no-such-codex-home-selftest")
@@ -1196,7 +1208,7 @@ def selftest():
         try:
             native_proj = os.path.join(d, "native-proj")
             os.makedirs(native_proj, exist_ok=True)
-            native_store = projects / notes_config.encode_project_dir(native_proj) / "memory"
+            native_store = projects / notes_config.claude_project_dir(native_proj) / "memory"
             _write(native_store / "MEMORY.md", "# Memory Index\n\n- [N](feedback_n.md) -- hook\n")
             _write(native_store / "feedback_n.md", _mem_file("n"))
             hit = [f for f in orphan_store_findings(cfg) if str(native_store) in f]

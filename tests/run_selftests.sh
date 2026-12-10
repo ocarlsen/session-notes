@@ -26,7 +26,7 @@ for v in $(env | sed -n 's/^\(GIT_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
 for v in $(env | sed -n 's/^\(SESSION_NOTES_PARENT_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
 # Same for knobs a session can inherit: a Codex shell exports SESSION_NOTES_AGENT=codex
 # (install.sh --codex), and the bus reads CLAUDE_SESSION_BUS_DELIVERIES at import.
-unset SESSION_NOTES_AGENT CLAUDE_SESSION_BUS_DELIVERIES
+unset SESSION_NOTES_AGENT CLAUDE_SESSION_BUS_DELIVERIES CLAUDE_CONFIG_DIR
 fail=0
 for f in "$ROOT"/bin/*.py "$ROOT"/hooks/*.py "$ROOT"/skills/*/*.py "$ROOT"/tools/*.py "$ROOT"/tests/live/*.py "$ROOT"/tests/leak_scan.py; do
   [ -f "$f" ] || continue
@@ -61,6 +61,11 @@ if out=$(python3 "$ROOT/tests/test_install_agents.py" 2>&1); then
   echo "PASS tests/test_install_agents.py"
 else
   echo "FAIL tests/test_install_agents.py"; echo "$out" | grep -v '^ok' | sed 's/^/    /'; fail=1
+fi
+if out=$(python3 "$ROOT/tests/test_install_checks.py" 2>&1); then
+  echo "PASS tests/test_install_checks.py"
+else
+  echo "FAIL tests/test_install_checks.py"; echo "$out" | grep -v '^ok' | sed 's/^/    /'; fail=1
 fi
 if out=$(python3 "$ROOT/tests/test_uninstall.py" 2>&1); then
   echo "PASS tests/test_uninstall.py"

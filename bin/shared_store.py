@@ -728,7 +728,8 @@ def _do_migrate(cfg, scope, labels, over, budget_cfg=None, retry=None, include_e
     print("migrated %d files into %s; every original entry landed exactly once." % (len(outputs), dest))
     print("The old stores were not touched.")
     if not scope.get("is_global"):
-        print("Next: shared_store.py settings-line --scope %s (it prints BOTH lines Claude needs)" % scope["name"])
+        print("Next: shared_store.py settings-line --scope %s (it prints the %s)"
+              % (scope["name"], _settings_lines_phrase(scope)))
     return 0
 
 
@@ -760,22 +761,60 @@ def verify_dir(cfg, scope, directory, labels, over=None, existing=None):
     return [b for b in verify(cfg, scope, directory, labels, over, existing)]
 
 
+def _tilde_shown(store):
+    home = os.path.expanduser("~")
+    return "~" + store[len(home):] if store.startswith(home.rstrip("/") + "/") else store
+
+
+def _global_home_sentence(scope):
+    """THE sentence about the home folder's autoMemoryDirectory line: the plan preview and the
+    end of enable-global both print it."""
+    return ("sessions started in your home folder: also set autoMemoryDirectory to the shared store in "
+            "%s (shared_store.py settings-line --scope global); otherwise Claude also reads the old home store natively."
+            % os.path.join(scope["root"], ".claude", "settings.local.json"))
+
+
+def _memory_json_line(store):
+    """THE autoMemoryDirectory JSON line for settings.local.json, with the store spelled with ~."""
+    return '  "autoMemoryDirectory": "%s"' % _tilde_shown(store)
+
+
+def _auto_memory_off(scope):
+    """True when native auto memory is off for sessions started at the scope root, so nothing
+    loads the shared MEMORY.md unless a CLAUDE.md imports it."""
+    import boot_budget
+    return not boot_budget.is_auto_memory_enabled(scope["root"])
+
+
+def _settings_lines_phrase(scope):
+    return "3 lines Claude needs" if _auto_memory_off(scope) else "2 lines Claude needs"
+
+
 def cmd_settings_line(args):
     cfg, scope = _scope_args(name=args.scope)
+    if scope.get("is_global") and not notes_config.global_shared(cfg):
+        print("shared_store: the global store is not shared ([global] shared is off); "
+              "run enable-global first, then settings-line --scope global", file=sys.stderr)
+        return 2
     if not scope.get("shared_store"):
         print("shared_store: scope %s is not opted in; nothing to point Claude at" % scope["name"], file=sys.stderr)
         return 2
     store = scope["store"]
-    home = os.path.expanduser("~")
-    shown = "~" + store[len(home):] if store.startswith(home.rstrip("/") + "/") else store
+    shown = _tilde_shown(store)
     old = legacy_stores(cfg, scope)["claude"]
+    off = _auto_memory_off(scope)
     print("1. Add to %s (this file only: Claude Code ignores the key in the checked-in settings.json):"
           % os.path.join(scope["root"], ".claude", "settings.local.json"))
-    print('  "autoMemoryDirectory": "%s"' % shown)
+    print(_memory_json_line(store))
     print("2. In the CLAUDE.md that imports this scope's RESUME, REPLACE the old import line "
           "(`@%s/RESUME.md`, or its ~ form) with:" % old)
     print("  @%s/RESUME.md" % shown)
-    print("Until both are done Claude boots the old store; `boot_budget.py check` reports it.")
+    if off:
+        print("3. Auto memory is off for this scope, so Claude Code does not load its MEMORY.md natively. "
+              "In the same CLAUDE.md, also add:")
+        print("  @%s/MEMORY.md" % shown)
+    print("Until %s are done Claude boots the old store; `boot_budget.py check` reports it."
+          % ("all 3" if off else "both"))
     return 0
 
 
@@ -1771,9 +1810,7 @@ def cmd_global_plan(args):
     for line, _t in old_global_imports(cfg):
         print("  - REMOVE `%s` from your CLAUDE.md by hand: it loads the OLD store beside the shared one "
               "(rules_block.py global-import adds the shared lines in a marked block)." % line)
-    print("  - sessions started in your home folder: also set autoMemoryDirectory to the shared store in "
-          "%s (shared_store.py settings-line --scope global); otherwise Claude also reads the old home store natively."
-          % os.path.join(scope["root"], ".claude", "settings.local.json"))
+    print("  - " + _global_home_sentence(scope))
     print("plan only: nothing was written." if not problems else "RED: fix the PROBLEM lines first.")
     return 1 if problems else 0
 
@@ -1842,6 +1879,8 @@ def _enable_global(cfg, over, confirm_legacy):
         print("the config at %s already holds the marked [global] block; it was not changed" % path)
     if cfg["global"]["shared"]:
         print("Global store is now shared: %s" % scope["store"])
+        print(_global_home_sentence(scope))
+        print(_memory_json_line(scope["store"]))
     else:
         print("Global store is NOT shared: the config has [global] shared = false (the marked block was edited). "
               "The old stores were copied into %s. Set `shared = true` in %s to switch." % (scope["store"], path))
@@ -1968,7 +2007,7 @@ def selftest():
                     'shared_stores_dir = "%s"\n[live]\npath = "%s/live.md"\n'
                     '[agent]\ncodex_home = "%s/codex"\n[budgets]\nresume_bytes = 300\n'
                     % (d, d, d, shared_root, d, d))
-        manifest = os.path.join(d, "claude", "projects", notes_config.encode_project_dir(pilot), "memory", "reflect-scope.md")
+        manifest = os.path.join(d, "claude", "projects", notes_config.claude_project_dir(pilot), "memory", "reflect-scope.md")
         scopes = ('[[scopes]]\nname = "pilot"\nroot = "%s"\nshared_store = true\nmanifest = "%s"\n'
                   '[[scopes]]\nname = "plain"\nroot = "%s"\n' % (pilot, manifest, plain))
         w(cfgf, base_cfg + scopes)
@@ -1995,7 +2034,7 @@ def selftest():
               sc["claude"]["pilot"]["store"] == sc["codex"]["pilot"]["store"] == shared)
         plain_slug = notes_config.encode_project_dir(plain)
         check("non-opted scope: today's per-harness stores, byte for byte the old formula",
-              sc["claude"]["plain"]["store"] == os.path.join(d, "claude", "projects", plain_slug, "memory")
+              sc["claude"]["plain"]["store"] == os.path.join(d, "claude", "projects", notes_config.claude_project_dir(plain), "memory")
               and sc["codex"]["plain"]["store"] == os.path.join(d, "codex", "session-notes", "projects", plain_slug))
         check("store_for(shared, either agent) agrees with the resolved scope",
               notes_config.store_for(sc["claude"]["pilot"], "codex", cc) == shared
@@ -2048,7 +2087,7 @@ sys.exit(c.main(sys.argv[1:]))""" % (BIN, queue)
         def cs(args, stdin=""):
             return sub([sys.executable, "-c", codex_save_py] + args, stdin, penv, cwd=pilot)
 
-        plain_before = snap(os.path.join(d, "claude", "projects", plain_slug), os.path.join(d, "codex", "session-notes", "projects", plain_slug))
+        plain_before = snap(os.path.join(d, "claude", "projects", notes_config.claude_project_dir(plain)), os.path.join(d, "codex", "session-notes", "projects", plain_slug))
         # Codex writes a fact; Claude's side (claude-mode store) reads it from the same files
         rc, out, err = cs(["stage", "--store", "project", "--file", "project_from_codex.md", "--base", "absent"],
                           "---\nname: from codex\ndescription: d\nmetadata:\n  type: project\n---\ncodex fact\n")
@@ -2095,10 +2134,10 @@ sys.exit(c.main(sys.argv[1:]))""" % (BIN, queue)
         check("Codex session start loads the Claude-written index line and RESUME",
               rc == 0 and "learned in Claude" in out and "claude was here" in out and "learned in Codex" in out, (rc, out[-300:], err))
         check("no per-harness store was created for the opted-in scope",
-              not os.path.exists(os.path.join(d, "claude", "projects", slug))
+              not os.path.exists(os.path.join(d, "claude", "projects", notes_config.claude_project_dir(pilot)))
               and not os.path.exists(os.path.join(d, "codex", "session-notes", "projects", slug)))
         check("non-opted scope's stores are byte-identical after both writers ran",
-              plain_before == snap(os.path.join(d, "claude", "projects", plain_slug), os.path.join(d, "codex", "session-notes", "projects", plain_slug)))
+              plain_before == snap(os.path.join(d, "claude", "projects", notes_config.claude_project_dir(plain)), os.path.join(d, "codex", "session-notes", "projects", plain_slug)))
 
         # --- harness label: present for both, marked in the index
         rc, _, err = cs(["stage", "--store", "project", "--file", "feedback_codex_quirk.md", "--base", "absent", "--harness", "codex"],
@@ -2156,7 +2195,7 @@ sys.exit(c.main(sys.argv[1:]))""" % (BIN, queue)
         rc, out, err = sub(bb + ["check"], e=benv)
         check("claude check is silent once the setting points at the shared store", rc == 0 and out == "", (rc, out))
         # B2: the CLAUDE.md import still pointing at the old store, or at no RESUME at all
-        old_resume = os.path.join(d, "claude", "projects", slug, "memory", "RESUME.md")
+        old_resume = os.path.join(d, "claude", "projects", notes_config.claude_project_dir(pilot), "memory", "RESUME.md")
         w(old_resume, "# RESUME\n\n- stale\n")
         w(os.path.join(pilot, "CLAUDE.md"), "# pilot\n@%s\n" % old_resume)
         rc, out, err = sub(bb + ["check"], e=benv)
@@ -2192,7 +2231,7 @@ sys.exit(c.main(sys.argv[1:]))""" % (BIN, queue)
         old_c = sc["claude"]["pilot"]
         legacy = legacy_stores(cc, old_c)
         check("legacy stores come from the same resolver as the plain scope's",
-              legacy["claude"] == os.path.join(d, "claude", "projects", slug, "memory")
+              legacy["claude"] == os.path.join(d, "claude", "projects", notes_config.claude_project_dir(pilot), "memory")
               and legacy["codex"] == os.path.join(d, "codex", "session-notes", "projects", slug))
         shutil.rmtree(shared)
         cdir, xdir = legacy["claude"], legacy["codex"]

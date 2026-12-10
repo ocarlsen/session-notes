@@ -445,9 +445,9 @@ Experimental: opt-in, and not yet proven in daily use. The default is two separa
 
 By default each agent keeps its own store per scope (`<claude_home>/projects/<slug>/memory` for
 Claude, `<codex_home>/session-notes/projects/<slug>` for Codex), so a fact one learns never
-reaches the other. A scope that sets `shared_store = true` in its `[[scopes]]` entry keeps ONE
+reaches the other. Claude Code names its `<slug>` by replacing every character outside `[A-Za-z0-9-]` in the absolute path with `-` (measured on Claude Code 2.1.322); the shared and Codex slugs keep session-notes' older rule, which replaces only `/` and `.`. A scope that sets `shared_store = true` in its `[[scopes]]` entry keeps ONE
 store for both, at `<paths.shared_stores_dir>/<slug>` (default
-`~/.local/share/session-notes/stores/<slug>`; `<slug>` is the same encoded root Claude uses). It
+`~/.local/share/session-notes/stores/<slug>`; `<slug>` is the root encoded by that older rule). It
 holds RESUME.md, MEMORY.md and the memory files. It is data, not state: outside every agent's
 home, and outside the state dir, which holds no memory.
 
@@ -464,8 +464,8 @@ home, and outside the state dir, which holds no memory.
   this repo never writes it: `shared_store.py settings-line --scope NAME` prints the line, and
   `boot_budget.py check` reports a `SHARED STORE` finding for an opted-in scope whose settings do
   not point there, whose Claude boot set (the CLAUDE.md `@import` chain) lacks the shared
-  RESUME.md, or still imports a file under an old store. `settings-line` prints both lines: the
-  setting, and the `@import` of the shared RESUME.md that replaces the old import.
+  RESUME.md, or still imports a file under an old store. `settings-line` prints the setting, the `@import` of the shared RESUME.md that replaces the old
+  import, and (only when auto memory is off for the scope) the `@import` of the shared MEMORY.md.
 - **Harness label.** A memory file may carry `harness: claude` or `harness: codex` in its
   frontmatter; absent means it applies to every agent. The index line shows it as `[codex]` in
   front of the hook. Every agent sees every file (Claude's native load cannot filter): the label
@@ -594,7 +594,9 @@ still never shares its SCOPE store. `notes_config` resolves the one path for bot
   `rules_block.py global-import`, a marked block in CLAUDE.md.
 - **Claude** loads it through that block of `@import` lines (issue #118: install wires them);
   `boot_budget.py check` reports a `GLOBAL STORE` finding for a boot set that lacks them or still
-  imports the old store.
+  imports the old store. For sessions started in your home folder, also add the
+  `"autoMemoryDirectory"` line (`enable-global` prints it when it finishes; it goes in
+  `<home>/.claude/settings.local.json`): without it Claude also reads the old home store natively.
 - **Codex** loads it through a second SessionStart handler (`hooks/codex_global_start.py`) with
   `additionalContextLimit = 30000` tokens, the full index plus the global RESUME. The project
   handler loads only the project store and live context.
@@ -871,7 +873,12 @@ does the merge, keeps a `.bak-session-notes` copy, and adds nothing twice);
 otherwise it prints both for you to paste. The same yes adds `SESSION_NOTES`
 (the checkout, which the skills use to find the tools) to `settings.json`'s `env`. Set
 `CLAUDE_CONFIG_DIR` (or `CLAUDE_HOME`) if your Claude Code directory is not
-`~/.claude`. Copy
+`~/.claude`, and set `[paths] claude_home` in the config to the same folder so
+the checks read it too (the install prints a note when the two differ; for a
+second login whose `projects/` is a symlink to the first login's, keep
+`claude_home` and add `"autoMemoryEnabled": false` to the home folder's
+`~/.claude/settings.local.json`). `launch_agents.py install` copies a set
+`CLAUDE_CONFIG_DIR` into the job. Copy
 `config.example.toml` to `~/.config/session-notes/config.toml` and list your
 project scopes there.
 

@@ -88,7 +88,9 @@ class Box:
         return out
 
     def norm(self, text):
-        text = text.replace(self.home.replace("/", "-"), "<HOME-DASHED>")   # Claude's per-project dir name
+        sys.path.insert(0, os.path.join(ROOT, "bin"))
+        import notes_config
+        text = text.replace(notes_config.claude_project_dir(self.home), "<HOME-DASHED>")   # Claude's per-project dir name
         text = text.replace(self.home, "<HOME>").replace(self.bin, "<BIN>").replace(self.base, "<BOX>")
         text = re.sub(r"\d{8}-\d{6}(-\d+)?", "<TS>", text)   # .bak-session-notes-YYYYmmdd-HHMMSS[-n]: how many collide in a second is timing
         return re.sub(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}[.\d]*Z?", "<TS>", text)

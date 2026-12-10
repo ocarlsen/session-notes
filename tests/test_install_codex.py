@@ -294,7 +294,7 @@ def main():
                    "Those stores were left untouched; delete them when you are satisfied.\n"
                    "A scope manifest (the `manifest` key) was NOT copied: it stays where the config "
                    "points, so do not delete it with the old store.\n"
-                   % (os.path.join(home3, ".claude", "projects", slug, "memory"), legacy))
+                   % (os.path.join(home3, ".claude", "projects", notes_config.claude_project_dir(home3), "memory"), legacy))
         with open(os.path.join(dest, "MIGRATED-FROM.txt"), "w") as fh:
             fh.write(receipt)
         preview = subprocess.run(["sh", "install.sh", "--codex", "--dry-run"], cwd=repo, env=e3,
