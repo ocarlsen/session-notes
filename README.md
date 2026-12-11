@@ -92,6 +92,34 @@ terminal, and it sends to one session at a time. `bcast` covers that case:
 one line from you into several live sessions at once. The skills here need
 neither tmux nor agent view.
 
+## Commands
+
+Every command in one place. Most of them you never type: you ask the session
+("start a child session for the parser fix", "merge #12") and it runs the
+command. `bcast` is the exception, because it is how your own words reach a
+session. The skills run in any Claude Code session; the session commands need
+tmux; `wt` needs git (and `gh` for `wt pr` and `wt merge`). Full detail:
+[docs/tools.md](docs/tools.md).
+
+| Command | Who runs it | What it does |
+| --- | --- | --- |
+| `/reflect` | you (the session offers it when you wrap up) | Saves the session's lessons and where things stand (`RESUME.md`) to the project's memory store, under a lock. |
+| `/refresh` | you | Reloads memory mid-session and reports what changed since the session started. |
+| `/rnr` | you | `/refresh`, then `/reflect`. |
+| `/find-session` | the session, when you ask where something was discussed | Finds which session discussed something: live tmux sessions first, then transcripts on disk. |
+| `/review` | the session (workflow pack) | Runs a fresh-context reviewer on a PR and posts its verdict as the PR comment `wt merge` reads. |
+| `handoff_session` | the session, when you ask for a child session | Starts a new, named session in tmux and records which session launched it. `--prompt` starts it working; `--spec` parks the task until you type in the new pane. |
+| `session_peers` | the session | Lists the live sessions, working or idle. `--tree` shows who launched whom; `--peek` shows one session's screen. |
+| `bcast` | you only, from your shell or a `!` line | Types one line from you into one session (`--to`) or all of them, and logs it. |
+| `session_bus` | the session or a script sends; a hook delivers | Carries parked tasks (`handoff_session --spec`) and mail from scripts to a Claude Code or Codex CLI session by its tmux session name, and delivers each on the session's next prompt. |
+| `bus_nudge` | a background loop | Wakes an idle session that has mail, with one fixed line. |
+| `wt new`, `wt pr`, `wt sync` | the session | Cuts a worktree and branch off the default branch, opens the PR, and brings the branch up to date with its base without a force-push. |
+| `wt merge` | the session, after your yes | Merges only on an APPROVE verdict at the PR's head commit, green CI and your yes, then removes the worktree. |
+
+Hooks do the rest without being asked: they record which session is in which
+pane, deliver bus mail, record your yes to a merge, and keep edits out of a
+repo's main checkout. The list is under [Install](#install).
+
 ## Try it
 
 ```sh
