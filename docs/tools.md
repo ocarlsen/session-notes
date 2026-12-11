@@ -87,6 +87,8 @@ For one session telling another something, use Claude Code's
 [native cross-session messaging](https://code.claude.com/docs/en/cross-session-messaging.md)
 (v2.1.224 and later). It labels the message as coming from another session,
 not from you, and starts a turn on an idle recipient.
+It reaches Claude Code sessions only; a Codex CLI session gets
+messages over the bus (see docs/codex.md, "Sessions and the bus").
 
 `session_bus.py` predates it and stays for two jobs native messaging does
 not cover:

@@ -2,10 +2,10 @@
 
 **Many Claude Code sessions, one keyboard, one memory.**
 
-[![A worker session turns down a yes relayed by another session, then commits on the one the user types with bcast](docs/media/session-notes.gif)](docs/media/session-notes.mp4)
+[![A worker session turns down a yes relayed by another session, then commits on the one the user types with bcast](docs/media/session-notes.gif)](#watch-the-whole-film)
 
-The whole film, about five minutes of real Claude Code sessions in tmux:
-[docs/media/session-notes.mp4](docs/media/session-notes.mp4).
+The whole film, about five minutes of real Claude Code sessions in tmux, is under
+[Watch the whole film](#watch-the-whole-film).
 
 Claude Code sessions can already message each other, and each project gets
 auto memory. If you run several sessions side by side, two jobs are still
@@ -91,6 +91,14 @@ worker needs one answer. It doesn't reach a session that still has its own
 terminal, and it sends to one session at a time. `bcast` covers that case:
 one line from you into several live sessions at once. The skills here need
 neither tmux nor agent view.
+
+## Watch the whole film
+
+About five minutes of real Claude Code sessions in tmux: a worker session turns
+down a yes relayed by another session, then commits on the one the user types
+with `bcast`.
+
+https://github.com/user-attachments/assets/8569621d-815e-4ed3-9a10-558507650a99
 
 ## Commands
 
