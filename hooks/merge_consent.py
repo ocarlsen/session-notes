@@ -611,7 +611,7 @@ def resolve_repo(cwd, reply, cfg, n=None, ask_cwd=None, typed_repo=None):
     wrote the ask, #117) stands in for it, and PR URLs naming another repo conflict the same way;
     with neither, two PR URLs naming different repos grant nothing, else the
     one owner/repo or PR URL in the reply, then the scope root's one child; none resolves to repo
-    null (`wt merge` refuses it). A URL never beats the cwd.
+    null (`wt merge` treats it as no recorded yes, audit mode #240). A URL never beats the cwd.
     A typed `merge #N` when the reply has no ask, or asks about a different PR (bare), ignores the
     reply's bare owner/repo hints from a repo cwd: the repo is the cwd's origin, else the scope
     root's child, else null; but a PR URL in the reply's last paragraph (question or not) naming any
