@@ -7,7 +7,8 @@ Works in any git repo (run it anywhere inside one, including inside a worktree).
     wt.py feature <name> [--dry-run]     create and push the long-lived branch feat/<name> (no worktree)
     wt.py feature-pr <name> [--title T] [--dry-run]   open the final PR feat/<name> -> default
     wt.py pr [--title T] [--body B] [--dry-run]    push this worktree's branch, open a PR
-    wt.py merge [name] [--dry-run]   verdict gate, CI gate, user consent, squash-merge, remove worktree + branch
+    wt.py merge [name] [--dry-run]   verdict gate, CI gate, squash-merge, remove worktree + branch; a missing
+                                     recorded yes is logged, not refused (audit mode, #240)
     wt.py list                       this repo's worktrees: dirty, ahead, PR state
     wt.py rm <name> [--force]        remove a worktree and its branch
     wt.py gc [--yes]                 list (and on a yes, remove) merged/closed stragglers
@@ -41,15 +42,15 @@ THE CI GATE: any failing or pending check run or commit status on the head sha r
 naming the checks; no checks at all proceeds. A check that is also red on the base branch still
 blocks, so the red gets fixed instead of normalized.
 
-THE CONSENT GATE: an APPROVE verdict is something any session can post, so it is not enough. The
-session asks the user `merge #N in owner/repo?` and the user answers yes (or types `merge #N in owner/repo`); the
-UserPromptSubmit hook hooks/merge_consent.py records that human prompt as a grant, and `merge`
-refuses (exit 7) without an unexpired, unused grant for this PR and repo, and when the newest
-APPROVE verdict was posted at or after the yes (a push or a new review after the yes needs a new
-ask). It marks the grant used (recording the head sha), posts the user's words on the PR, then
-merges. The grant file is at a fixed path under the user's passwd home, moved by no variable
-and no config. This stops a session that follows its refusals; it does not stop one that
-deliberately forges a grant (see docs/tools.md).
+THE CONSENT RECORD (audit mode, #240): an APPROVE verdict is something any session can post, so the
+session asks the user `merge #N in owner/repo?` and merges only after the user says yes in this
+session. The UserPromptSubmit hook hooks/merge_consent.py records that human prompt as a grant.
+`merge` no longer refuses without one: with an unexpired, unused grant for this PR and repo (and no
+APPROVE posted at or after the yes) it spends the grant, posts the user's words on the PR and merges;
+without one it posts nothing, spends nothing, prints a `no recorded yes` line, merges, and writes
+`merged PR #N without a recorded yes` to the live log, so a misread merge shows up. If that live
+write fails, a `wt: LOUD:` line goes to stderr and the exit stays 0. The grant file is at a fixed
+path under the user's passwd home, moved by no variable and no config (see docs/tools.md).
 
 GitHub access: every gh call goes through one function, with the token from
 `[wt].token_command` exported as GH_TOKEN. The executable is $WT_GH (default `gh`).
@@ -57,8 +58,8 @@ GitHub access: every gh call goes through one function, with the token from
 scheduled job.
 
 Exit codes: 0 ok; 1 usage or fatal; 2 not in a worktree; 3 token command failed; 4 dirty
-or unpushed; 5 the branch already has a MERGED PR; 6 verdict gate refused; 7 no user consent
-for the merge; 8 CI gate refused.
+or unpushed; 5 the branch already has a MERGED PR; 6 verdict gate refused; 7 no longer
+returned by merge (audit mode, #240; reserved); 8 CI gate refused.
 """
 import argparse
 import json
@@ -223,21 +224,6 @@ def _why_refused(number, orp=None):
         "" if r.get("pr") == number else ", recorded before a PR was known")
 
 
-def consent_refusal(number, orp):
-    return ("no user consent for PR #%s: ask the user %s and wait for their yes (or for "
-            "them to type `merge #%s in %s`). A yes counts for 30 minutes, for that one PR, once. If they "
-            "already did and this still fires, the reply before it may have named another repo or "
-            "PR URL, which grants nothing: ask again naming the repo.%s Do not "
-            "run `wt merge` again until they answer."
-            % (number, ask_text(number, orp), number, orp, _why_refused(number, orp)))
-
-
-def stale_approve_refusal(number, orp):
-    return ("the newest APPROVE verdict on PR #%s was posted at or after the user's yes "
-            "(a push or a new review since). The user said yes to an earlier state: ask the "
-            "user %s again and wait for their yes." % (number, ask_text(number, orp)))
-
-
 def comment_failed_refusal(number, orp, exc):
     return ("could not post the authorization comment (%s); not merging. The user's yes is "
             "spent: ask %s again." % (exc, ask_text(number, orp)))
@@ -248,11 +234,15 @@ def merge_failed_refusal(number, orp, exc):
             "fixing it): %s." % (ask_text(number, orp), exc))
 
 
-def null_repo_refusal(number, orp):
-    return ("the user's yes for #%s names no repository (the session was not inside a "
-            "git checkout and the question did not name one), so it is not accepted for %s. "
-            "Ask the user again naming the repo: %s, or they can type `merge #%s in %s`.%s"
-            % (number, orp, ask_text(number, orp), number, orp, _why_refused(number, orp)))
+def no_yes_line(number, orp, why):
+    """The stdout line for a merge with no recorded yes (audit mode, #240). It always names the repo."""
+    return ("no recorded yes for PR #%s in %s (%s): merging anyway (audit mode, #240); the live log "
+            "records it as merged without a recorded yes.%s" % (number, orp, why, _why_refused(number, orp)))
+
+
+def audit_loud(text, reason):
+    """The audit line could not be written: the merge happened, so say so loudly instead of failing."""
+    print("wt: LOUD: audit line NOT recorded in the live log: %s (%s)" % (text, reason), file=sys.stderr)
 
 
 def newest_own_approve_time(comments, login):
@@ -898,17 +888,22 @@ def cmd_merge(args, cfg):
     print("CI gate passed: %s" % msg)
     orp = "%s/%s" % (owner, repo)
     grant = merge_consent.find_grant(orp, view["number"])
+    no_yes = None   # why this merge has no recorded yes (audit mode, #240); None when it has one
     if not grant:
-        if merge_consent.find_null_repo_grant(view["number"]):
-            raise Die(7, null_repo_refusal(view["number"], orp))
-        raise Die(7, consent_refusal(view["number"], orp))
-    approved_at = newest_own_approve_time(comments if isinstance(comments, list) else [], login)
-    # (the verdict gate above guarantees an own APPROVE exists, so None only means "no time to compare")
-    if approved_at is not None and approved_at >= float(grant.get("ts") or 0):
-        raise Die(7, stale_approve_refusal(view["number"], orp))
-    print("user consent found: authorized by the user's reply: %s" % grant.get("prompt"))
-    print("  (if the user's reply sets a condition, asks a question, or takes the yes back, honor it before "
-          "this merge)")
+        no_yes = ("the grant names no repository" if merge_consent.find_null_repo_grant(view["number"])
+                  else "no grant")
+    else:
+        approved_at = newest_own_approve_time(comments if isinstance(comments, list) else [], login)
+        # (the verdict gate above guarantees an own APPROVE exists, so None only means "no time to compare")
+        if approved_at is not None and approved_at >= float(grant.get("ts") or 0):
+            grant = None
+            no_yes = "the newest APPROVE was posted at or after the yes"
+    if grant:
+        print("user consent found: authorized by the user's reply: %s" % grant.get("prompt"))
+        print("  (if the user's reply sets a condition, asks a question, or takes the yes back, honor it "
+              "before this merge)")
+    else:
+        print(no_yes_line(view["number"], orp, no_yes))
     base = view.get("baseRefName") or (recorded_base(main, branch) if path else None) or default
     delete, why = may_delete_head(head_ref, base, default, open_prs_targeting(gh, main, head_ref))
     merge = ["gh", "pr", "merge", str(view["number"]), "--squash"] + (["--delete-branch"] if delete else []) + [
@@ -918,6 +913,9 @@ def cmd_merge(args, cfg):
         print("remote branch %s will be kept: %s" % (head_ref, why))
     if args.dry_run:
         print("dry run, would do (PR base %s):" % base)
+        if not grant:
+            print("  merge without a recorded yes (spends nothing, posts no comment) and write the live "
+                  "line `merged PR #%s without a recorded yes`" % view["number"])
         print("  " + shlex.join(merge))
         if path and by_head:
             print("  (worktree %s on branch %s is kept: it was matched by head commit, not by name)"
@@ -928,22 +926,24 @@ def cmd_merge(args, cfg):
         if base == default:
             print("  fast-forward the main checkout to origin/%s if it is on %s and git allows it" % (default, default))
         return 0
-    # Spend the yes first (a failed store write must not leave a comment and an unspent grant),
-    # then say so on the PR, then merge.
-    if not merge_consent.consume_grant(orp, view["number"], head):
-        raise Die(7, consent_refusal(view["number"], orp))
-    import tempfile
-    # Public comment: only the leading yes (or the typed `merge #N`); the rest of the reply stays local.
-    note = consent_note(grant, cfg)
-    fd, tmp = tempfile.mkstemp(prefix="consent-", suffix=".md")
-    try:
-        with os.fdopen(fd, "w") as fh:
-            fh.write(note)
-        gh.run(["pr", "comment", str(view["number"]), "-R", orp, "--body-file", tmp], main)
-    except GhError as exc:
-        raise Die(1, comment_failed_refusal(view["number"], orp, exc))
-    finally:
-        os.unlink(tmp)
+    if grant and not merge_consent.consume_grant(orp, view["number"], head):
+        grant = None   # the grant could not be spent: merge as "no recorded yes", spend nothing more
+        print(no_yes_line(view["number"], orp, "the grant could not be spent"))
+    if grant:
+        # Spend the yes first (a failed store write must not leave a comment and an unspent grant),
+        # then say so on the PR, then merge.
+        import tempfile
+        # Public comment: only the leading yes (or the typed `merge #N`); the rest of the reply stays local.
+        note = consent_note(grant, cfg)
+        fd, tmp = tempfile.mkstemp(prefix="consent-", suffix=".md")
+        try:
+            with os.fdopen(fd, "w") as fh:
+                fh.write(note)
+            gh.run(["pr", "comment", str(view["number"]), "-R", orp, "--body-file", tmp], main)
+        except GhError as exc:
+            raise Die(1, comment_failed_refusal(view["number"], orp, exc))
+        finally:
+            os.unlink(tmp)
     try:
         gh.run(merge[1:], main)
     except GhError as exc:
@@ -965,11 +965,12 @@ def cmd_merge(args, cfg):
         print(ff_main(main, default))
     else:
         print("main checkout left alone: the PR merged into %s, not %s" % (base, default))
+    num = "merged PR #%s%s" % (view["number"], "" if grant else " without a recorded yes")
+    text = num
     try:
         import live
         title = " ".join(str(view.get("title") or branch).split())
         tail = " (%s)" % view.get("url")
-        num = "merged PR #%s" % view["number"]
         limit = cfg["live"]["max_chars"]
         room = limit - len(num) - len(": ") - len(tail)
         if len(title) <= room:
@@ -980,9 +981,14 @@ def cmd_merge(args, cfg):
             text = num + tail
             if len(text) > limit:
                 text = num
-        live.add(main, text, cfg)
+        written = live.add(main, text, cfg)
+        if written is None and not grant:
+            audit_loud(text, "this scope keeps no live log")
     except Exception as exc:
-        print("warning: live context not updated (%s)" % exc, file=sys.stderr)
+        if grant:
+            print("warning: live context not updated (%s)" % exc, file=sys.stderr)
+        else:
+            audit_loud(text, exc)
     return 0
 
 
@@ -1931,56 +1937,85 @@ def selftest():
         def merges():
             return [e["argv"] for e in log() if e["argv"][:2] == ["pr", "merge"]]
 
-        setup_gate(capprove, v=cview, consent=False)
-        rc, out, err = wt(cw, "merge")
-        check("consent: APPROVE but no grant is refused with the ask text (7), nothing merged",
-              rc == 7 and "ask the user `merge #12 in example/proj?` and wait for their yes" in err and not merges(), (rc, err))
-        check("consent (#134): the refusal says a reply that named another repo grants nothing",
-              "the reply before it may have named another repo or PR URL, which grants nothing" in err, err)
-        check("consent (#120): the refusal always names the repo, and teaches the typed form too",
-              "ask the user `merge #12 in example/proj?`" in err and "type `merge #12 in example/proj`" in err, err)
         import re as _re
+        import time as _t
+
+        def lv_text():
+            return open(lv).read() if os.path.exists(lv) else ""
+
+        def pr_comments():
+            return [e["argv"] for e in log() if e["argv"][:2] == ["pr", "comment"]]
+
+        def audit_merge(name, seed=None, ts="2026-01-02T00:00:00Z", args=()):
+            """Merge PR #12 from its own fresh worktree (a merge removes it) with the stub gate green and NO
+            recorded yes unless `seed` plants a grant. Returns rc, out, err and the grant file before/after."""
+            p_, sha_ = pushed_wt(name)
+            setup_gate([cm("me", verdict_line(APPROVE, sha_), ts, 2)], v=dict(cview, headRefOid=sha_),
+                       consent=False)
+            canned("check_runs.json", {"total_count": 0, "check_runs": []})
+            if seed:
+                seed()
+            before_ = merge_consent._read(grants_file)
+            rc_, out_, err_ = wt(p_, "merge", *args)
+            return rc_, out_, err_, before_, merge_consent._read(grants_file)
+
+        def live_line(name, n=12):
+            return "merged PR #%s without a recorded yes: %s (https://github.com/example/proj/pull/%s)" % (n, name, n)
+
+        check("consent (audit #240): the live log lives under the sandbox HOME", lv.startswith(env["HOME"] + os.sep), lv)
+        # --dry-run with no grant: says what it would do, spends and writes nothing
+        setup_gate(capprove, v=cview, consent=False)
+        lv_before = lv_text()
+        rc, out, err = wt(cw, "merge", "--dry-run")
+        check("consent (audit #240): --dry-run without a grant says it would merge without a recorded yes and write "
+              "that live line, and spends nothing",
+              rc == 0 and "no recorded yes for PR #12 in example/proj (no grant)" in out
+              and "merge without a recorded yes" in out and "merged PR #12 without a recorded yes" in out
+              and os.path.isdir(cw) and not merges() and not pr_comments() and lv_text() == lv_before, (rc, out, err))
+
+        rc, out, err, before, after = audit_merge("auditnone")
+        check("consent (audit #240): APPROVE but no grant merges (0), prints the no-recorded-yes line naming "
+              "example/proj, posts no comment, and the live line says `merged PR #12 without a recorded yes`",
+              rc == 0 and len(merges()) == 1
+              and "no recorded yes for PR #12 in example/proj (no grant): merging anyway (audit mode, #240)" in out
+              and not pr_comments() and live_line("auditnone") in lv_text() and "warning" not in err, (rc, out, err))
+        check("consent (audit #240): the no-yes line replaces the normal live line",
+              "merged PR #12: auditnone" not in lv_text())
         asks = []
-        for txt in (consent_refusal(12, "Example/Proj"), null_repo_refusal(12, "Example/Proj"),
-                    stale_approve_refusal(12, "Example/Proj"),
-                    comment_failed_refusal(12, "Example/Proj", "boom"),
-                    merge_failed_refusal(12, "Example/Proj", "boom")):
+        for txt in (comment_failed_refusal(12, "Example/Proj", "boom"), merge_failed_refusal(12, "Example/Proj", "boom")):
             found = _re.findall(r"`(merge #[^`]*\?)`", txt)
-            check("consent (#120): refusal text %r teaches the in-repo form" % txt[:30],
+            check("consent (#120): failure text %r teaches the in-repo form" % txt[:30],
                   any(" in Example/Proj?" in a for a in found), found)
             asks += found
         parsed = [merge_consent.parse_ask(a) for a in asks]
-        check("consent (#120): every ask the five refusals print parses back to its PR and repo",
-              len(asks) == 5 and all(p_ and p_[0] == 12 for p_ in parsed)
-              and sorted(str(p_[1]).lower() for p_ in parsed) == ["example/proj"] * 5, (asks, parsed))
-        import time as _t
+        check("consent (#120): every ask the two remaining failure texts print parses back to its PR and repo",
+              len(asks) == 2 and all(p_ and p_[0] == 12 for p_ in parsed)
+              and sorted(str(p_[1]).lower() for p_ in parsed) == ["example/proj"] * 2, (asks, parsed))
         check("consent (reasons): the reason file sits beside the grants, inside the sandbox",
               merge_consent.reasons_path().startswith(os.path.dirname(grants_file) + os.sep), merge_consent.reasons_path())
         merge_consent.add_reason(12, "human_between", _t.time(), "sess-r")
-        rc, out, err = wt(cw, "merge")
-        check("consent (reasons): the refusal prints the newest recorded reason for the PR",
-              rc == 7 and "(human_between)" in err and "a human prompt came between the ask and the yes" in err
-              and not merges(), (rc, err))
-        check("consent (reasons): the typed form and the reason reach the null-repo refusal too",
-              "type `merge #12 in Example/Proj`" in null_repo_refusal(12, "Example/Proj")
-              and "(human_between)" in null_repo_refusal(12, "Example/Proj"))
+        rc, out, err, before, after = audit_merge("auditreason")
+        check("consent (reasons): the audit line prints the newest recorded reason for the PR and names the repo",
+              rc == 0 and "no recorded yes for PR #12 in example/proj" in out and "(human_between)" in out
+              and "a human prompt came between the ask and the yes" in out and len(merges()) == 1, (rc, out, err))
         merge_consent._write(merge_consent.reasons_path(), [], "reasons")
         check("consent (reasons): no recorded reason, no reason sentence",
-              "Why the user's last yes" not in consent_refusal(12, "Example/Proj"))
-        # N5 (#183 round 3): another session's PR-less reason never explains this PR's refusal
+              "Why the user's last yes" not in no_yes_line(12, "Example/Proj", "no grant"))
+        # N5 (#183 round 3): another session's PR-less reason never explains this PR's audit line
         saved_sid = os.environ.get("CLAUDE_CODE_SESSION_ID")
         try:
             os.environ["CLAUDE_CODE_SESSION_ID"] = "my-sess"
             merge_consent.add_reason(None, "ask_not_single", _t.time(), "other-sess")
             check("consent (N5): another session's PR-less reason is not printed",
-                  "Why the user's last yes" not in consent_refusal(12, "Example/Proj"), consent_refusal(12, "Example/Proj"))
+                  "Why the user's last yes" not in no_yes_line(12, "Example/Proj", "no grant"),
+                  no_yes_line(12, "Example/Proj", "no grant"))
             merge_consent.add_reason(None, "ask_not_single", _t.time(), "my-sess")
             check("consent (N5): this session's own PR-less reason is printed",
-                  "(ask_not_single)" in consent_refusal(12, "Example/Proj")
-                  and "recorded before a PR was known" in consent_refusal(12, "Example/Proj"))
+                  "(ask_not_single)" in no_yes_line(12, "Example/Proj", "no grant")
+                  and "recorded before a PR was known" in no_yes_line(12, "Example/Proj", "no grant"))
             os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
             check("consent (N5): no session in the environment keeps the older behavior (newest PR-less reason)",
-                  "(ask_not_single)" in consent_refusal(12, "Example/Proj"))
+                  "(ask_not_single)" in no_yes_line(12, "Example/Proj", "no grant"))
         finally:
             if saved_sid is None:
                 os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
@@ -1999,27 +2034,55 @@ def selftest():
         check("consent (N3): a reply that is neither is not posted, never the raw text",
               consent_note({"prompt": "something odd", "ts": 1000.0}, {}).startswith(
                   'Merge authorized by the user: "reply not posted" ('))
-        grant(13)
-        rc, out, err = wt(cw, "merge")
-        check("consent: a grant for #13 does not authorize #12", rc == 7 and not merges(), (rc, err))
-        grant(12, age=31 * 60)
-        rc, out, err = wt(cw, "merge")
-        check("consent: a grant 31 minutes old is refused", rc == 7 and not merges(), (rc, err))
-        grant(12, repo="other/repo")
-        rc, out, err = wt(cw, "merge")
-        check("consent: a grant for another repo is refused", rc == 7 and not merges(), (rc, err))
-        grant(12, repo=None)
-        rc, out, err = wt(cw, "merge")
-        check("consent: a null-repo grant is refused, with the ask-inside-the-repo text",
-              rc == 7 and "names no repository" in err and not merges(), (rc, err))
-        grant(12, repo="example/other")
-        rc, out, err = wt(cw, "merge")
-        check("consent: repo A #12 does not authorize repo B #12", rc == 7 and not merges(), (rc, err))
-        grant(12, used=True)
-        rc, out, err = wt(cw, "merge")
-        check("consent: a used grant is refused", rc == 7 and not merges(), (rc, err))
-        check("consent: refusals posted no comment", not any(e["argv"][:2] == ["pr", "comment"] for e in log()))
+        def unspent(before, after):
+            """The grant file is byte-for-byte what the merge found: nothing consumed, nothing added."""
+            return before == after
 
+        rc, out, err, before, after = audit_merge("auditg13", seed=lambda: grant(13))
+        check("consent (audit #240): a grant for #13 does not authorize #12: merges as no recorded yes, "
+              "#13's grant left unspent",
+              rc == 0 and len(merges()) == 1 and "(no grant)" in out and live_line("auditg13") in lv_text()
+              and unspent(before, after) and merge_consent.find_grant("example/proj", 13) is not None
+              and not pr_comments(), (rc, out, err))
+        rc, out, err, before, after = audit_merge("auditold", seed=lambda: grant(12, age=31 * 60))
+        check("consent (audit #240): a grant 31 minutes old merges as no recorded yes, grant left as it was",
+              rc == 0 and len(merges()) == 1 and "(no grant)" in out and live_line("auditold") in lv_text()
+              and unspent(before, after) and not pr_comments(), (rc, out, err))
+        rc, out, err, before, after = audit_merge("auditother", seed=lambda: grant(12, repo="other/repo"))
+        check("consent (audit #240): a grant for another repo merges as no recorded yes, grant left as it was",
+              rc == 0 and len(merges()) == 1 and "(no grant)" in out and live_line("auditother") in lv_text()
+              and unspent(before, after) and not pr_comments(), (rc, out, err))
+        rc, out, err, before, after = audit_merge("auditnull", seed=lambda: grant(12, repo=None))
+        check("consent (audit #240): a null-repo grant merges as no recorded yes; the line says the grant names "
+              "no repository",
+              rc == 0 and len(merges()) == 1 and "the grant names no repository" in out
+              and "in example/proj" in out and live_line("auditnull") in lv_text()
+              and unspent(before, after) and not pr_comments(), (rc, out, err))
+        rc, out, err, before, after = audit_merge("auditrepob", seed=lambda: grant(12, repo="example/other"))
+        check("consent (audit #240): repo A #12 does not authorize repo B #12: merges as no recorded yes",
+              rc == 0 and len(merges()) == 1 and "(no grant)" in out and live_line("auditrepob") in lv_text()
+              and unspent(before, after) and not pr_comments(), (rc, out, err))
+        rc, out, err, before, after = audit_merge("auditused", seed=lambda: grant(12, used=True))
+        check("consent (audit #240): a used grant merges as no recorded yes, grant left as it was",
+              rc == 0 and len(merges()) == 1 and "(no grant)" in out and live_line("auditused") in lv_text()
+              and unspent(before, after) and not pr_comments(), (rc, out, err))
+        check("consent (audit #240): none of those merges posted a comment",
+              not any(e["argv"][:2] == ["pr", "comment"] for e in log()))
+        # a failing audit live write is LOUD but never fails the merge that already happened
+        if os.path.exists(lv):
+            os.rename(lv, lv + ".keep")
+        os.mkdir(lv)  # the live file path is now a directory: live.add must fail
+        rc, out, err, before, after = audit_merge("auditloud")
+        os.rmdir(lv)
+        if os.path.exists(lv + ".keep"):
+            os.rename(lv + ".keep", lv)
+        check("consent (audit #240): a failing audit live write gives the LOUD stderr line and rc 0",
+              rc == 0 and len(merges()) == 1
+              and "wt: LOUD: audit line NOT recorded in the live log: merged PR #12 without a recorded yes" in err
+              and "warning: live context not updated" not in err, (rc, out, err))
+
+        # back to PR #12's own worktree for the CI and grant checks below
+        setup_gate(capprove, v=cview, consent=False)
         grant(12, age=29 * 60, prompt="yes please\nmerge it")
         canned("check_runs.json", {"total_count": 1, "check_runs": [
             {"name": "tests", "status": "completed", "conclusion": "failure"}]})
@@ -2045,6 +2108,9 @@ def selftest():
         comments_posted = [e["argv"] for e in log() if e["argv"][:2] == ["pr", "comment"]]
         check("CI green + a fresh grant: merges, pinned to the head",
               rc == 0 and len(merges()) == 1 and cw_sha in merges()[0], (rc, out, err))
+        check("consent (audit #240): a granted merge writes the normal live line, not the no-recorded-yes one",
+              "merged PR #12: consentwt (https://github.com/example/proj/pull/12)" in lv_text()
+              and "user consent found" in out and "no recorded yes" not in out, (out, lv_text()))
         check("consent: the authorization comment was posted for PR 12 first",
               len(comments_posted) == 1 and comments_posted[0][2] == "12", comments_posted)
         used = [g_ for g_ in merge_consent._read(grants_file) if g_.get("used") and g_.get("head") == cw_sha]
@@ -2057,9 +2123,13 @@ def selftest():
         c2view = dict(cview, headRefOid=cw2_sha)
         setup_gate([cm("me", verdict_line(APPROVE, cw2_sha), "2026-01-02T00:00:00Z", 2)], v=c2view,
                    consent=False)
-        grant(12, used=True)
-        rc, out, err = wt(cw2, "merge")
-        check("consent: single use, the same yes cannot merge a second time", rc == 7 and not merges(), (rc, err))
+        rc, out, err, before, after = audit_merge("auditsingle", seed=lambda: grant(12, used=True))
+        check("consent (audit #240): single use, the same yes cannot authorize a second merge: it merges as no "
+              "recorded yes and the spent grant stays as it was",
+              rc == 0 and len(merges()) == 1 and "(no grant)" in out and live_line("auditsingle") in lv_text()
+              and unspent(before, after) and not pr_comments(), (rc, out, err))
+        setup_gate([cm("me", verdict_line(APPROVE, cw2_sha), "2026-01-02T00:00:00Z", 2)], v=c2view,
+                   consent=False)
         canned("check_runs.json", {"total_count": 0, "check_runs": []})
         grant(12)
         rc, out, err = wt(cw2, "merge")
@@ -2092,12 +2162,12 @@ def selftest():
         # N1: an APPROVE posted at or after the yes needs a new yes
         cw3, cw3_sha = pushed_wt("consentwt3")
         c3view = dict(cview, headRefOid=cw3_sha)
-        setup_gate([cm("me", verdict_line(APPROVE, cw3_sha), "2999-01-01T00:00:00Z", 2)], v=c3view)
-        canned("check_runs.json", {"total_count": 0, "check_runs": []})
-        rc, out, err = wt(cw3, "merge")
-        check("N1: an APPROVE newer than the yes is refused (7), nothing merged, grant kept",
-              rc == 7 and "at or after the user's yes" in err and not merges()
-              and merge_consent.find_grant("example/proj", 12) is not None, (rc, err))
+        rc, out, err, before, after = audit_merge("auditn1", seed=lambda: grant(12), ts="2999-01-01T00:00:00Z")
+        check("N1 (audit #240): an APPROVE newer than the yes merges as no recorded yes, grant left unspent, "
+              "no comment",
+              rc == 0 and len(merges()) == 1 and "the newest APPROVE was posted at or after the yes" in out
+              and live_line("auditn1") in lv_text() and unspent(before, after)
+              and merge_consent.find_grant("example/proj", 12) is not None and not pr_comments(), (rc, out, err))
         setup_gate([cm("me", verdict_line(APPROVE, cw3_sha), "2026-01-01T00:00:00Z", 2)], v=c3view)
         canned("check_runs.json", {"total_count": 0, "check_runs": []})
         canned("fail_comment", "1")
@@ -2429,9 +2499,19 @@ def selftest():
         sub_view = {"number": 7, "headRefOid": sub_head, "state": "OPEN", "baseRefName": "feat/x",
                     "title": "Sub", "url": "https://github.com/example/proj/pull/7"}
         sub_ok = [cm("me", verdict_line(APPROVE, sub_head), "2026-01-02T00:00:00Z", 2)]
-        setup_gate(sub_ok, v=sub_view, consent=False)
-        rc, out, err = wt(PS, "merge")
-        check("feature merge: the consent gate still applies (7)", rc == 7, (rc, err))
+        wt(RF, "new", "subaudit", "--base", "feat/x")
+        PA = os.path.join(RF, ".worktrees", "subaudit")
+        commit(PA, "sa.txt", "sa\n", "audit work")
+        g(PA, "push", "-q", "-u", "origin", "subaudit")
+        pa_head = g(PA, "rev-parse", "HEAD")
+        setup_gate([cm("me", verdict_line(APPROVE, pa_head), "2026-01-02T00:00:00Z", 2)], v=dict(sub_view, headRefOid=pa_head),
+                   consent=False)
+        rc, out, err = wt(PA, "merge")
+        check("feature merge (audit #240): no recorded yes merges (0) with the audit line, into feat/x, "
+              "and the live line says so",
+              rc == 0 and "no recorded yes for PR #7 in example/proj" in out and "merges subaudit into feat/x" in out
+              and len([e for e in log() if e["argv"][:2] == ["pr", "merge"]]) == 1
+              and "merged PR #7 without a recorded yes: Sub (" in lv_text() and not os.path.exists(PA), (rc, out, err))
         setup_gate([cm("me", verdict_line(CHANGES, sub_head), "2026-01-02T00:00:00Z", 2)], v=sub_view)
         rc, out, err = wt(PS, "merge")
         check("feature merge: the verdict gate still applies (6)", rc == 6, (rc, err))
@@ -2500,7 +2580,10 @@ def selftest():
         check("final PR: the verdict gate still applies (6)", rc == 6, (rc, err))
         setup_gate(final_ok, v=final_view, consent=False)
         rc, out, err = wt(RF, "merge", "feat/x")
-        check("final PR: the consent gate still applies (7)", rc == 7, (rc, err))
+        check("final PR (audit #240): no recorded yes merges (0) with the audit line",
+              rc == 0 and "no recorded yes for PR #9 in example/proj" in out
+              and len([e for e in log() if e["argv"][:2] == ["pr", "merge"]]) == 1
+              and "merged PR #9 without a recorded yes: Feature: x (" in lv_text(), (rc, out, err))
         setup_gate(final_ok, v=final_view)
         rc, out, err = wt(RF, "merge", "feat/x")
         mc = [e["argv"] for e in log() if e["argv"][:2] == ["pr", "merge"]]

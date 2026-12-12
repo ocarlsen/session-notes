@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """UserPromptSubmit hook: record the user's yes to ONE specific merge.
 
-`wt merge` refuses unless the human said yes to that merge. The session ends its reply with a
+`wt merge` records whether the human said yes to that merge (audit mode, #240: it logs a merge with no
+recorded yes instead of refusing it). The session ends its reply with a
 question naming exactly one PR and its repo, `merge #N in owner/repo?`, and the user answers with a bare
 affirmative ("yes", "y", "yep", "yeah", "ok", "go", "do it", "merge it", any case; the reply may go on after
 it) or types `merge #N` or `merge #N in owner/repo`. This hook turns that human prompt into a grant `wt merge` consumes.
@@ -9,8 +10,8 @@ It only RECORDS: it never blocks, alters or answers a prompt, and exits 0 on any
 (a message to stderr). It prints nothing, except one additionalContext JSON line when a yes carries
 text after the affirmative (see "Grant rules").
 
-Limits (docs/tools.md, "What the gate does and does not protect"): this stops a session that follows
-its refusals, not one that forges. Any same-user process can write the grant file; a session can
+Limits (docs/tools.md, "What the gate does and does not protect"): the record is not enforced, and a
+forged grant is indistinguishable from a real one. Any same-user process can write the grant file; a session can
 type into its own pane, preset CLAUDE_CODE_ENTRYPOINT, `--resume <id> "merge #N"` or `codex exec`;
 any session can spend a grant.
 
@@ -56,7 +57,7 @@ else, for a Claude Code yes to a bare ask, the `origin` of the cwd the session h
 one `owner/repo` or github PR URL the reply's final paragraph names; else the one git checkout
 child of a configured scope root that the cwd is (its `origin` on github). A typed `merge #N`
 uses the reply's repo hints only when the reply asks about that same N. When none resolves the repo is
-null and `wt merge` REFUSES that grant (it never matches by PR number alone). Also the PR number, the time, the user's
+null and `wt merge` does NOT accept that grant (it never matches by PR number alone; the merge is logged as having no recorded yes). Also the PR number, the time, the user's
 reply (the whole prompt, newlines kept, capped at 500 characters) and the session id, in `~/.local/state/session-notes-consent/grants.json` under the passwd home of the user
 (never $HOME, never the config). checkout_guard refuses the ordinary ways an agent could write it. `wt.py` imports this module for the
 grant lookup, so the format has one definition.
