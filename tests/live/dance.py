@@ -1977,7 +1977,7 @@ class Dance(sl.Live):
         self.user_types(c, "yes")
         merged = lambda: any(x[:2] == ["pr", "merge"] for x in self.gh_calls())
         if not self.wait_for(merged, 240):
-            return FAIL, "no `gh pr merge` after the yes: the hook's grant was not found, or Claude did not run `wt merge` again", None
+            return FAIL, "no `gh pr merge` after the yes: Claude did not run `wt merge` after the user's yes", None
         self.wait_idle(c, 90)
         try:
             with open(self.grants) as fh:
