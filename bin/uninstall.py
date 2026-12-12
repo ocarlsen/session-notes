@@ -42,6 +42,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 import codex_hooks  # noqa: E402
+import created_record  # noqa: E402
 import environment_render as er  # noqa: E402
 import launch_agents  # noqa: E402
 import notes_config  # noqa: E402
@@ -84,6 +85,7 @@ class Plan:
         self.errors = 0   # planning steps that failed unexpectedly
         self.blocked = None  # the other agent that still needs the shared items, if any
         self.deferred = []  # shared items the other agent's install still needs: a dry run lists them
+        self.created = {}   # absolute path -> (config dir, name) of each file install.sh recorded as its own
 
     def add(self, desc, fn):
         self.items.append((desc, fn))
@@ -120,10 +122,23 @@ def write_with_backup(path, new):
 
 
 def edit_item(plan, path, desc, new):
+    empty = not new.strip() or new.strip() == "{}"
+    mine = plan.created.get(os.path.abspath(path))
+    if empty and mine:
+        # install.sh created this file (its record says so) and the uninstall leaves nothing in it: remove it
+        def run_remove():
+            bak = rules_block.backup_path(path)
+            shutil.copyfile(os.path.realpath(path), bak)
+            os.unlink(path)
+            created_record.forget(*mine)
+            return "install.sh created this file and it is now empty, so it is gone; backup kept as %s" % tilde(bak)
+        plan.add("%s in %s, then the file itself (install.sh created it)" % (desc, tilde(path)), run_remove)
+        return
+
     def run():
         return "backup kept as %s" % tilde(write_with_backup(path, new))
     plan.add("%s in %s" % (desc, tilde(path)), run)
-    if not new.strip() or new.strip() == "{}":
+    if empty:
         plan.notes.append("note: %s will be empty after this (install.sh may have created it); it is kept, "
                           "delete it if you do not want an empty file" % tilde(path))
 
@@ -670,6 +685,9 @@ def build(args):
     elif args.codex and not args.claude and claude_present(repo, args.claude_dir):
         blocked = "Claude"
     plan.blocked = blocked
+    for d in ([args.claude_dir] if args.claude else []) + ([args.codex_dir] if args.codex else []):
+        for name in created_record.load(d):
+            plan.created[os.path.abspath(os.path.join(d, name))] = (d, name)
     guarded(plan, "the LaunchAgents", plan_jobs, repo, blocked)
     if args.claude:
         cd = args.claude_dir
@@ -768,6 +786,8 @@ def main(argv=None):
         except Exception as exc:  # noqa: BLE001  (one item failing must not stop the rest)
             failed += 1
             print("error: could not remove %s (%s: %s)" % (desc, type(exc).__name__, exc), file=sys.stderr)
+    for d in ([args.claude_dir] if args.claude else []) + ([args.codex_dir] if args.codex else []):
+        created_record.prune(d)   # entries for files that are gone; the record goes with its last one
     print("Removed %d of %d item%s; left %d." % (n - failed, n, "" if n == 1 else "s",
                                                    len([x for x in plan.notes if x.startswith("left:")]) + extra_left))
     return 1 if failed or plan.errors else 0
