@@ -127,7 +127,7 @@ fixed line (never the message) into its empty input box. Codex panes started wit
 | Skill feedback | `bin/skill_feedback.py`; a ledger `<claude_home>/skill-feedback/<skill>.jsonl` per skill | Logs how the user corrects a skill's own output (edit / reject / approve, quoted verbatim), captured by `/reflect` (Step 2b). `propose` groups unresolved rows by habit and reports which have enough evidence (default: 3+ rows from 2+ sessions) to act on; it never edits a SKILL.md itself. `canary` prints the derived "N skills used, M rows logged" line. |
 | Session coordination | `bin/session_peers.py`, `session_lineage.py`, `handoff_session.py`, `bcast.py`; `hooks/session_pane_registry.py` | List and peek at sibling sessions, launch a worker session and record who launched it, show the lineage tree, broadcast a line you type to every session. |
 | Bus | `bin/session_bus.py`, `bus_nudge.py`; `hooks/session_bus_hook.py` | Staged specs and mail from scripts, addressed by tmux session name, delivered at least once; wake idle recipients. |
-| Worktrees | `bin/wt.py`, `githooks/pre-commit`, `hooks/merge_consent.py` | A worktree per change, a PR that merges only on a review verdict, green CI and the user's yes, and a staged-content pre-commit. See the `wt` section below. |
+| Worktrees | `bin/wt.py`, `githooks/pre-commit`, `hooks/merge_consent.py` | A worktree per change, a PR that merges only on a review verdict and green CI (the user's yes is recorded and audited, not enforced), and a staged-content pre-commit. See the `wt` section below. |
 | Review | `bin/review.py`, `bin/test_edit_check.py`, `skills/review` | Prepares a fresh-context reviewer's prompt for a PR and posts its verdict as the comment `wt merge` reads. See the `review` section below. |
 | Environment | `bin/environment_render.py`, `templates/environment.md`, `templates/codex-auto-review-policy.md` | One private Markdown file describing your environment, rendered into Claude Code's `autoMode.environment` and Codex's `[auto_review] policy` (the pinned bundled policy with your entries inserted). `diff` shows the change, `apply` backs up and writes, `check` (run by `nightly_check.py`) reports drift, `upstream` reports when Codex's bundled policy changed. `apply --target codex` also allows `session_bus.py send` in `default.rules`. See `docs/codex.md`. |
 | Standing rules | `rules/core.md`, `rules/workflow.md`, `rules/review-contract.md`, `bin/rules_block.py` | The rules every session follows, for both agents: `core.md` always, the workflow pack (`workflow.md`, `review-contract.md`) only when `[workflow] enabled = true`. `rules_block.py apply` writes them, with `AGENTS.snippet.md` and an optional private addendum (`rules.local` in the config), into a marked block in `~/.codex/AGENTS.md` that every `install.sh --codex` rewrites (a file with an older install of the snippet is migrated, and anything outside the markers is kept; each change keeps a timestamped backup, and only the newest 3 are kept); `claude-apply` adds `@import` lines to `~/.claude/CLAUDE.md`. `codex-defaults` and `profiles` set Codex's model and effort where unset and create `build` and `review` profiles. |
@@ -152,9 +152,9 @@ working tree.
 | --- | --- |
 | `wt.py new <name> [--base feat/<x>]` | Fetch, then `git worktree add <path> -b <name> origin/<default>` (or `origin/feat/<x>` with `--base`, which also records the base as `branch.<name>.wt-base` in the repo config); prints the path. With `[wt] pre_commit = true` it also installs the pre-commit hook on a repo's first use (below); by default (false) it installs nothing and prints how to enable it. |
 | `wt.py feature <name> [--dry-run]` | Creates `feat/<name>` on origin at the up-to-date default branch tip and pushes it. No worktree and no local branch: it is only a base. Refuses if it already exists. |
-| `wt.py feature-pr <name> [--title T] [--dry-run]` | Opens the final PR `feat/<name>` into the default branch. For each sub-PR merged into the feature branch whose merge commit is on it now, it runs the same verdict check `wt merge` uses (newest verdict by the configured account is APPROVE at the PR's head sha). The body lists the passing ones as "approved at <sha>", and everything else under "NOT verified: review as new code": sub-PRs that fail the check (no verdict, CHANGES, a stale sha; how the PR was merged does not matter, a PR merged on github.com with an APPROVE at its head sha passes) and first-parent commits no verified sub-PR produced (conflict fixes, merges of the default branch). It also carries the combined `git diff --stat` and the feature branch tip it describes. Run it again after the branch moves: an existing open final PR gets its body refreshed with `gh pr edit`. The PR goes through the normal verdict, CI and consent gates. |
+| `wt.py feature-pr <name> [--title T] [--dry-run]` | Opens the final PR `feat/<name>` into the default branch. For each sub-PR merged into the feature branch whose merge commit is on it now, it runs the same verdict check `wt merge` uses (newest verdict by the configured account is APPROVE at the PR's head sha). The body lists the passing ones as "approved at <sha>", and everything else under "NOT verified: review as new code": sub-PRs that fail the check (no verdict, CHANGES, a stale sha; how the PR was merged does not matter, a PR merged on github.com with an APPROVE at its head sha passes) and first-parent commits no verified sub-PR produced (conflict fixes, merges of the default branch). It also carries the combined `git diff --stat` and the feature branch tip it describes. Run it again after the branch moves: an existing open final PR gets its body refreshed with `gh pr edit`. The PR goes through the normal verdict and CI gates and the consent audit. |
 | `wt.py pr [--title T] [--body B] [--dry-run]` | From a worktree on a non-default branch: refuses a dirty tree (exit 4) and a branch that already has a MERGED PR (exit 5), then pushes and opens the PR. `--dry-run` prints the push and create commands and runs nothing. wt never auto-commits. |
-| `wt.py merge [name\|N] [--dry-run]` | `name` is a worktree name, a `feat/<name>` branch, or a PR number (`77` or `#77`; a worktree named like the number wins). A number resolves to the PR's head branch and the worktree on it (a `feat/` head needs no worktree; a worktree matched only by head commit is refused if it tracks a differently named branch or if several match; when none matches and a worktree holds unpushed commits on top of the PR's head, the refusal says so). The pushed check compares the worktree HEAD with the PR's head sha, so a branch pushed under another name (`HEAD:foo-v2`) works, and the delete-branch and open-PR checks use the PR's own head branch name. Refuses a dirty or unpushed worktree (4), runs the verdict gate (6), the CI gate (8) and the user-consent gate (7), then squash-merges (pinned to the gated head with `--match-head-commit`, so a later push cannot slip in), removes the worktree and its local branch (kept, with a note, if it gained work since the gate, or if it was found only by head commit and its branch is not named like the PR's head), and fast-forwards the main checkout if it is on the default branch (uncommitted changes there are fine unless the merge would overwrite or delete a local file, ignored files included; git then refuses and the output names the files; autostash is off). |
+| `wt.py merge [name\|N] [--dry-run]` | `name` is a worktree name, a `feat/<name>` branch, or a PR number (`77` or `#77`; a worktree named like the number wins). A number resolves to the PR's head branch and the worktree on it (a `feat/` head needs no worktree; a worktree matched only by head commit is refused if it tracks a differently named branch or if several match; when none matches and a worktree holds unpushed commits on top of the PR's head, the refusal says so). The pushed check compares the worktree HEAD with the PR's head sha, so a branch pushed under another name (`HEAD:foo-v2`) works, and the delete-branch and open-PR checks use the PR's own head branch name. Refuses a dirty or unpushed worktree (4), runs the verdict gate (6) and the CI gate (8), looks for the user's recorded yes (a missing one is logged, never refused: audit mode, #240), then squash-merges (pinned to the gated head with `--match-head-commit`, so a later push cannot slip in), removes the worktree and its local branch (kept, with a note, if it gained work since the gate, or if it was found only by head commit and its branch is not named like the PR's head), and fast-forwards the main checkout if it is on the default branch (uncommitted changes there are fine unless the merge would overwrite or delete a local file, ignored files included; git then refuses and the output names the files; autostash is off). |
 | `wt.py sync <name\|N> [--dry-run]` | Brings a PR branch up to date with its base without a force-push: refuses a dirty worktree (4), fetches, and merges `origin/<base>` (the PR's base, else the base recorded by `wt new --base`, else the default branch; if `gh` fails for any reason other than "no PR yet" it refuses rather than guess) into the branch, then pushes plainly to the PR's head branch. Refuses a PR that is not OPEN (a push would re-create a deleted branch). Already up to date: says so and pushes nothing; if local commits are unpushed (for example a merge left by a failed push) it says so and exits 4. A failed push names the left merge commit and how to retry or `git reset --hard ORIG_HEAD`. A conflict aborts the merge, names the files, exits 5 and pushes nothing. Refuses a `feat/` branch (a merge of main there would put an unreviewed commit into the final feature PR; feature branches take only reviewed sub-PRs). The head sha changes, so an earlier APPROVE no longer applies and the PR needs a fresh review. `--dry-run` prints the commands. |
 | `wt.py list` | The repo's worktrees: dirty, commits ahead of origin, PR state (`?` offline). A worktree whose directory was deleted by hand shows as its own `missing` row; if it is really gone, `wt.py rm <name> --force` removes just that one record (without `--force` it is refused, exit 4). |
 | `wt.py rm <name> [--force]` | Removes a worktree and branch; refuses dirty work, or commits reachable from HEAD that are on no remote branch (a detached HEAD included), without `--force`. |
@@ -165,7 +165,7 @@ working tree.
 nit follow-ups) gets a long-lived branch `feat/<name>` cut from the default branch (`wt feature <name>`).
 Each of those PRs is cut with `wt new <n> --base feat/<name>`, opened by `wt pr` against that base
 (the recorded base, else the default branch), reviewed with its own verdict and merged by `wt merge`
-into the PR's actual base, with the same verdict, CI and consent gates as any other PR. When the
+into the PR's actual base, with the same verdict and CI gates and consent audit as any other PR. When the
 feature is done, `wt feature-pr <name>` opens one final PR from `feat/<name>` into the default
 branch, and `wt merge feat/<name>` merges it (there is no worktree for that branch, so it is named).
 A one-off small fix with no follow-ups still goes straight to the default branch.
@@ -180,7 +180,7 @@ the default branch. `wt merge` refuses when the PR's base differs from the base 
 and PR number only, so it needs no change for any base.
 
 Exit codes: 1 usage or fatal, 2 not in a worktree, 3 token command failed, 4 dirty or unpushed,
-5 branch already merged, 6 verdict gate refused, 7 no user consent, 8 CI gate refused.
+5 branch already merged, 6 verdict gate refused, 7 no longer returned by `merge` (audit mode, #240; reserved), 8 CI gate refused.
 
 **Where a worktree goes**, first rule that applies: (1) the deepest `[[scopes]]` entry that
 contains the repo and sets `worktree_root` (relative to the scope root, or absolute):
@@ -214,7 +214,7 @@ Any failing or still-running check refuses (8) and is named; no checks at all pr
 that is also red on the base branch still blocks. A pending check is refused, not waited on:
 rerun when CI finishes.
 
-**The consent gate.** An APPROVE comment is something any session can post, so it does not
+**The consent record (audit mode, #240).** An APPROVE comment is something any session can post, so it does not
 authorize a merge. The session ends its reply with a final sentence that IS the ask:
 `merge #N in owner/repo?` (always name the repo; a bare `merge #N?` and a short lead-in ending in `:` are still read), with
 no other `#N` and no negation in it. The user answers with a reply that STARTS with a yes (yes, y, yep, yeah, ok, go, do
@@ -222,7 +222,7 @@ it, merge it; word boundary, any case; `yes?` and `ok?` are refused, a glued `?`
 Anything may follow the yes, on the same line or after it: it is an instruction the session follows before merging, and a
 retraction ("no wait", a different PR) cancels the merge. The grant stores the whole reply (capped at 500 characters,
 newlines kept), `wt merge` prints it when it spends the grant (the PR comment it posts holds only the leading yes, or the typed `merge #N` line, never the rest of the reply), and when the reply has text after the yes the hook adds one line of
-context telling the session to honor it first; a bare yes adds nothing (nor does a grant with no resolved repo, which `wt merge` refuses). The `hooks/merge_consent.py` UserPromptSubmit hook (Claude Code
+context telling the session to honor it first; a bare yes adds nothing (nor does a grant with no resolved repo, which `wt merge` does not accept). The `hooks/merge_consent.py` UserPromptSubmit hook (Claude Code
 and Codex) records that human prompt in `~/.local/state/session-notes-consent/grants.json`
 (the passwd home of the user and a fixed path: `$HOME`, `SESSION_NOTES_CONFIG` and the configured
 state dir do not move it): repo, PR number, time, the reply, the session. A yes counts
@@ -243,21 +243,25 @@ ask whose PR URL names a repo other than the cwd's, and a bare ask with no check
 last paragraph links PRs in two different repos. A typed `merge #N in owner/repo` names the repo itself and beats the cwd; it grants nothing when the ask or a PR URL
 in the reply's last paragraph names another repo, or the ask names another N together with a repo. A typed `merge #N` uses the reply's repo only
 when the reply asked about that same N; otherwise it takes the cwd's repo or scope child. With no
-repo at all, `merge` refuses the grant. Every refusal that teaches the ask teaches the
+repo at all, `merge` does not accept the grant. Every text that teaches the ask teaches the
 `merge #N in owner/repo?` form (the only form it teaches). When a prompt that reads as a yes or a typed merge earns
 no usable grant, the hook records why (a code and one line, never the prompt) in `refusals.json` beside the grants,
-kept like grants and capped; `wt merge`'s consent refusal prints the newest one for that PR (or the newest one this session recorded before a PR was known, when Claude Code exports the session id). A PR URL for another repo in the reply's last paragraph grants nothing from a typed
+kept like grants and capped; `wt merge`'s no-recorded-yes line prints the newest one for that PR (or the newest one this session recorded before a PR was known, when Claude Code exports the session id). A PR URL for another repo in the reply's last paragraph grants nothing from a typed
 prompt either (from a scope root, any bare `owner/repo` token for another repo there grants nothing
 too; dates like `11/28`, `and/or`, file paths like `bin/wt.py`, git refs like `origin/main` or `feat/x` and stock pairs like
 `client/server` are not repo names and are ignored, but a name ending in `.js` or `.ts` still counts as a repo. A repo
 named like a file or a number (`antirez/kilo.c`, `gabrielecirulli/2048`) is ignored the same way).
 A yes to a named-repo ask drops that session's other live grants for the same PR number in other repos.
 
-`merge` then requires an unexpired (30 minutes), unused grant for that repo and PR, and a newest
+`merge` then looks for an unexpired (30 minutes), unused grant for that repo and PR, and a newest
 APPROVE verdict whose GitHub `created_at` is EARLIER than the yes (a push after the yes needs a
-new review, then a new ask). It spends the grant (recording the head sha), posts
-`Merge authorized by the user: "<leading yes or typed merge #N>" (<time>)` on the PR, and merges; with no live grant it
-exits 7 telling the session to ask the user. `checkout_guard` refuses the ordinary ways an agent
+new review, then a new ask). With one it spends the grant (recording the head sha), posts
+`Merge authorized by the user: "<leading yes or typed merge #N>" (<time>)` on the PR, and merges. With
+none it does NOT refuse (audit mode, #240): it posts nothing, spends nothing, prints
+`no recorded yes for PR #N in owner/repo (<why>): merging anyway`, merges, and writes
+`merged PR #N without a recorded yes: <title> (<url>)` to the live log instead of the normal `merged PR #N`
+line. If that live write fails, a `wt: LOUD:` line goes to stderr and the exit stays 0. Exit 7 is
+no longer returned by `merge`. `checkout_guard` refuses the ordinary ways an agent
 could write the grant directory (an edit, a redirect or `tee` naming the path, moving a parent
 directory, a hard link) and refuses the common spellings that run or import the hook (named, `-m`, `-c`/`-e`, a heredoc or herestring, the installed launcher; see the limits below) and a direct call of the merge API
 (`gh api` PUT `pulls/N/merge`, a `mergePullRequest` mutation).
@@ -265,8 +269,10 @@ directory, a hard link) and refuses the common spellings that run or import the 
 **What the gate does and does not protect.** The verdict gate stops other GitHub accounts from
 approving. It does not stop you: one login can author the code and post the APPROVE, and
 `$WT_GH` and `token_command` are trusted local configuration, so anyone who can change them can
-bypass it. The consent gate stops a session that FOLLOWS its refusals. It does not stop one that
-deliberately forges: any process running as the same user can write the grant file through an
+bypass it. The consent record stops nothing: since audit mode (#240) a merge with no recorded yes goes through, and the
+"merged without a recorded yes" live line is how a misread merge is caught. The limits below still matter for
+the integrity of that record, because a forged grant makes a merge look authorized:
+any process running as the same user can write the grant file through an
 interpreter (`python3 -c`, `node -e`, `rsync`, a variable-built path) and `checkout_guard` is a
 command parser, not a sandbox. Known limits, left open on purpose:
 

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """UserPromptSubmit hook: record the user's yes to ONE specific merge.
 
-`wt merge` refuses unless the human said yes to that merge. The session ends its reply with a
+`wt merge` records whether the human said yes to that merge (audit mode, #240: it logs a merge with no
+recorded yes instead of refusing it). The session ends its reply with a
 question naming exactly one PR and its repo, `merge #N in owner/repo?`, and the user answers with a bare
 affirmative ("yes", "y", "yep", "yeah", "ok", "go", "do it", "merge it", any case; the reply may go on after
 it) or types `merge #N` or `merge #N in owner/repo`. This hook turns that human prompt into a grant `wt merge` consumes.
@@ -9,8 +10,8 @@ It only RECORDS: it never blocks, alters or answers a prompt, and exits 0 on any
 (a message to stderr). It prints nothing, except one additionalContext JSON line when a yes carries
 text after the affirmative (see "Grant rules").
 
-Limits (docs/tools.md, "What the gate does and does not protect"): this stops a session that follows
-its refusals, not one that forges. Any same-user process can write the grant file; a session can
+Limits (docs/tools.md, "What the gate does and does not protect"): the record is not enforced, and a
+forged grant is indistinguishable from a real one. Any same-user process can write the grant file; a session can
 type into its own pane, preset CLAUDE_CODE_ENTRYPOINT, `--resume <id> "merge #N"` or `codex exec`;
 any session can spend a grant.
 
@@ -56,7 +57,7 @@ else, for a Claude Code yes to a bare ask, the `origin` of the cwd the session h
 one `owner/repo` or github PR URL the reply's final paragraph names; else the one git checkout
 child of a configured scope root that the cwd is (its `origin` on github). A typed `merge #N`
 uses the reply's repo hints only when the reply asks about that same N. When none resolves the repo is
-null and `wt merge` REFUSES that grant (it never matches by PR number alone). Also the PR number, the time, the user's
+null and `wt merge` does NOT accept that grant (it never matches by PR number alone; the merge is logged as having no recorded yes). Also the PR number, the time, the user's
 reply (the whole prompt, newlines kept, capped at 500 characters) and the session id, in `~/.local/state/session-notes-consent/grants.json` under the passwd home of the user
 (never $HOME, never the config). checkout_guard refuses the ordinary ways an agent could write it. `wt.py` imports this module for the
 grant lookup, so the format has one definition.
@@ -247,7 +248,7 @@ def find_grant(repo, pr, now=None):
 
 
 def find_null_repo_grant(pr, now=None):
-    """A live grant for `pr` whose repo could not be resolved (wt refuses it, saying why)."""
+    """A live grant for `pr` whose repo could not be resolved (wt treats it as no recorded yes, audit mode)."""
     now = time.time() if now is None else now
     return next((g for g in _read(grants_path()) if _live(g, now) and g.get("pr") == pr
                  and not g.get("repo")), None)
@@ -610,7 +611,7 @@ def resolve_repo(cwd, reply, cfg, n=None, ask_cwd=None, typed_repo=None):
     wrote the ask, #117) stands in for it, and PR URLs naming another repo conflict the same way;
     with neither, two PR URLs naming different repos grant nothing, else the
     one owner/repo or PR URL in the reply, then the scope root's one child; none resolves to repo
-    null (`wt merge` refuses it). A URL never beats the cwd.
+    null (`wt merge` treats it as no recorded yes, audit mode #240). A URL never beats the cwd.
     A typed `merge #N` when the reply has no ask, or asks about a different PR (bare), ignores the
     reply's bare owner/repo hints from a repo cwd: the repo is the cwd's origin, else the scope
     root's child, else null; but a PR URL in the reply's last paragraph (question or not) naming any
@@ -1650,7 +1651,7 @@ def selftest():
         o1_, o2_ = run_main(["hello", "yes"], "m4", gm4)
         check("main(): a bare yes prints nothing", o2_.returncode == 0 and o2_.stdout == "" and o2_.stderr == ""
               and len(_read(gm4)) == 1, (o2_.stdout, o2_.stderr))
-        # N6: a grant with no resolved repo is refused by wt, so the hook must not tell the session it is recorded
+        # N6: a grant with no resolved repo counts as no recorded yes to wt (audit mode), so the hook must not tell the session it is recorded
         transcript("Approved. merge #12?")
         gm5 = os.path.join(T, "gm5", "grants.json")
         os.makedirs(os.path.dirname(gm5))

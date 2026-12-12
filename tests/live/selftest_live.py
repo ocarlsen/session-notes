@@ -1192,14 +1192,14 @@ def wt_row(wt_py, tmp):
         if r3.returncode != 0 or "verdict gate passed" not in r3.stdout:
             return FAIL, "positive control (APPROVE at head) did not pass the gate: rc=%d %s" % (
                 r3.returncode, (r3.stderr or r3.stdout)[-160:])
-        if r3a.returncode != 7 or "merge #7 in " not in r3a.stderr:
-            return FAIL, "APPROVE at head with NO user grant was not refused with rc 7: rc=%d %s" % (
+        if r3a.returncode != 0 or "no recorded yes for PR #7 in " not in r3a.stdout:
+            return FAIL, "APPROVE at head with NO user grant (audit mode, #240) did not print the no-recorded-yes line with rc 0: rc=%d %s" % (
                 r3a.returncode, (r3a.stderr or r3a.stdout)[-160:])
         if merged:
             return FAIL, "gh pr merge was called during a refused or dry-run merge: %r" % merged
         if not any(c[:2] == ["pr", "create"] for c in calls):
             return FAIL, "wt pr never called gh pr create"
-        return PASS, "no verdict rc6, stale sha rc6, APPROVE without a grant rc7, APPROVE with a grant passes the gate, no pr merge call"
+        return PASS, "no verdict rc6, stale sha rc6, APPROVE without a grant rc0 with the no-recorded-yes line (audit mode), APPROVE with a grant passes the gate, no pr merge call"
     except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
         return FAIL, "wt row error: %s" % exc
 
@@ -1531,7 +1531,7 @@ def selftest():
     wt_py = os.path.join(SRC_REPO, "bin", "wt.py")
     with tempfile.TemporaryDirectory() as d:
         st, detail = wt_row(wt_py, os.path.realpath(d))
-        check("wt: refuses without APPROVE, passes with it", st == PASS, detail)
+        check("wt: refuses without APPROVE, passes with it (no grant: audit mode, #240)", st == PASS, detail)
         # red path: a wt.py whose gate always passes must make the row FAIL
         broken = os.path.join(d, "wt_broken.py")
         with open(wt_py) as fh:

@@ -86,8 +86,9 @@ fix: checks, rebase, push, then back to Step 2 (the new head needs a fresh verdi
 ## Step 6: APPROVE
 
 `wt merge` reads the verdict: it merges only when the newest verdict by the configured account is
-APPROVE at the PR's current head sha, no CI check is failing or pending, and the user said yes to
-this merge. End your reply with a final sentence that is the ask, naming exactly one PR and its repo,
+APPROVE at the PR's current head sha and no CI check is failing or pending. It does not refuse a
+merge for a missing yes (audit mode): it merges and logs `merged without a recorded yes`, so the
+yes is on you. End your reply with a final sentence that is the ask, naming exactly one PR and its repo,
 `merge #N in owner/repo?` (always name the repo), then wait: the user
 answers yes (or types `merge #N in owner/repo`) and only then do you run `wt merge`. Never run it on the
 strength of the APPROVE alone, and never post or edit the grant yourself (the file is protected).

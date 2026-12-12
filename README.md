@@ -20,7 +20,7 @@ left to you:
   [never counts as your consent](https://code.claude.com/docs/en/cross-session-messaging.md#how-a-session-treats-an-incoming-message). You still go to
   each pane and type the answer yourself.
 
-session-notes covers the first with three skills, which work in any Claude
+session-notes covers the first with three memory skills, which work in any Claude
 Code session, and the second with four commands: three that run in tmux, and `wt`, which needs git (and `gh` for `wt pr` and `wt merge`). It is
 plain Python 3.9+ with no dependencies.
 
@@ -63,12 +63,12 @@ Sessions here may read each other, launch each other and message each other.
 No tool here types one session's words into another. The one line that
 reaches a running session as yours is the one you type with `bcast`, from
 your shell, marked `[user via bcast]`. (The optional `bus_nudge` loop, which the installer
-offers to keep running, types one fixed wake-up line into an idle pane, never message text.)
+offers to keep running, types a fixed wake-up line into an idle pane, never message text.)
 
 This rule comes from a real failure. Before these tools, I relayed text
 between sessions by copying it from one pane and pasting it into another. Once,
-an error message from one session rode along inside a paste, and the other
-session's end-of-day notes recorded it as something I had said. Once a paste
+a paste carried an error from one session, and the other
+session's end-of-day notes recorded it as a problem I had hit. Once a paste
 mixes words from different sessions, nobody can tell who wrote what, and
 memory keeps the wrong version.
 
@@ -104,23 +104,23 @@ https://github.com/user-attachments/assets/8569621d-815e-4ed3-9a10-558507650a99
 
 Every command in one place. Most of them you never type: you ask the session
 ("start a child session for the parser fix", "merge #12") and it runs the
-command. `bcast` is the exception, because it is how your own words reach a
-session. The skills run in any Claude Code session; the session commands need
+command. Among the session commands, `bcast` is the exception, because it is how
+your own words reach a session. The skills run in any Claude Code session; the session commands need
 tmux; `wt` needs git (and `gh` for `wt pr` and `wt merge`). Full detail:
 [docs/tools.md](docs/tools.md).
 
 | Command | Who runs it | What it does |
 | --- | --- | --- |
 | `/reflect` | you (the session offers it when you wrap up) | Saves the session's lessons and where things stand (`RESUME.md`) to the project's memory store, under a lock. |
-| `/refresh` | you | Reloads memory mid-session and reports what changed since the session started. |
+| `/refresh` | you, or the session when you ask if it is up to date | Reloads memory mid-session and reports what changed since the session started. |
 | `/rnr` | you | `/refresh`, then `/reflect`. |
-| `/find-session` | the session, when you ask where something was discussed | Finds which session discussed something: live tmux sessions first, then transcripts on disk. |
-| `/review` | the session (workflow pack) | Runs a fresh-context reviewer on a PR and posts its verdict as the PR comment `wt merge` reads. |
+| `/find-session` | you, or the session when you ask where something was discussed | Finds which session discussed something: live tmux sessions first, then transcripts on disk. |
+| `/review` | you, or the session under the workflow pack | Runs a fresh-context reviewer on a PR and posts its verdict as the PR comment `wt merge` reads. |
 | `handoff_session` | the session, when you ask for a child session | Starts a new, named session in tmux and records which session launched it. `--prompt` starts it working; `--spec` parks the task until you type in the new pane. |
 | `session_peers` | the session | Lists the live sessions, working or idle. `--tree` shows who launched whom; `--peek` shows one session's screen. |
 | `bcast` | you only, from your shell or a `!` line | Types one line from you into one session (`--to`) or all of them, and logs it. |
 | `session_bus` | the session or a script sends; a hook delivers | Carries parked tasks (`handoff_session --spec`) and mail from scripts to a Claude Code or Codex CLI session by its tmux session name, and delivers each on the session's next prompt. |
-| `bus_nudge` | a background loop | Wakes an idle session that has mail, with one fixed line. |
+| `bus_nudge` | a background loop | Wakes an idle session that has mail, with a fixed line, never message text. |
 | `wt new`, `wt pr`, `wt sync` | the session | Cuts a worktree and branch off the default branch, opens the PR, and brings the branch up to date with its base without a force-push. |
 | `wt merge` | the session, after your yes | Merges only on an APPROVE verdict at the PR's head commit, green CI and your yes, then removes the worktree. |
 
@@ -160,10 +160,10 @@ a terminal it makes the links and prints the edits for you to paste.
 
 1. **Skills.** Links every skill in `skills/` (`/reflect`, `/refresh`, `/rnr`, `/find-session`, `/review` and the rest) into `~/.claude/skills`.
 2. **Commands** (only with `--bin-dir`). Links every command (`handoff_session`, `session_peers`, `bcast`, `wt`, `session_bus`, `bus_nudge` and the rest) into that directory. It never overwrites a real file.
-3. **Hooks and settings.** Adds hooks to `~/.claude/settings.json` and two `env` entries: `SESSION_NOTES` (the skills use it to find the tools) and `CLAUDE_CODE_SUBAGENT_EFFORT=medium`, unless the effort already has a value. Four of the hooks only record or deliver: the session registry (which session launched which, working or idle), bus mail and parked specs, the live-context load, and `merge_consent`, which records your "yes" to one merge. Two **refuse actions**, and a third thing gates `wt merge`:
+3. **Hooks and settings.** Adds hooks to `~/.claude/settings.json` and two `env` entries: `SESSION_NOTES` (the skills use it to find the tools) and `CLAUDE_CODE_SUBAGENT_EFFORT=medium`, unless the effort already has a value. Four of the hooks only record or deliver: the session registry (which session launched which, working or idle), bus mail and parked specs, the live-context load, and `merge_consent`, which records your "yes" to one merge. Two **refuse actions**, and a third thing audits `wt merge`:
    - `checkout_guard` blocks edits to tracked files in a repo's main checkout while it is on the default branch, any raw `gh pr merge`, and destructive git (`checkout -f`, `restore`, `reset --hard`, `clean -fd`) on a dirty tree. It also refuses the agent's edits to the session-notes config and to the merge-consent grant store, and running `hooks/merge_consent.py`. Under `[checkout_guard]` in `~/.config/session-notes/config.toml`, `exempt_repos` lifts the first three for a repo, and `exempt_paths` lifts only the edit refusal, for files matching its globs. Neither lifts those protections, so you have to type the `exempt_repos` line yourself.
    - `resume_size_guard` guards the `RESUME.md` of the global store and of each configured scope. It refuses a shell command it can see writing one (a redirect, `tee`, `sed -i`, `cp`, `mv`, `rm`), whatever the size, though a path built from a variable or a write from inside another program gets past it. It also refuses an Edit or Write that takes one over its budget. While a file is over budget a write may only remove lines. The budget is `[budgets] resume_bytes` (12000 by default), with `[[budget_file]]` for a per-file number.
-   - `wt merge` refuses without a recorded `merge_consent` grant.
+   - `wt merge` does not refuse a merge that has no recorded `merge_consent` grant (audit mode): it merges and writes a "merged without a recorded yes" line to the live log.
 
    The only way to turn these off is to decline this step, which also drops the session tracking.
 4. **CLAUDE.md lines.** Adds a short section ([`CLAUDE.snippet.md`](CLAUDE.snippet.md)) to `~/.claude/CLAUDE.md` (refreshed on every install) that tells Claude the commands exist (including how to message another live session over the bus) and that `bcast` is yours, not its.
@@ -219,7 +219,7 @@ Setup and limits are in [docs/codex.md](docs/codex.md).
 ## Honest limits
 
 - Tested on macOS, on one machine. The three tmux commands need tmux today; the
-  three skills do not. Sessions outside tmux, headless jobs and other
+  skills do not. Sessions outside tmux, headless jobs and other
   machines are invisible to the commands.
 - Built on Claude Code hooks, skills and terminal titles. A title is a UI this
   repo doesn't own, so working or idle comes from hooks first and the title
