@@ -895,6 +895,14 @@ real run asks once (`Remove N items? [y/N]`, skipped by `--yes`), prints a `remo
 a summary. A step that fails prints an `error:` line naming the item, the rest still run, and the exit
 code is nonzero.
 
+A config file install.sh itself created is removed with the uninstall when nothing else is left in it.
+Before it writes, install.sh records in `<agent dir>/.session-notes-created.json`
+(`bin/created_record.py`) which of that agent's config files do not exist yet (Claude: `settings.json`,
+`CLAUDE.md`; Codex: `config.toml`, `hooks.json`, `AGENTS.md`, `rules/default.rules`); a file you already
+had is never recorded. The uninstall removes a recorded file (after a timestamped backup) only when it
+ends empty; any other emptied file is kept, with the `will be empty` note. An install from before this
+record has none, so its emptied files keep the note. The record goes with its last entry.
+
 - Shared (removed by the last agent's run): the LaunchAgents whose plist runs this checkout
   (`launchctl bootout`, then the plist; if bootout fails and the job is still loaded, the plist is kept
   and a `left:` line says so) and the command links in `--bin-dir` that point into this checkout.

@@ -387,6 +387,10 @@ offer_environment() {
 if [ "$CODEX" = 1 ]; then
   # Codex keeps its own memory under <codex home>/session-notes; nothing here touches ~/.claude.
   CODEX_DIR="${CODEX_HOME:-$HOME/.codex}"
+  # Note which of the files below do not exist yet, so uninstall can remove one this install created
+  # (bin/created_record.py). A file that is already there is never recorded.
+  [ "$DRY" = 1 ] || python3 "$REPO/bin/created_record.py" mark --dir "$CODEX_DIR" \
+    config.toml hooks.json AGENTS.md rules/default.rules || true
   echo "Codex skills to link into $(tilde "$CODEX_DIR/skills"): \$reflect \$refresh \$rnr \$review"
   if [ "$ASK" = 0 ] || ask "Link these 4 skills?"; then
     run mkdir -p "$CODEX_DIR/skills"
@@ -575,6 +579,9 @@ TXT
   offer_jobs
   exit 0
 fi
+
+# As on the Codex path: record the files this install is about to create (bin/created_record.py).
+[ "$DRY" = 1 ] || python3 "$REPO/bin/created_record.py" mark --dir "$CLAUDE_DIR" settings.json CLAUDE.md || true
 
 if [ "$ASK" = 1 ]; then
   echo "Skills to link into $(tilde "$SKILLS_DIR"): $(echo $SKILLS | sed 's/[^ ][^ ]*/\/&/g')"

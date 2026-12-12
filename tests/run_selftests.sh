@@ -72,6 +72,11 @@ if out=$(python3 "$ROOT/tests/test_uninstall.py" 2>&1); then
 else
   echo "FAIL tests/test_uninstall.py"; echo "$out" | grep -v '^ok' | sed 's/^/    /'; fail=1
 fi
+if out=$(python3 "$ROOT/tests/test_uninstall_created.py" 2>&1); then
+  echo "PASS tests/test_uninstall_created.py"
+else
+  echo "FAIL tests/test_uninstall_created.py"; echo "$out" | grep -v '^ok' | sed 's/^/    /'; fail=1
+fi
 if out=$(python3 "$ROOT/skills/find-session/test_find_session.py" 2>&1); then
   echo "PASS skills/find-session/test_find_session.py"
 else
