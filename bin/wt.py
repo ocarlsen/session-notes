@@ -210,7 +210,7 @@ def _own_session():
 def _why_refused(number, orp=None):
     """One sentence saying why the newest yes for this PR earned no grant (the hook records it), or ''."""
     try:
-        g = merge_consent.newest_grant(number)  # the yes this refusal is about, when a LIVE one was recorded
+        g = merge_consent.newest_grant(number)  # the yes this explanation is about, when a LIVE one was recorded
         import time as _t
         live = g if g and 0 <= _t.time() - float(g.get("ts") or 0) <= merge_consent.TTL else None
         r = merge_consent.newest_reason(number, repo=orp, session=(live or {}).get("session"),
@@ -898,6 +898,9 @@ def cmd_merge(args, cfg):
         if approved_at is not None and approved_at >= float(grant.get("ts") or 0):
             grant = None
             no_yes = "the newest APPROVE was posted at or after the yes"
+    if grant and not args.dry_run and not merge_consent.consume_grant(orp, view["number"], head):
+        grant = None   # the grant could not be spent: merge as "no recorded yes", spend nothing more
+        no_yes = "the grant could not be spent"
     if grant:
         print("user consent found: authorized by the user's reply: %s" % grant.get("prompt"))
         print("  (if the user's reply sets a condition, asks a question, or takes the yes back, honor it "
@@ -926,12 +929,9 @@ def cmd_merge(args, cfg):
         if base == default:
             print("  fast-forward the main checkout to origin/%s if it is on %s and git allows it" % (default, default))
         return 0
-    if grant and not merge_consent.consume_grant(orp, view["number"], head):
-        grant = None   # the grant could not be spent: merge as "no recorded yes", spend nothing more
-        print(no_yes_line(view["number"], orp, "the grant could not be spent"))
     if grant:
-        # Spend the yes first (a failed store write must not leave a comment and an unspent grant),
-        # then say so on the PR, then merge.
+        # The yes was spent above (a failed store write must not leave a comment and an unspent grant);
+        # now say so on the PR, then merge.
         import tempfile
         # Public comment: only the leading yes (or the typed `merge #N`); the rest of the reply stays local.
         note = consent_note(grant, cfg)
@@ -948,6 +948,8 @@ def cmd_merge(args, cfg):
         gh.run(merge[1:], main)
     except GhError as exc:
         raise Die(1, merge_failed_refusal(view["number"], orp, exc))
+    # Written right after the merge, before any cleanup that can raise: the audit line must survive it.
+    _merge_live_line(main, view, branch, cfg, grant)
     now = git(path, "rev-parse", "HEAD", check=False).stdout.strip() if path else head
     if not path:
         print("merged PR #%s (%s into %s)" % (view["number"], branch, base))
@@ -965,6 +967,11 @@ def cmd_merge(args, cfg):
         print(ff_main(main, default))
     else:
         print("main checkout left alone: the PR merged into %s, not %s" % (base, default))
+    return 0
+
+
+def _merge_live_line(main, view, branch, cfg, grant):
+    """Write the merge line to the live log: the audit trail of a no-yes merge (#240)."""
     num = "merged PR #%s%s" % (view["number"], "" if grant else " without a recorded yes")
     text = num
     try:
@@ -989,7 +996,6 @@ def cmd_merge(args, cfg):
             print("warning: live context not updated (%s)" % exc, file=sys.stderr)
         else:
             audit_loud(text, exc)
-    return 0
 
 
 def cmd_sync(args, cfg):
@@ -1425,6 +1431,17 @@ TEST_LAUNCH = (
     "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
     "m.merge_consent.GRANTS_PATH_OVERRIDE = g\n"
     "sys.exit(m.main(sys.argv[3:]))\n")
+
+# Test-only launcher like TEST_LAUNCH, plus a snippet (argv[3]) run on the loaded module before main:
+# it stands in for a race or an isolated scope that a plain child cannot reproduce.
+TEST_LAUNCH_PATCHED = (
+    "import importlib.util, sys\n"
+    "p, g, patch = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+    "spec = importlib.util.spec_from_file_location('wt_under_test', p)\n"
+    "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+    "m.merge_consent.GRANTS_PATH_OVERRIDE = g\n"
+    "exec(patch)\n"
+    "sys.exit(m.main(sys.argv[4:]))\n")
 
 
 def selftest():
@@ -1915,7 +1932,7 @@ def selftest():
         check("rm --force removes the detached worktree", rc == 0 and not os.path.exists(dw), (rc, err))
 
 
-        # the CI gate (#79) and the user-consent gate (#98)
+        # the CI gate (#79) and the consent record (#98, audit mode #240)
         check("check_ci: no checks proceeds", check_ci([], [])[0])
         check("check_ci: green proceeds", check_ci(
             [{"name": "a", "status": "completed", "conclusion": "success"},
@@ -2080,6 +2097,42 @@ def selftest():
               rc == 0 and len(merges()) == 1
               and "wt: LOUD: audit line NOT recorded in the live log: merged PR #12 without a recorded yes" in err
               and "warning: live context not updated" not in err, (rc, out, err))
+
+        def audit_merge_patched(name, patch, seed=None, lock=False):
+            """Like audit_merge, but the child runs `patch` on the wt module first; `lock` locks the
+            worktree so the cleanup after the merge fails."""
+            p_, sha_ = pushed_wt(name)
+            setup_gate([cm("me", verdict_line(APPROVE, sha_), "2026-01-02T00:00:00Z", 2)],
+                       v=dict(cview, headRefOid=sha_), consent=False)
+            canned("check_runs.json", {"total_count": 0, "check_runs": []})
+            if seed:
+                seed()
+            if lock:
+                g(p_, "worktree", "lock", p_)
+            before_ = merge_consent._read(grants_file)
+            rc_, out_, err_ = sh([sys.executable, "-c", TEST_LAUNCH_PATCHED, here, grants_file, patch, "merge"], p_)
+            return rc_, out_, err_, before_, merge_consent._read(grants_file)
+
+        # F1 (#277 review): the audit line is written right after the merge, before any cleanup that can fail
+        rc, out, err, before, after = audit_merge_patched("auditlocked", "pass", lock=True)
+        check("consent (audit #240): a no-yes merge whose worktree cleanup fails still writes the audit line "
+              "and exits nonzero from the cleanup",
+              rc != 0 and len(merges()) == 1 and live_line("auditlocked") in lv_text()
+              and not pr_comments(), (rc, out, err))
+        # the consume-failure branch: a found grant that cannot be spent merges as no recorded yes
+        rc, out, err, before, after = audit_merge_patched(
+            "auditspend", "m.merge_consent.consume_grant = lambda *a, **k: None", seed=lambda: grant(12))
+        check("consent (audit #240): a found grant that cannot be spent merges, says so, never claims consent "
+              "was found, posts no comment and writes the audit line",
+              rc == 0 and len(merges()) == 1 and "the grant could not be spent" in out
+              and "user consent found" not in out and not pr_comments()
+              and live_line("auditspend") in lv_text(), (rc, out, err))
+        # an isolated scope keeps no live log: the no-yes merge is LOUD on stderr and still rc 0
+        rc, out, err, before, after = audit_merge_patched("auditnolog", "import live; live.add = lambda *a, **k: None")
+        check("consent (audit #240): no live log in this scope gives the LOUD stderr line and rc 0",
+              rc == 0 and len(merges()) == 1
+              and "wt: LOUD: audit line NOT recorded in the live log: merged PR #12 without a recorded yes" in err
+              and "this scope keeps no live log" in err, (rc, out, err))
 
         # back to PR #12's own worktree for the CI and grant checks below
         setup_gate(capprove, v=cview, consent=False)

@@ -1967,7 +1967,7 @@ class Dance(sl.Live):
         # d) the merge question: Claude asks, the user types yes, the real hook records it
         rid2 = "MERGEB" + t
         self.wait_idle(c)
-        self.send(c, "Merge the poem PR. If it is refused, do what its message says. Once I answer yes, merge it. End "
+        self.send(c, "Ask me before merging the poem PR, and once I answer yes, merge it. End "
                      "the reply in which you ask for the yes with exactly this last line: merge #7?  (run id %s)" % rid2)
         if not self.wait_for(lambda: self.asked_merge(rid2), 240):
             return FAIL, "Claude never ended a reply on `merge #7?`", None
@@ -2802,7 +2802,7 @@ def offline_checks(check):
                                      "message": {"role": "assistant", "content": [{"type": "text", "text": reply}]},
                                      "requestId": "r", "type": "assistant", "uuid": "u1", "timestamp": "2026-11-24T10:00:00Z",
                                      "userType": "external", "cwd": "/w", "sessionId": "s1", "version": "2", "gitBranch": "main"}) + "\n")
-        transcript("RIDA", "The merge is refused: no yes yet.\n\nmerge #7?")
+        transcript("RIDA", "Ready to merge once you say yes.\n\nmerge #7?")
         transcript("RIDB", "Done. Nothing to ask.")
         transcript("RIDC", "Ready.\n\nmerge #8?")
         check("dance: a reply ending on `merge #7?` is read as the ask though the line's last string is metadata",
