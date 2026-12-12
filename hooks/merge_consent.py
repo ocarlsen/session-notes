@@ -248,7 +248,7 @@ def find_grant(repo, pr, now=None):
 
 
 def find_null_repo_grant(pr, now=None):
-    """A live grant for `pr` whose repo could not be resolved (wt refuses it, saying why)."""
+    """A live grant for `pr` whose repo could not be resolved (wt treats it as no recorded yes, audit mode)."""
     now = time.time() if now is None else now
     return next((g for g in _read(grants_path()) if _live(g, now) and g.get("pr") == pr
                  and not g.get("repo")), None)
@@ -1651,7 +1651,7 @@ def selftest():
         o1_, o2_ = run_main(["hello", "yes"], "m4", gm4)
         check("main(): a bare yes prints nothing", o2_.returncode == 0 and o2_.stdout == "" and o2_.stderr == ""
               and len(_read(gm4)) == 1, (o2_.stdout, o2_.stderr))
-        # N6: a grant with no resolved repo is refused by wt, so the hook must not tell the session it is recorded
+        # N6: a grant with no resolved repo counts as no recorded yes to wt (audit mode), so the hook must not tell the session it is recorded
         transcript("Approved. merge #12?")
         gm5 = os.path.join(T, "gm5", "grants.json")
         os.makedirs(os.path.dirname(gm5))
