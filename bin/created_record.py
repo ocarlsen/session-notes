@@ -4,7 +4,7 @@
     created_record.py mark --dir DIR NAME [NAME ...]
 
 install.sh calls `mark` before it writes anything for an agent: every NAME (a path under DIR) that
-does not exist yet is added to DIR/.session-notes-created.json. A NAME that already exists is never
+does not exist yet is added, with any parent directory of it that does not exist yet to DIR/.session-notes-created.json. A NAME that already exists is never
 added, so a file you had before is never recorded (a second install adds nothing for it).
 bin/uninstall.py removes a recorded file only when the uninstall leaves it empty; any other emptied
 file is kept with a note. An install from before this record existed has none, so those files keep
@@ -48,7 +48,18 @@ def _save(d, names):
 def mark(d, names):
     """Record every name under DIR that does not exist yet. Returns the names added."""
     have = load(d)
-    added = [n for n in names if n not in have and not os.path.lexists(os.path.join(d, n))]
+    added = []
+    for n in names:
+        if os.path.lexists(os.path.join(d, n)):
+            continue
+        # a directory that does not exist yet is install's too (uninstall drops it once it is empty)
+        parts = n.split("/")
+        for i in range(1, len(parts)):
+            sub = "/".join(parts[:i])
+            if sub not in have and sub not in added and not os.path.lexists(os.path.join(d, sub)):
+                added.append(sub)
+        if n not in have and n not in added:
+            added.append(n)
     if added:
         _save(d, have | set(added))
     return added

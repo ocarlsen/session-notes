@@ -124,13 +124,22 @@ def write_with_backup(path, new):
 def edit_item(plan, path, desc, new):
     empty = not new.strip() or new.strip() == "{}"
     mine = plan.created.get(os.path.abspath(path))
-    if empty and mine:
+    if empty and mine and not os.path.islink(path):
         # install.sh created this file (its record says so) and the uninstall leaves nothing in it: remove it
         def run_remove():
-            bak = rules_block.backup_path(path)
+            parent = os.path.dirname(path)
+            made_dir = os.path.abspath(parent) in plan.created
+            # a directory install created is removed with its last file, so the backup goes beside it, not in it
+            bak = rules_block.backup_path(os.path.join(os.path.dirname(parent), os.path.basename(parent) + "-"
+                                                       + os.path.basename(path)) if made_dir else path)
             shutil.copyfile(os.path.realpath(path), bak)
+            shutil.copymode(os.path.realpath(path), bak)
             os.unlink(path)
             created_record.forget(*mine)
+            # a directory install created goes with its last file (never one that was there before)
+            if made_dir and not os.listdir(parent):
+                os.rmdir(parent)
+                created_record.forget(*plan.created[os.path.abspath(parent)])
             return "install.sh created this file and it is now empty, so it is gone; backup kept as %s" % tilde(bak)
         plan.add("%s in %s, then the file itself (install.sh created it)" % (desc, tilde(path)), run_remove)
         return
@@ -755,6 +764,10 @@ def main(argv=None):
     if not n:
         if args.dry_run:
             print_deferred(plan)
+        if not args.dry_run:
+            # entries for files install never wrote (it marks before it asks) must not outlive this run
+            for d in ([args.claude_dir] if args.claude else []) + ([args.codex_dir] if args.codex else []):
+                created_record.prune(d)
         print("Nothing to remove.")
         return 1 if plan.errors else 0
     if args.dry_run:
