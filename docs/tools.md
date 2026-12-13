@@ -904,9 +904,12 @@ code is nonzero.
 A config file install.sh itself created is removed with the uninstall when nothing else is left in it.
 Before it writes, install.sh records in `<agent dir>/.session-notes-created.json`
 (`bin/created_record.py`) which of that agent's config files do not exist yet (Claude: `settings.json`,
-`CLAUDE.md`; Codex: `config.toml`, `hooks.json`, `AGENTS.md`, `rules/default.rules`); a file you already
-had is never recorded. The uninstall removes a recorded file (after a timestamped backup) only when it
-ends empty; any other emptied file is kept, with the `will be empty` note. An install from before this
+`CLAUDE.md`; Codex: `config.toml`, `hooks.json`, `AGENTS.md`, `rules/default.rules`), and Codex's
+`rules/` directory when it does not exist yet; a file or directory you already had is never recorded. The
+uninstall removes a recorded file (after a timestamped backup) only when it ends empty; any other emptied
+file is kept, with the `will be empty` note. A recorded `rules/` goes with its last file when nothing else
+is in it (never when it is a symlink), so that file's backup lands beside it as
+`rules-default.rules.bak-session-notes-<time>`. An install from before this
 record has none, so its emptied files keep the note. The record goes with its last entry.
 
 - Shared (removed by the last agent's run): the LaunchAgents whose plist runs this checkout

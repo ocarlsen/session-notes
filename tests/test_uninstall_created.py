@@ -51,29 +51,59 @@ def tool(bindir, name, *args, home):
 
 def scenario(bindir, case):
     """case: 'created' (record, files made after), 'unrecorded' (no record: an older install),
-    'preexisting' (files were there before the mark), 'userline' (a recorded file gets a user line).
-    -> dict of what the uninstall left and printed."""
+    'preexisting' (files were there before the mark), 'userline' (a recorded file gets a user line),
+    'nothing' (marked but install wrote none of the files), 'symlink' (AGENTS.md became a link to a file
+    elsewhere), 'mode' (the files are 0600), 'aliased' (the config dir is named through a symlinked root),
+    'rulesdir' (rules/ existed before the install), 'rulesdirlink' (the recorded rules/ became a symlink
+    to a directory elsewhere). -> dict of what the uninstall left and printed."""
     tmp = os.path.realpath(tempfile.mkdtemp(prefix="sn-created-"))
     try:
         home = os.path.join(tmp, "home")
         codex = os.path.join(home, ".codex")
         os.makedirs(codex)
         write(os.path.join(home, "c.toml"), "")
+        alias = None
+        if case == "aliased":
+            alias = os.path.join(tmp, "alias")
+            os.symlink(os.path.join(home, ".codex"), alias)
+            codex = alias
         if case == "preexisting":
             write(os.path.join(codex, "AGENTS.md"), "")
             write(os.path.join(codex, "rules", "default.rules"), "")
+        if case == "rulesdir":
+            os.makedirs(os.path.join(codex, "rules"))
         if case != "unrecorded":
             rc, out = tool(bindir, "created_record.py", "mark", "--dir", codex, "config.toml", "hooks.json",
                            "AGENTS.md", "rules/default.rules", home=home)
             assert rc == 0, out
-        write(os.path.join(codex, "AGENTS.md"), agents_text() + ("my own line\n" if case == "userline" else ""))
-        write(os.path.join(codex, "rules", "default.rules"), rules_text())
+        if case != "nothing":
+            write(os.path.join(codex, "AGENTS.md"), agents_text() + ("my own line\n" if case == "userline" else ""))
+            write(os.path.join(codex, "rules", "default.rules"), rules_text())
+        target = os.path.join(tmp, "dotfiles", "AGENTS.md")
+        if case == "symlink":
+            os.remove(os.path.join(codex, "AGENTS.md"))
+            write(target, agents_text())
+            os.symlink(target, os.path.join(codex, "AGENTS.md"))
+        elsewhere = os.path.join(tmp, "dotfiles", "rules")
+        if case == "rulesdirlink":
+            shutil.move(os.path.join(codex, "rules"), elsewhere)
+            os.symlink(elsewhere, os.path.join(codex, "rules"))
+        if case == "mode":
+            for f in ("AGENTS.md", os.path.join("rules", "default.rules")):
+                os.chmod(os.path.join(codex, f), 0o600)
         rc, out = tool(bindir, "uninstall.py", "--repo", ROOT, "--codex", "--codex-dir", codex, "--yes", home=home)
         res = {"rc": rc, "out": out,
                "agents": os.path.exists(os.path.join(codex, "AGENTS.md")),
                "rules": os.path.exists(os.path.join(codex, "rules", "default.rules")),
                "record": os.path.exists(os.path.join(codex, REC)),
                "recorded": set(json.load(open(os.path.join(codex, REC)))["created"]) if os.path.exists(os.path.join(codex, REC)) else set(),
+               "islink": os.path.islink(os.path.join(codex, "AGENTS.md")),
+               "target": open(target).read() if os.path.exists(target) else None,
+               "rulesdir": os.path.isdir(os.path.join(codex, "rules")),
+               "rulesislink": os.path.islink(os.path.join(codex, "rules")),
+               "elsewhere": os.path.isdir(elsewhere),
+               "bakmodes": sorted(oct(os.stat(os.path.join(dp, f)).st_mode & 0o777) for dp, _d, fs in os.walk(codex)
+                                  for f in fs if ".bak-session-notes-" in f),
                "baks": sorted(f for dp, _d, fs in os.walk(codex) for f in fs if ".bak-session-notes-" in f)}
         if res["agents"]:
             res["agents_text"] = open(os.path.join(codex, "AGENTS.md")).read()
@@ -98,6 +128,26 @@ def run_cases(bindir, label):
     d = scenario(bindir, "userline")
     out["a recorded file that holds a user line is edited, not removed, and stays recorded"] = (
         d["agents"] and "my own line" in d["agents_text"] and rules_block.BEGIN not in d["agents_text"] and d["record"], d)
+    e = scenario(bindir, "nothing")
+    out["F1: a record for files install never wrote is pruned on the nothing-to-remove path"] = (
+        e["rc"] == 0 and "Nothing to remove" in e["out"] and not e["record"], e)
+    f = scenario(bindir, "symlink")
+    out["F2: a recorded file that became a symlink keeps its link and loses the block in its target"] = (
+        f["islink"] and f["target"] is not None and rules_block.BEGIN not in f["target"], f)
+    g = scenario(bindir, "mode")
+    out["F3: the removal backups keep the 0600 mode"] = (
+        g["rc"] == 0 and not g["agents"] and g["bakmodes"] == ["0o600", "0o600"], g)
+    h = scenario(bindir, "aliased")
+    out["F4: a config dir named through a symlinked root still removes the created files"] = (
+        h["rc"] == 0 and not h["agents"] and not h["rules"], h)
+    i = scenario(bindir, "created")
+    out["cosmetic: rules/ goes with its last file when install created it"] = (not i["rulesdir"], i)
+    j = scenario(bindir, "rulesdir")
+    out["cosmetic: a rules/ that existed before the install stays"] = (
+        j["rulesdir"] and not j["rules"], j)
+    k = scenario(bindir, "rulesdirlink")
+    out["N1: a recorded rules/ that became a symlink stays, and the uninstall still exits 0"] = (
+        k["rc"] == 0 and k["rulesislink"] and k["elsewhere"] and "error:" not in k["out"], k)
     return out
 
 
@@ -167,10 +217,10 @@ def broken(name, edits):
     return {k: v[0] for k, v in got.items()}
 
 
-r1 = broken("uninstall ignores the record", [("uninstall.py", "if empty and mine:", "if False and mine:")])
+r1 = broken("uninstall ignores the record", [("uninstall.py", "if empty and mine and not os.path.islink(path):", "if False and mine:")])
 check("red proof: an uninstall that ignores the record keeps the created files (the created-removal check fails)",
       not r1["created: both files are gone, with a backup each"])
-r2 = broken("mark records existing files", [("created_record.py", " and not os.path.lexists(os.path.join(d, n))", "")])
+r2 = broken("mark records existing files", [("created_record.py", "        if os.path.lexists(os.path.join(d, n)):\n            continue\n", "")])
 check("red proof: a mark that records existing files removes a file you had (the preexisting check fails)",
       not r2["files that existed before the install are never recorded, so they stay"])
 r3 = broken("removes any emptied recorded file", [("uninstall.py", "    empty = not new.strip() or new.strip() == \"{}\"\n",
@@ -178,9 +228,30 @@ r3 = broken("removes any emptied recorded file", [("uninstall.py", "    empty = 
 check("red proof: removing a recorded file that still holds user text fails the user-line check",
       not r3["a recorded file that holds a user line is edited, not removed, and stays recorded"])
 r4 = broken("forget not called", [("uninstall.py", "            created_record.forget(*mine)\n", ""),
-                      ("uninstall.py", "        created_record.prune(d)", "        pass")])
+                      ("uninstall.py", "        created_record.prune(d)   # entries", "        pass   # entries")])
 check("red proof: an uninstall that never prunes the record leaves it behind (the record check fails)",
       not r4["created: the record goes with its last entry, and no `will be empty` note is printed"])
+
+r5 = broken("no prune when nothing to remove", [("uninstall.py", "                created_record.prune(d)\n        print(\"Nothing", "                pass\n        print(\"Nothing")])
+check("red proof: no prune on the nothing-to-remove path leaves the stale record (F1 check fails)",
+      not r5["F1: a record for files install never wrote is pruned on the nothing-to-remove path"])
+r6 = broken("symlink unlinked", [("uninstall.py", " and not os.path.islink(path):", ":")])
+check("red proof: removing a recorded symlink unlinks it and leaves its target (F2 check fails)",
+      not r6["F2: a recorded file that became a symlink keeps its link and loses the block in its target"])
+r7 = broken("no copymode", [("uninstall.py", "            shutil.copymode(os.path.realpath(path), bak)\n            os.unlink(path)", "            os.unlink(path)")])
+check("red proof: a removal backup without copymode loosens the mode (F3 check fails)",
+      not r7["F3: the removal backups keep the 0600 mode"])
+r8 = broken("rules dir kept", [("uninstall.py", "if made_dir and not os.path.islink(parent) and not os.listdir(parent):", "if False:")])
+check("red proof: never removing the emptied directory leaves rules/ behind (cosmetic check fails)",
+      not r8["cosmetic: rules/ goes with its last file when install created it"])
+r10 = broken("rmdir on a symlinked dir", [("uninstall.py", "if made_dir and not os.path.islink(parent) and not os.listdir(parent):",
+                                         "if made_dir and not os.listdir(parent):")])
+check("red proof: rmdir on a recorded rules/ that is a symlink errors and exits 1 (N1 check fails)",
+      not r10["N1: a recorded rules/ that became a symlink stays, and the uninstall still exits 0"])
+r9 = broken("rules dir always removed", [("created_record.py", "if sub not in have and sub not in added and not os.path.lexists(os.path.join(d, sub)):",
+                                          "if sub not in have and sub not in added:")])
+check("red proof: recording a directory that already existed removes it (the pre-existing rules/ check fails)",
+      not r9["cosmetic: a rules/ that existed before the install stays"])
 
 print("FAILED: %s" % FAILS if FAILS else "all ok")
 sys.exit(1 if FAILS else 0)
