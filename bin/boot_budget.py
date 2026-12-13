@@ -335,7 +335,7 @@ def privacy_note_lines():
                 folders.append(f)
         where = ", ".join(folders)
         label = _display(sc) if os.path.isabs(sc) else sc
-        what = "the scope" if os.path.isabs(sc) else "these files"
+        what = "the scope" if os.path.isabs(sc) and privacy_folder(sc) else "these files"
         out.append("NOTE %s: not checked: macOS privacy protection blocks %s from reading %s (%d file%s). "
                    "To check it, give that interpreter Full Disk Access (System Settings > Privacy & Security), "
                    "or move %s out of %s."
@@ -877,6 +877,8 @@ def native_cut_findings():
     out = []
     seen = set()
     for rep in all_scope_reports():
+        if privacy_blind_scope(rep["root"]):
+            continue  # its CLAUDE.md @imports are unseen, so "loaded natively" cannot be told
         for e in rep["entries"]:
             if not e.get("native"):
                 continue
@@ -980,8 +982,11 @@ def global_store_findings():
     store = cfg["paths"]["global_store"]
     boot = [os.path.realpath(f) for f in boot_files_for_scope("~")]
     claude_md = os.path.join(_config_dir(), "CLAUDE.md")
+    boot_unseen = privacy_blind_scope("~") or privacy_blind_scope("global")  # macOS privacy hid an import
     for name in ("MEMORY.md", "RESUME.md"):
         f = os.path.join(store, name)
+        if boot_unseen:
+            break
         if os.path.isfile(f) and os.path.realpath(f) not in boot:
             out.append(f"GLOBAL STORE: Claude's boot set does not import {_display(f)}. "
                        f"Run: rules_block.py global-import --file {_display(claude_md)}")
@@ -3067,7 +3072,35 @@ def selftest():
                 check(rc == 1 and any(ln.startswith("BLIND ") and "Permission denied" in ln for ln in text.splitlines())
                       and "NOTE " not in text,
                       "privacy control: EACCES under ~/Documents stays a BLIND finding, exit 1")
+                # NATIVE CUT must not fire from an unseen @import (a 262-line MEMORY.md is over the native cap)
+                _write(cfg_file, open(cfg_file).read().replace("scope_index_bytes = 100", "scope_index_bytes = 100000"))
+                _write(fin_store / "MEMORY.md", "".join("- [n%d](n.md) - x\n" % i for i in range(262)))
+                _write(fin_root / "CLAUDE.md", "# fin\n")  # does NOT import MEMORY.md
+                reload_config()
+                rc, text = run_check()
+                check(rc == 1 and "NATIVE CUT " in text,
+                      "privacy control: readable CLAUDE.md without the import + 262-line MEMORY.md -> NATIVE CUT")
+                _write(fin_root / "CLAUDE.md", f"# fin\n@{fin_store / 'MEMORY.md'}\n@{fin_store / 'RESUME.md'}\n")
+                reload_config()
+                rc, text = run_check()
+                check(rc == 0 and text == "", "privacy fixture: the import makes the 262-line MEMORY.md load whole, silent")
+                with deny_errno(1, "Ledger/CLAUDE.md", "Ledger/.claude/settings.local.json"):
+                    reload_config()
+                    rc, text = run_check()
+                check(rc == 0 and [ln.split()[0] for ln in text.splitlines()] == ["NOTE"],
+                      "privacy: unseen @import of a 262-line MEMORY.md -> no false NATIVE CUT; rc 0, only the NOTE")
+                # the note says "move the scope" only when the scope root is under the protected folder
+                blind_reset()
+                record_blind(h + "/Documents/notes.md", eperm, h + "/Projects/X")
+                check("move these files out of ~/Documents" in privacy_note_lines()[0],
+                      "privacy: scope outside the protected folder, file inside -> 'move these files'")
+                blind_reset()
+                record_blind(h + "/Documents/Ledger/CLAUDE.md", eperm, h + "/Documents/Ledger")
+                check("move the scope out of ~/Documents" in privacy_note_lines()[0],
+                      "privacy: scope root inside the protected folder -> 'move the scope'")
+                blind_reset()
                 # every finding line the fixtures produce starts with a FINDING_PREFIXES entry
+                _write(fin_root / "CLAUDE.md", "# fin\n")  # unimported again: RESUME NOT LOADED and NATIVE CUT fire
                 reload_config()
                 lines = []
                 for fn in (scope_resume_findings, native_cut_findings, scope_memory_unreached_findings,

@@ -207,9 +207,17 @@ def _run_checks(env, run, out, checks, models_opener=None):
             else:
                 crashed = r.returncode != EXIT_FINDINGS
             crashed = crashed or "Traceback" in text
-            checks.append({"agent": kind, "check": name,
-                           "status": "crashed" if crashed else "findings",
-                           "findings": 0 if crashed else count_findings(name, text)})
+            row = {"agent": kind, "check": name,
+                   "status": "crashed" if crashed else "findings",
+                   "findings": 0 if crashed else count_findings(name, text)}
+            if not crashed:
+                # Its NOTE lines sit inside the dump below; record them and count them as shown,
+                # so another check's identical note is not printed a second time.
+                notes = [ln for ln in text.splitlines() if ln.startswith("NOTE ")]
+                if notes:
+                    row["notes"] = notes
+                    shown_notes.update(notes)
+            checks.append(row)
             out.write("== %s: %s (%s) ==\n%s\n" % (
                 kind, name, "CRASHED rc=%d" % r.returncode if crashed else "findings",
                 text.rstrip()))
@@ -484,6 +492,16 @@ def selftest():
         check("... shown once under '(note)' although both checks printed it",
               nbuf.text.count(nl) == 1 and "== claude: memory_hygiene_canary (note) ==" in nbuf.text
               and "(findings)" not in nbuf.text)
+        # a NOTE inside a findings dump counts as shown: the other check's identical note is not repeated
+        run, _ = fake({("claude", "memory_hygiene_canary.py"): R(3, "## Store: x\n- a finding\n" + nl + "\n"),
+                       ("claude", "boot_budget.py"): R(0, nl + "\n")})
+        nbuf2, nchecks2 = _Buf(), []
+        nrc2 = _run_checks(env, run, nbuf2, nchecks2)
+        crow = [c for c in nchecks2 if c["agent"] == "claude" and c["check"] == "memory_hygiene_canary"][0]
+        check("canary rc 3 with a finding + NOTE, boot_budget rc 0 with the same NOTE: rc 3, canary row has notes, "
+              "the NOTE appears once (in the dump), no '(note)' section",
+              nrc2 == EXIT_FINDINGS and crow["notes"] == [nl] and crow["findings"] == 1
+              and nbuf2.text.count(nl) == 1 and "(note)" not in nbuf2.text)
         npath = os.path.join(d, "note-status.json")
         write_status(npath, 0, nchecks, nbuf.text, datetime.now(timezone.utc))
         check("status stays silent for a clean run that only has notes", status_line(npath) == "")
