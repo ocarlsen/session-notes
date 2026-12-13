@@ -31,8 +31,9 @@ seed refuses to overwrite existing decisions without --force.
 
 check exits 0 when nothing is pending and every repo file is mapped, 1 otherwise, and 2
 on a setup error (no state, missing upstream). check never runs in CI, which has no upstream.
-map is the half of check that needs no upstream and no state: it fails on a file under bin/,
-hooks/ or skills/ that is not in tools/upstream.toml, and on a map entry whose file is gone.
+map is the mapping half of check, which needs no upstream and no state: it fails on a file
+under bin/, hooks/ or skills/ that is not in tools/upstream.toml, on a map entry that is not
+such a file, and on a path listed more than once. check reports the same mapping problems.
 It runs in `make test`, so CI catches a new unmapped file.
 """
 import argparse
@@ -90,9 +91,22 @@ def is_ancestor(repo, old, new):
     raise SetupError("cannot compare %s and %s in %s (unknown commit?)" % (old[:9], new[:9], repo))
 
 
-def load_map(root=None, path=None):
+def _read_map(root=None, path=None):
     with open(path or os.path.join(root or ROOT, "tools", "upstream.toml")) as fh:
-        data = notes_config.parse_toml(fh.read())
+        return notes_config.parse_toml(fh.read())
+
+
+def map_duplicates(root=None):
+    """Repo paths listed more than once across the pairs and repo_only."""
+    data = _read_map(root)
+    seen, dup = set(), set()
+    for f in [p["repo"] for p in data.get("pair", [])] + list(data.get("repo_only", [])):
+        (dup if f in seen else seen).add(f)
+    return sorted(dup)
+
+
+def load_map(root=None, path=None):
+    data = _read_map(root, path)
     pairs = {p["repo"]: p["upstream"] for p in data.get("pair", [])}
     return pairs, set(data.get("repo_only", []))
 
@@ -201,16 +215,28 @@ def stale_entries(pairs, repo_only, root=None):
     return sorted((set(pairs) | repo_only) - have)
 
 
+def map_problems(pairs, only, root=None):
+    """The mapping half of check and map: one printable line per problem (empty = clean)."""
+    root = root or ROOT
+    lines = [unmapped_line(f) for f in unmapped(pairs, only, root)]
+    for f in stale_entries(pairs, only, root):
+        if os.path.exists(os.path.join(root, f)):
+            lines.append("%s  STALE: listed in tools/upstream.toml but not a .py or SKILL.md under "
+                         "bin/, hooks/ or skills/; remove it from the map" % f)
+        else:
+            lines.append("%s  STALE: listed in tools/upstream.toml but not in the repo" % f)
+    for f in map_duplicates(root):
+        lines.append("%s  DUPLICATE: listed more than once in tools/upstream.toml" % f)
+    return lines
+
+
 def cmd_map(args):
-    """The half of check that needs no upstream: every file mapped, no stale entry."""
+    """The mapping half of check, which needs no upstream: every file mapped once, no stale entry."""
     pairs, only = load_map()
-    loose = unmapped(pairs, only)
-    stale = stale_entries(pairs, only)
-    for f in loose:
-        print(unmapped_line(f))
-    for f in stale:
-        print("%s  STALE: listed in tools/upstream.toml but not in the repo" % f)
-    if loose or stale:
+    lines = map_problems(pairs, only)
+    for line in lines:
+        print(line)
+    if lines:
         return 1
     print("upstream_drift: every file is mapped")
     return 0
@@ -237,15 +263,17 @@ def cmd_check(args):
     problems = []
     todo, closed, newest = pending(state, pairs, problems)
     loose = unmapped(pairs, only)
+    other = [l for l in map_problems(pairs, only) if l not in {unmapped_line(f) for f in loose}]
     count = sum(len(v) for v in todo.values())
     if args.json:
         print(json.dumps({"pending": count, "files": {h: [{"sha": s, "date": d, "subject": m}
                           for s, d, m in rows] for h, rows in todo.items()},
                           "auto_closed": {h: [{"sha": s, "date": d, "subject": m, "ref": r}
                           for s, d, m, r in rows] for h, rows in closed.items()},
-                          "unmapped": loose, "problems": problems}, indent=2))
+                          "unmapped": loose, "problems": problems,
+                          "map_problems": other}, indent=2))
     else:
-        if not todo and not loose and not problems:
+        if not todo and not loose and not problems and not other:
             print("upstream_drift: nothing pending")
         for p in problems:
             print("PROBLEM " + p)
@@ -259,6 +287,8 @@ def cmd_check(args):
                 print("    %s %s %s  [port of %s]" % (s[:9], d, m, r))
         for f in loose:
             print(unmapped_line(f))
+        for line in other:
+            print(line)
         if closed:
             print("\nAuto-closed commits came from this repo; check none carries an extra "
                   "upstream-only change, then mark the file.")
@@ -267,7 +297,7 @@ def cmd_check(args):
             print("\nthen record the decision (after the port merges, or to decide local-only):")
             for h in todo_or_closed:
                 print("  upstream_drift.py mark %s ported|local-only --through %s" % (h, newest[h][:9]))
-    return 1 if (todo or loose or problems) else 0
+    return 1 if (todo or loose or problems or other) else 0
 
 
 def cmd_mark(args):
@@ -455,6 +485,45 @@ def selftest():
             os.remove(os.path.join(mroot, "bin", "only.py"))
             rc, out = run_map()
             check("map: a stale entry exits 1", rc == 1 and "bin/only.py  STALE" in out)
+            check("map: a gone file says not in the repo", "bin/only.py  STALE: listed in tools/upstream.toml but not in the repo" in out)
+            with open(os.path.join(mroot, "bin", "only.sh"), "w") as fh:
+                fh.write("z\n")
+            with open(os.path.join(mroot, "tools", "upstream.toml"), "w") as fh:
+                fh.write('repo_only = ["bin/only.sh"]\n[[pair]]\nrepo = "bin/a.py"\nupstream = "bin/a.py"\n')
+            rc, out = run_map()
+            check("map: an existing non-tracked entry gets the other wording",
+                  rc == 1 and "bin/only.sh  STALE" in out and "not a .py or SKILL.md" in out
+                  and "not in the repo" not in out)
+            with open(os.path.join(mroot, "tools", "upstream.toml"), "w") as fh:
+                fh.write('repo_only = ["bin/a.py"]\n[[pair]]\nrepo = "bin/a.py"\nupstream = "bin/a.py"\n')
+            rc, out = run_map()
+            check("map: a path in a pair and repo_only is a DUPLICATE, rc 1",
+                  rc == 1 and "bin/a.py  DUPLICATE" in out)
+            with open(os.path.join(mroot, "tools", "upstream.toml"), "w") as fh:
+                fh.write('repo_only = ["bin/a.py", "bin/a.py"]\n')
+            rc, out = run_map()
+            check("map: a path twice in repo_only is a DUPLICATE", rc == 1 and "bin/a.py  DUPLICATE" in out)
+            with open(os.path.join(mroot, "tools", "upstream.toml"), "w") as fh:
+                fh.write('repo_only = ["bin/only.py", "bin/a.py"]\n')
+            with open(os.path.join(mroot, "bin", "only.py"), "w") as fh:
+                fh.write("x\n")
+            os.remove(os.path.join(mroot, "bin", "only.sh"))
+            rc, out = run_map()
+            check("map: repo_only-only clean map exits 0", rc == 0)
+            # check reports a stale entry too (needs state; seed an empty one).
+            with open(os.path.join(mroot, "tools", "upstream.toml"), "w") as fh:
+                fh.write('repo_only = ["bin/only.py", "bin/a.py", "bin/gone.py"]\n')
+            save_state({"upstream": up, "files": {}})
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                rc = main(["check", "--json"])
+            try:
+                js = json.loads(buf.getvalue())
+            except ValueError:
+                js = {}
+            check("check: a stale entry exits 1 and lands under map_problems",
+                  rc == 1 and any("bin/gone.py  STALE" in x for x in js.get("map_problems", []))
+                  and js.get("unmapped") == [])
         finally:
             ROOT = saved_root3
             if saved_env3 is None:
