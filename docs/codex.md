@@ -23,8 +23,7 @@ which side it is on:
 | boot load | `@import` in CLAUDE.md | the SessionStart hook |
 | instruction files | CLAUDE.md | AGENTS.md |
 
-**Shared store (opt-in, experimental).** Not yet proven in daily use; the default is two
-separate stores. A scope with `shared_store = true` has one project store for both
+**Shared store (opt-in).** The default is two separate stores. A scope with `shared_store = true` has one project store for both
 agents, at `~/.local/share/session-notes/stores/<encoded root>` (`paths.shared_stores_dir`), so a
 fact either agent saves is meant to reach the other's next session. The Codex side needs nothing else: the
 SessionStart hook, `codex_save.py` and `boot_budget.py --agent codex` all read the resolved store.
@@ -36,7 +35,7 @@ Claude side needs `autoMemoryDirectory` in the scope's `.claude/settings.local.j
 RESUME.md, memory files) can be ONE store for both agents too, at
 `~/.local/share/session-notes/stores/<encoded home>`, in every folder (isolated scopes included;
 an isolated scope still never shares its SCOPE store). `harness:` labels stay optional. It is
-opt-in and experimental: `install.sh` asks one `[y/N]` (default no) after a preview
+opt-in: `install.sh` asks one `[y/N]` (default no) after a preview
 (`shared_store.py global-plan`, then `enable-global`, which copies, verifies and leaves the old
 stores untouched). Codex loads it through a SECOND SessionStart handler, `codex_global_start`,
 registered with `additionalContextLimit = 30000` tokens (`codex_hooks.GLOBAL_CONTEXT_TOKENS`), so
