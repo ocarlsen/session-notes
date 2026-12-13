@@ -21,6 +21,7 @@ Upstream commit ids and messages are never written into this repo.
 
     upstream_drift.py seed --upstream ~/.claude --at <rev> [--force]   start every watermark at <rev>
     upstream_drift.py check [--json]                         list pending upstream commits
+    upstream_drift.py map                                    every file mapped, no stale entry (no upstream needed)
     upstream_drift.py mark FILE ported|local-only [--through REV] [--note TEXT] [--reset]
 
 --reset is for an upstream whose history was rewritten (rebase, force-push): the old
@@ -29,7 +30,10 @@ seed refuses to overwrite existing decisions without --force.
     upstream_drift.py --selftest
 
 check exits 0 when nothing is pending and every repo file is mapped, 1 otherwise, and 2
-on a setup error (no state, missing upstream). It never runs in CI, which has no upstream.
+on a setup error (no state, missing upstream). check never runs in CI, which has no upstream.
+map is the half of check that needs no upstream and no state: it fails on a file under bin/,
+hooks/ or skills/ that is not in tools/upstream.toml, and on a map entry whose file is gone.
+It runs in `make test`, so CI catches a new unmapped file.
 """
 import argparse
 import json
@@ -187,6 +191,31 @@ def unmapped(pairs, repo_only, root=None):
     return [f for f in tracked_files(root) if f not in known]
 
 
+def unmapped_line(f):
+    return "%s  UNMAPPED: add it to tools/upstream.toml as a pair or repo_only" % f
+
+
+def stale_entries(pairs, repo_only, root=None):
+    """Repo paths listed in the map that no longer exist as tracked files."""
+    have = set(tracked_files(root))
+    return sorted((set(pairs) | repo_only) - have)
+
+
+def cmd_map(args):
+    """The half of check that needs no upstream: every file mapped, no stale entry."""
+    pairs, only = load_map()
+    loose = unmapped(pairs, only)
+    stale = stale_entries(pairs, only)
+    for f in loose:
+        print(unmapped_line(f))
+    for f in stale:
+        print("%s  STALE: listed in tools/upstream.toml but not in the repo" % f)
+    if loose or stale:
+        return 1
+    print("upstream_drift: every file is mapped")
+    return 0
+
+
 def cmd_seed(args):
     if os.path.exists(state_path()) and not args.force:
         raise SetupError("%s exists; seeding would replace every decision in it. Use --force to do that."
@@ -229,7 +258,7 @@ def cmd_check(args):
             for s, d, m, r in rows:
                 print("    %s %s %s  [port of %s]" % (s[:9], d, m, r))
         for f in loose:
-            print("%s  UNMAPPED: add it to tools/upstream.toml as a pair or repo_only" % f)
+            print(unmapped_line(f))
         if closed:
             print("\nAuto-closed commits came from this repo; check none carries an extra "
                   "upstream-only change, then mark the file.")
@@ -395,6 +424,44 @@ def selftest():
             else:
                 os.environ["SESSION_NOTES_UPSTREAM_STATE"] = saved_env
 
+        # map: needs no upstream and no state file.
+        mroot = os.path.join(d, "maprepo")
+        os.makedirs(os.path.join(mroot, "bin"))
+        os.makedirs(os.path.join(mroot, "tools"))
+        for f in ("a.py", "only.py"):
+            with open(os.path.join(mroot, "bin", f), "w") as fh:
+                fh.write("x\n")
+        with open(os.path.join(mroot, "tools", "upstream.toml"), "w") as fh:
+            fh.write('repo_only = ["bin/only.py"]\n[[pair]]\nrepo = "bin/a.py"\nupstream = "bin/a.py"\n')
+        saved_root3, saved_env3 = ROOT, os.environ.get("SESSION_NOTES_UPSTREAM_STATE")
+        ROOT = mroot
+        os.environ["SESSION_NOTES_UPSTREAM_STATE"] = os.path.join(d, "nostate", "state.json")
+        try:
+            import contextlib
+            import io
+
+            def run_map():
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                    rc = main(["map"])
+                return rc, buf.getvalue()
+            rc, out = run_map()
+            check("map: clean repo exits 0 with no state file", rc == 0 and "every file is mapped" in out)
+            with open(os.path.join(mroot, "bin", "new.py"), "w") as fh:
+                fh.write("y\n")
+            rc, out = run_map()
+            check("map: a new unmapped file exits 1", rc == 1 and "bin/new.py  UNMAPPED" in out)
+            os.remove(os.path.join(mroot, "bin", "new.py"))
+            os.remove(os.path.join(mroot, "bin", "only.py"))
+            rc, out = run_map()
+            check("map: a stale entry exits 1", rc == 1 and "bin/only.py  STALE" in out)
+        finally:
+            ROOT = saved_root3
+            if saved_env3 is None:
+                os.environ.pop("SESSION_NOTES_UPSTREAM_STATE", None)
+            else:
+                os.environ["SESSION_NOTES_UPSTREAM_STATE"] = saved_env3
+
         sp = os.path.join(d, "cfg", "state.json")
         save_state(state, sp)
         check("state saved private (0600)", oct(os.stat(sp).st_mode & 0o777) == "0o600")
@@ -555,6 +622,7 @@ def main(argv=None):
     s.add_argument("--upstream", required=True)
     s.add_argument("--at", required=True)
     s.add_argument("--force", action="store_true", help="replace an existing state file")
+    sub.add_parser("map", help="check every bin/, hooks/, skills/ file is mapped; needs no upstream")
     c = sub.add_parser("check", help="list pending upstream commits")
     c.add_argument("--json", action="store_true")
     m = sub.add_parser("mark", help="record a decision for one file")
@@ -571,6 +639,8 @@ def main(argv=None):
             return cmd_seed(args)
         if args.cmd == "mark":
             return cmd_mark(args)
+        if args.cmd == "map":
+            return cmd_map(args)
         return cmd_check(argparse.Namespace(json=getattr(args, "json", False)))
     except SetupError as exc:
         print("upstream_drift: %s" % exc, file=sys.stderr)

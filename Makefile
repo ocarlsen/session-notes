@@ -6,6 +6,7 @@ check: test leak stage-guard
 test:
 	sh tests/run_selftests.sh
 	python3 tests/test_git_env.py
+	python3 tools/upstream_drift.py map
 
 leak:
 	python3 tests/leak_scan.py
@@ -16,6 +17,7 @@ stage-guard:
 	python3 tests/test_stage_guard.py
 
 # Upstream changes not yet ported or marked local-only (maintainers with an upstream config).
+# The file-mapping half of this (`map`) needs no upstream and already runs in `test`.
 drift:
 	python3 tools/upstream_drift.py check
 

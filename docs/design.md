@@ -48,4 +48,4 @@ If you extract your own copy from a Claude Code config you keep in git, as this 
 maps each file here to its upstream path; a private watermark per file (outside the repo)
 records the last upstream commit you decided about. `make drift` lists every upstream commit
 since, and each one ends as `mark FILE ported` or `mark FILE local-only`. A new file
-that is in neither the map nor `repo_only` fails the check, so it is a decision too.
+that is in neither the map nor `repo_only` fails the check, so it is a decision too. That half is `upstream_drift.py map`, which needs no upstream and runs in `make test`, so CI catches it (it also flags a map entry whose file is gone).
