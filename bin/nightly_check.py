@@ -40,6 +40,7 @@ BIN = os.path.dirname(os.path.realpath(__file__))
 if BIN not in sys.path:
     sys.path.insert(0, BIN)
 
+import boot_budget  # noqa: E402
 import notes_config  # noqa: E402
 
 EXIT_FINDINGS = 3
@@ -78,9 +79,9 @@ def checks_for(kind):
             ("boot_budget", [py, os.path.join(BIN, "boot_budget.py"), "check"])]
 
 
-# boot_budget's finding lines (SHARED STORE / GLOBAL STORE are the shared-memory ones)
-# (HOOK is hook_registration's: an expected hook the agent's config does not register)
-FINDING_PREFIXES = ("FILE ", "SCOPE ", "BLIND ", "SHARED STORE ", "GLOBAL STORE", "HOOK ")
+# boot_budget's finding lines (its own tuple is the one source), plus HOOK, which is
+# hook_registration's: an expected hook the agent's config does not register.
+FINDING_PREFIXES = tuple(boot_budget.FINDING_PREFIXES) + ("HOOK ",)
 
 
 def count_findings(name, text):
@@ -164,6 +165,7 @@ def _run_checks(env, run, out, checks, models_opener=None):
         return 1
     worst = 0
     for kind in kinds:
+        shown_notes = set()  # a scope's note is printed once per agent, whichever check printed it
         for name, argv in checks_for(kind):
             try:
                 r = run(argv, env=dict(env, SESSION_NOTES_AGENT=kind),
@@ -185,6 +187,15 @@ def _run_checks(env, run, out, checks, models_opener=None):
                 if warns:
                     row["warnings"] = warns
                     out.write("== %s: %s (warnings) ==\n%s\n" % (kind, name, "\n".join(warns)))
+                # A `NOTE ` line (macOS privacy blocked a read, so a scope was not checked) is
+                # recorded and shown once per agent, never counted as a finding.
+                notes = [ln for ln in text.splitlines() if ln.startswith("NOTE ")]
+                if notes:
+                    row["notes"] = notes
+                    fresh = [ln for ln in notes if ln not in shown_notes]
+                    shown_notes.update(notes)
+                    if fresh:
+                        out.write("== %s: %s (note) ==\n%s\n" % (kind, name, "\n".join(fresh)))
                 checks.append(row)
                 continue
             # boot_budget check exits 1 on a finding (each a FILE/SCOPE/BLIND/SHARED STORE/GLOBAL STORE line); the
@@ -196,9 +207,17 @@ def _run_checks(env, run, out, checks, models_opener=None):
             else:
                 crashed = r.returncode != EXIT_FINDINGS
             crashed = crashed or "Traceback" in text
-            checks.append({"agent": kind, "check": name,
-                           "status": "crashed" if crashed else "findings",
-                           "findings": 0 if crashed else count_findings(name, text)})
+            row = {"agent": kind, "check": name,
+                   "status": "crashed" if crashed else "findings",
+                   "findings": 0 if crashed else count_findings(name, text)}
+            if not crashed:
+                # Its NOTE lines sit inside the dump below; record them and count them as shown,
+                # so another check's identical note is not printed a second time.
+                notes = [ln for ln in text.splitlines() if ln.startswith("NOTE ")]
+                if notes:
+                    row["notes"] = notes
+                    shown_notes.update(notes)
+            checks.append(row)
             out.write("== %s: %s (%s) ==\n%s\n" % (
                 kind, name, "CRASHED rc=%d" % r.returncode if crashed else "findings",
                 text.rstrip()))
@@ -447,6 +466,45 @@ def selftest():
         buf = _Buf()
         check("a boot_budget BLIND line is a finding, not a crash",
               run_all(env, run, buf) == 3 and "(findings)" in buf.text)
+
+        # every finding line boot_budget can print is a finding, never a crash (exit 1)
+        for fl in ("RESUME NOT LOADED x: never loaded", "MEMORY NOT LOADED x: not imported",
+                   "NATIVE CUT ~/m.md: 3 of 9 lines load", "DOUBLE LOAD ~/m.md: may double-load",
+                   "OLD STORE NAME x: old-name store", "CODEX HOOKS: handler limit too low"):
+            run, _ = fake({("claude", "boot_budget.py"): R(1, fl + "\n")})
+            nbuf, nchecks = _Buf(), []
+            nrc = _run_checks(env, run, nbuf, nchecks)
+            nrow = [c for c in nchecks if c["agent"] == "claude" and c["check"] == "boot_budget"][0]
+            check("boot_budget %r is a scored finding (rc 3), not a crash" % fl.split(":")[0],
+                  nrc == EXIT_FINDINGS and nrow["status"] == "findings" and nrow["findings"] == 1)
+
+        # a NOTE line at exit 0 (macOS privacy blocked a read): shown under "(note)", recorded on
+        # the row, never a finding; the same note from both checks of one agent is shown once
+        nl = "NOTE ~/Documents/Ledger: not checked: macOS privacy protection blocks /usr/bin/python3 from reading ~/Documents (2 files)."
+        run, _ = fake({("claude", "boot_budget.py"): R(0, nl + "\n"),
+                       ("claude", "memory_hygiene_canary.py"): R(0, nl + "\n")})
+        nbuf, nchecks = _Buf(), []
+        nrc = _run_checks(env, run, nbuf, nchecks)
+        nrows = [c for c in nchecks if c["agent"] == "claude"]
+        check("a NOTE at exit 0: rc 0, rows stay clean with findings 0 and the line under notes",
+              nrc == 0 and all(c["status"] == "clean" and c["findings"] == 0 and c["notes"] == [nl]
+                               for c in nrows) and len(nrows) == 2)
+        check("... shown once under '(note)' although both checks printed it",
+              nbuf.text.count(nl) == 1 and "== claude: memory_hygiene_canary (note) ==" in nbuf.text
+              and "(findings)" not in nbuf.text)
+        # a NOTE inside a findings dump counts as shown: the other check's identical note is not repeated
+        run, _ = fake({("claude", "memory_hygiene_canary.py"): R(3, "## Store: x\n- a finding\n" + nl + "\n"),
+                       ("claude", "boot_budget.py"): R(0, nl + "\n")})
+        nbuf2, nchecks2 = _Buf(), []
+        nrc2 = _run_checks(env, run, nbuf2, nchecks2)
+        crow = [c for c in nchecks2 if c["agent"] == "claude" and c["check"] == "memory_hygiene_canary"][0]
+        check("canary rc 3 with a finding + NOTE, boot_budget rc 0 with the same NOTE: rc 3, canary row has notes, "
+              "the NOTE appears once (in the dump), no '(note)' section",
+              nrc2 == EXIT_FINDINGS and crow["notes"] == [nl] and crow["findings"] == 1
+              and nbuf2.text.count(nl) == 1 and "(note)" not in nbuf2.text)
+        npath = os.path.join(d, "note-status.json")
+        write_status(npath, 0, nchecks, nbuf.text, datetime.now(timezone.utc))
+        check("status stays silent for a clean run that only has notes", status_line(npath) == "")
 
         # a WARN line at exit 0 is recorded and shown, never a finding or a crash
         wl = "WARN ~/x/RESUME.md: 900 of 1,000 chars of the room the SessionStart pack leaves it"

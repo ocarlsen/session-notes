@@ -198,6 +198,13 @@ def reload_config():
     blind_reset()
 
 
+# Every line a `check` mode prints as a finding starts with one of these; nightly_check imports the
+# tuple (plus its own "HOOK ") to tell a finding from a crash. "WARN " and "NOTE " lines are NOT
+# findings. A new finding line needs its prefix here (the selftest guard checks the known ones).
+FINDING_PREFIXES = ("FILE ", "SCOPE ", "BLIND ", "SHARED STORE ", "GLOBAL STORE", "RESUME NOT LOADED ",
+                    "MEMORY NOT LOADED ", "NATIVE CUT ", "DOUBLE LOAD ", "OLD STORE NAME ", "CODEX HOOKS")
+
+
 # --- Blind reads: present but unreadable is loud, never a silent skip ------------------
 # Under macOS launchd the privacy layer (TCC) lets stat succeed on a file under
 # ~/Documents while open() raises PermissionError. A read that fails that way (or a
@@ -209,10 +216,43 @@ _ABSENT = (FileNotFoundError, NotADirectoryError)
 # A path the OS cannot even look up (an over-long or malformed "@token") names nothing.
 _NOT_A_PATH = (errno.ENAMETOOLONG, errno.EINVAL)
 _BLIND = {}
+_PRIVACY = set()  # the _BLIND keys whose read was blocked by macOS privacy protection (below)
+
+# macOS privacy protection (TCC) blocks a process without Full Disk Access from reading files
+# under these folders: stat works, open() raises EPERM ("Operation not permitted"). That is not a
+# memory problem and no memory edit fixes it, so it is reported as one NOTE per scope instead of a
+# finding. EACCES (a chmod problem), EPERM anywhere else, a malformed file and any other platform
+# stay ordinary BLIND findings. PLATFORM and HOME are module-level so selftests can patch them.
+PLATFORM = sys.platform
+PRIVACY_FOLDERS = ("Documents", "Desktop", "Downloads")
+
+
+def privacy_folder(path, exc=None):
+    """The protected folder ("~/Documents") `path` lies under when a read of it failing with `exc`
+    is a macOS privacy block, else None. Needs darwin, an OSError with errno EPERM (when `exc` is
+    given), and a path under $HOME/Documents, Desktop or Downloads. Looks at the spelling only;
+    nothing is read."""
+    if PLATFORM != "darwin":
+        return None
+    if exc is not None and not (isinstance(exc, OSError) and exc.errno == errno.EPERM):
+        return None
+    ap = os.path.normpath(os.path.abspath(_tilde(str(path))))
+    home = os.path.normpath(os.path.abspath(HOME))
+    for name in PRIVACY_FOLDERS:
+        base = os.path.join(home, name)
+        if ap == base or ap.startswith(base + os.sep):
+            return "~/" + name
+    return None
+
+
+def privacy_blocked(path, exc):
+    """True when this failed read is a macOS privacy (TCC) block. The one classifier."""
+    return privacy_folder(path, exc) is not None
 
 
 def blind_reset():
     _BLIND.clear()
+    _PRIVACY.clear()
 
 
 def blind_reads():
@@ -227,7 +267,17 @@ def record_blind(path, exc, scope):
         reason = "%s: %s" % (type(exc).__name__, exc.strerror)
     else:
         reason = "%s: %s" % (type(exc).__name__, exc)
-    _BLIND.setdefault((str(path), blind_scope(scope)), reason)
+    key = (str(path), blind_scope(scope))
+    if key not in _BLIND and privacy_blocked(path, exc):
+        _PRIVACY.add(key)
+    _BLIND.setdefault(key, reason)
+
+
+def privacy_blind_scope(scope):
+    """True when a read for `scope` was blocked by macOS privacy protection: every verdict that
+    comes from reading that scope's files is withheld (the check cannot see them)."""
+    label = blind_scope(scope)
+    return any(sc == label for _, sc in _PRIVACY)
 
 
 def blind_scope(scope):
@@ -258,10 +308,39 @@ def read_text_or_blind(path, scope):
 
 
 def blind_lines():
-    """The `check` report lines for every recorded blind read."""
+    """The `check` report lines for every recorded blind read that is NOT a macOS privacy block
+    (those are privacy_note_lines')."""
     return ["BLIND %s: cannot read (%s); the check is blind for scope %s"
             % (_display(p), r, _display(sc) if os.path.isabs(sc) else sc)
-            for p, sc, r in blind_reads()]
+            for (p, sc), r in _BLIND.items() if (p, sc) not in _PRIVACY]
+
+
+def privacy_blind_reads():
+    """[(path, scope, reason)] for the recorded reads macOS privacy protection blocked."""
+    return [(p, sc, r) for (p, sc), r in _BLIND.items() if (p, sc) in _PRIVACY]
+
+
+def privacy_note_lines():
+    """ONE `NOTE ` line per scope with privacy-blocked reads. A note never changes an exit code:
+    the scope is simply not checked until the interpreter may read the folder."""
+    by_scope = {}
+    for p, sc, _r in privacy_blind_reads():
+        by_scope.setdefault(sc, []).append(p)
+    out = []
+    for sc, paths in by_scope.items():
+        folders = []
+        for p in paths:
+            f = privacy_folder(p)
+            if f and f not in folders:
+                folders.append(f)
+        where = ", ".join(folders)
+        label = _display(sc) if os.path.isabs(sc) else sc
+        what = "the scope" if os.path.isabs(sc) and privacy_folder(sc) else "these files"
+        out.append("NOTE %s: not checked: macOS privacy protection blocks %s from reading %s (%d file%s). "
+                   "To check it, give that interpreter Full Disk Access (System Settings > Privacy & Security), "
+                   "or move %s out of %s."
+                   % (label, sys.executable, where, len(paths), "" if len(paths) == 1 else "s", what, where))
+    return out
 
 
 def _budget_setting(key):
@@ -738,6 +817,9 @@ def shared_store_findings():
             continue
         p = os.path.join(_tilde(s["root"]), ".claude", "settings.local.json")
         data = _read_settings(p, s["root"])
+        boot = [os.path.realpath(f) for f in boot_files_for_scope(s["root"])]
+        if privacy_blind_scope(s["root"]):
+            continue  # settings or CLAUDE.md could not be read (macOS privacy): no verdict from them
         val = data.get("autoMemoryDirectory") if data else None
         want = os.path.realpath(s["store"])
         if not isinstance(val, str) or os.path.realpath(os.path.expanduser(val)) != want:
@@ -748,7 +830,6 @@ def shared_store_findings():
         # an old per-harness store, or Claude boots stale files while /reflect writes the new one.
         import shared_store
         shared_resume = os.path.join(s["store"], "RESUME.md")
-        boot = [os.path.realpath(f) for f in boot_files_for_scope(s["root"])]
         if os.path.isfile(shared_resume) and os.path.realpath(shared_resume) not in boot:
             out.append(f"SHARED STORE {s['name']}: Claude's boot set does not import {_display(shared_resume)}. "
                        f"Add `@{_display(shared_resume)}` to the scope's CLAUDE.md "
@@ -779,6 +860,8 @@ def scope_resume_findings():
         if not text or not text.strip():
             continue
         boot = {os.path.realpath(f) for f in boot_files_for_scope(s["root"])}
+        if privacy_blind_scope(s["root"]):
+            continue  # the scope's CLAUDE.md could not be read, so its @imports are unknown
         if os.path.realpath(resume) in boot:
             continue
         out.append(f"RESUME NOT LOADED {s['name']}: {_display(resume)} is never loaded (native auto memory reads "
@@ -794,6 +877,8 @@ def native_cut_findings():
     out = []
     seen = set()
     for rep in all_scope_reports():
+        if privacy_blind_scope(rep["root"]):
+            continue  # its CLAUDE.md @imports are unseen, so "loaded natively" cannot be told
         for e in rep["entries"]:
             if not e.get("native"):
                 continue
@@ -851,6 +936,8 @@ def scope_memory_unreached_findings():
             continue
         if os.path.realpath(mem) in {os.path.realpath(f) for f in boot_files_for_scope(s["root"])}:
             continue
+        if privacy_blind_scope(s["root"]):
+            continue  # the scope's CLAUDE.md could not be read, so its @imports are unknown
         native = native_memory_path(s["root"])
         if os.path.realpath(native) == os.path.realpath(mem):
             continue
@@ -895,8 +982,11 @@ def global_store_findings():
     store = cfg["paths"]["global_store"]
     boot = [os.path.realpath(f) for f in boot_files_for_scope("~")]
     claude_md = os.path.join(_config_dir(), "CLAUDE.md")
+    boot_unseen = privacy_blind_scope("~") or privacy_blind_scope("global")  # macOS privacy hid an import
     for name in ("MEMORY.md", "RESUME.md"):
         f = os.path.join(store, name)
+        if boot_unseen:
+            break
         if os.path.isfile(f) and os.path.realpath(f) not in boot:
             out.append(f"GLOBAL STORE: Claude's boot set does not import {_display(f)}. "
                        f"Run: rules_block.py global-import --file {_display(claude_md)}")
@@ -1424,9 +1514,9 @@ def codex_check_mode():
     violations.extend(global_common_findings())
     violations.extend(registered_limit_findings())
     violations.extend(blind_lines())
-    warnings = codex_warnings(reports)
+    warnings = codex_warnings(reports) + privacy_note_lines()
     for w in warnings:
-        print(w)  # a warning alone never changes the exit code
+        print(w)  # a warning or note alone never changes the exit code
     if not violations:
         return 0  # silent when clean
     for v in violations:
@@ -1493,6 +1583,8 @@ def check_mode():
     violations.extend(scope_memory_unreached_findings())
     violations.extend(global_store_findings())
     violations.extend(blind_lines())
+    for n in privacy_note_lines():
+        print(n)  # a note alone never changes the exit code
     if not violations:
         return 0  # silent when clean
     for v in violations:
@@ -2891,6 +2983,139 @@ def selftest():
             check(scopes and len(scopes) == len(set(blind_reads())) and "~" not in scopes
                   and len([1 for pth, _, _ in blind_reads()]) == len({pth for pth, _, _ in blind_reads()}),
                   "blind: the global scope given as ~ records each unreadable file once")
+
+            # --- macOS privacy (TCC): EPERM under ~/Documents|Desktop|Downloads is a NOTE, not a finding ---
+            global PLATFORM
+            orig_platform = PLATFORM
+            try:
+                PLATFORM = "darwin"
+                h = str(tmp_home)
+                eperm, eacces = PermissionError(1, "Operation not permitted"), PermissionError(13, "Permission denied")
+
+                @contextlib.contextmanager
+                def deny_errno(err, *suffixes):
+                    """open() raises PermissionError(err, ...) for paths ending in a suffix."""
+                    real_open = builtins.open
+
+                    def fake_open(f, *a, **k):
+                        if str(f).endswith(suffixes):
+                            raise PermissionError(err, os.strerror(err))
+                        return real_open(f, *a, **k)
+                    builtins.open = fake_open
+                    try:
+                        yield
+                    finally:
+                        builtins.open = real_open
+                truth = [
+                    ("darwin EPERM ~/Documents", "darwin", eperm, h + "/Documents/Ledger/CLAUDE.md", True),
+                    ("darwin EPERM ~/Desktop", "darwin", eperm, h + "/Desktop/x/CLAUDE.md", True),
+                    ("darwin EPERM ~/Downloads", "darwin", eperm, h + "/Downloads/x/CLAUDE.md", True),
+                    ("tilde spelling", "darwin", eperm, "~/Documents/Ledger/CLAUDE.md", True),
+                    ("EACCES under ~/Documents", "darwin", eacces, h + "/Documents/Ledger/CLAUDE.md", False),
+                    ("EPERM under ~/Projects", "darwin", eperm, h + "/Projects/Widget/CLAUDE.md", False),
+                    ("linux EPERM ~/Documents", "linux", eperm, h + "/Documents/Ledger/CLAUDE.md", False),
+                    ("a lookalike folder ~/Documents2", "darwin", eperm, h + "/Documents2/x/CLAUDE.md", False),
+                    ("a non-OSError", "darwin", ValueError("x"), h + "/Documents/x", False),
+                ]
+                for label, plat, exc, path, want in truth:
+                    PLATFORM = plat
+                    check(privacy_blocked(path, exc) is want, "privacy classifier: %s -> %s" % (label, want))
+                PLATFORM = "darwin"
+
+                fin_root = tmp_home / "Documents" / "Ledger"
+                fin_store = tmp_home / ".claude" / "projects" / scope_slug(str(fin_root)) / "memory"
+                _write(fin_root / "CLAUDE.md", f"# fin\n@{fin_store / 'MEMORY.md'}\n@{fin_store / 'RESUME.md'}\n")
+                _write(fin_store / "MEMORY.md", "m" * 20)
+                _write(fin_store / "RESUME.md", "r" * 20)
+                _write(fin_root / ".claude" / "settings.local.json", "{}")
+                _write(cfg_file, (
+                    "[paths]\n"
+                    f'claude_home = "{tmp_home / ".claude"}"\n'
+                    f'global_store = "{global_store_dir}"\n'
+                    "[budgets]\n"
+                    "global_index_bytes = 100\nscope_index_bytes = 100\nresume_bytes = 100\nclaude_md_bytes = 1000\n"
+                    "[[scopes]]\n"
+                    'name = "ledger"\n'
+                    f'root = "{fin_root}"\n'))
+                reload_config()
+                rc, text = run_check()
+                check(rc == 0 and text == "", "privacy fixture: readable, imported RESUME -> silent, exit 0")
+                # RESUME not imported, readable: the ordinary finding (positive control for the withholding)
+                _write(fin_root / "CLAUDE.md", f"# fin\n@{fin_store / 'MEMORY.md'}\n")
+                reload_config()
+                rc, text = run_check()
+                check(rc == 1 and "RESUME NOT LOADED ledger" in text,
+                      "privacy control: a readable CLAUDE.md that omits RESUME.md -> RESUME NOT LOADED")
+                # unreadable by EPERM under the fake ~/Documents: one NOTE, nothing else, exit 0
+                with deny_errno(1, "Ledger/CLAUDE.md", "Ledger/.claude/settings.local.json"):
+                    reload_config()
+                    rc, text = run_check()
+                    nlines = text.splitlines()
+                check(rc == 0 and len(nlines) == 1 and nlines[0].startswith("NOTE ")
+                      and "Ledger" in nlines[0] and "~/Documents" in nlines[0] and sys.executable in nlines[0]
+                      and "Full Disk Access" in nlines[0] and "move the scope out of ~/Documents" in nlines[0]
+                      and "(2 files)" in nlines[0] and "\u2014" not in nlines[0],
+                      "privacy: EPERM under ~/Documents -> exit 0, ONE NOTE line naming scope, folder, interpreter and both fixes")
+                check("BLIND" not in text and "NOT LOADED" not in text,
+                      "privacy: no BLIND line and no false RESUME NOT LOADED / MEMORY NOT LOADED")
+                with deny_errno(1, "Ledger/CLAUDE.md", "Ledger/.claude/settings.local.json"):
+                    reload_config()
+                    check_mode_buf = io.StringIO()
+                    with contextlib.redirect_stdout(check_mode_buf):
+                        rc_cm = check_mode()
+                    check(blind_lines() == [] and len(privacy_blind_reads()) == 2 and len(blind_reads()) == 2,
+                          "privacy: the reads stay recorded (the canary withholds verdicts) but blind_lines() skips them")
+                # EACCES control: the same files, same folder -> ordinary BLIND findings, exit 1, no NOTE
+                with deny_errno(13, "Ledger/CLAUDE.md"):
+                    reload_config()
+                    rc, text = run_check()
+                check(rc == 1 and any(ln.startswith("BLIND ") and "Permission denied" in ln for ln in text.splitlines())
+                      and "NOTE " not in text,
+                      "privacy control: EACCES under ~/Documents stays a BLIND finding, exit 1")
+                # NATIVE CUT must not fire from an unseen @import (a 262-line MEMORY.md is over the native cap)
+                _write(cfg_file, open(cfg_file).read().replace("scope_index_bytes = 100", "scope_index_bytes = 100000"))
+                _write(fin_store / "MEMORY.md", "".join("- [n%d](n.md) - x\n" % i for i in range(262)))
+                _write(fin_root / "CLAUDE.md", "# fin\n")  # does NOT import MEMORY.md
+                reload_config()
+                rc, text = run_check()
+                check(rc == 1 and "NATIVE CUT " in text,
+                      "privacy control: readable CLAUDE.md without the import + 262-line MEMORY.md -> NATIVE CUT")
+                _write(fin_root / "CLAUDE.md", f"# fin\n@{fin_store / 'MEMORY.md'}\n@{fin_store / 'RESUME.md'}\n")
+                reload_config()
+                rc, text = run_check()
+                check(rc == 0 and text == "", "privacy fixture: the import makes the 262-line MEMORY.md load whole, silent")
+                with deny_errno(1, "Ledger/CLAUDE.md", "Ledger/.claude/settings.local.json"):
+                    reload_config()
+                    rc, text = run_check()
+                check(rc == 0 and [ln.split()[0] for ln in text.splitlines()] == ["NOTE"],
+                      "privacy: unseen @import of a 262-line MEMORY.md -> no false NATIVE CUT; rc 0, only the NOTE")
+                # the note says "move the scope" only when the scope root is under the protected folder
+                blind_reset()
+                record_blind(h + "/Documents/notes.md", eperm, h + "/Projects/X")
+                check("move these files out of ~/Documents" in privacy_note_lines()[0],
+                      "privacy: scope outside the protected folder, file inside -> 'move these files'")
+                blind_reset()
+                record_blind(h + "/Documents/Ledger/CLAUDE.md", eperm, h + "/Documents/Ledger")
+                check("move the scope out of ~/Documents" in privacy_note_lines()[0],
+                      "privacy: scope root inside the protected folder -> 'move the scope'")
+                blind_reset()
+                # every finding line the fixtures produce starts with a FINDING_PREFIXES entry
+                _write(fin_root / "CLAUDE.md", "# fin\n")  # unimported again: RESUME NOT LOADED and NATIVE CUT fire
+                reload_config()
+                lines = []
+                for fn in (scope_resume_findings, native_cut_findings, scope_memory_unreached_findings,
+                           double_load_findings, shared_store_findings, unmigrated_findings, late_write_findings,
+                           old_store_path_findings, old_name_claude_store_findings, global_store_findings,
+                           unlisted_claude_md_findings, blind_lines):
+                    lines.extend(fn())
+                lines.extend(run_check()[1].splitlines())
+                check(any(ln.startswith("RESUME NOT LOADED ") for ln in lines)
+                      and all(ln.startswith(FINDING_PREFIXES) for ln in lines),
+                      "FINDING_PREFIXES covers every finding line the fixtures produce (guard for new finding kinds)")
+                check(all(not ln.startswith(FINDING_PREFIXES) for ln in ("WARN x", "NOTE x")),
+                      "FINDING_PREFIXES: WARN and NOTE lines are not findings")
+            finally:
+                PLATFORM = orig_platform
 
         # --- Regression guard: WARN_AT must stay reachable below TOTAL_LIMIT ---
         check(orig_warn < orig_total, "WARN_AT stays strictly below TOTAL_LIMIT in the real config")
