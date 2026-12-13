@@ -134,7 +134,7 @@ fixed line (never the message) into its empty input box. Codex panes started wit
 | Live context | `bin/live.py` | One machine-wide rolling file of what just happened across scopes, loaded at session start. See the `live` section below. |
 | Senses | `hooks/time_sense.py` | Stamps the first prompt, and any prompt after a long gap, with the current time; after a long idle it tells the model its context may be stale. |
 | Checkout guard | `hooks/checkout_guard.py` | A PreToolUse guard that keeps edits out of a repo's main checkout, blocks raw `gh pr merge`, and stops destructive git on a dirty tree. See the `checkout_guard` section below. |
-| Shared store | `bin/shared_store.py`, `bin/resume_guard.py`, `hooks/resume_size_guard.py` | One memory store per scope for both agents, opt-in per scope and experimental, plus the write-time RESUME size guard. See the `shared store` section below. |
+| Shared store | `bin/shared_store.py`, `bin/resume_guard.py`, `hooks/resume_size_guard.py` | One memory store per scope for both agents, opt-in per scope, plus the write-time RESUME size guard. See the `shared store` section below. |
 | Models check | `bin/models_check.py` | Checks the exact model ids in `[models]` (Claude Code ids that start with `claude-`, and every Codex id) against Anthropic's and OpenAI's model lists, using only `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` from the environment (listing is free; no key means skipped, never a finding). A configured id missing from the list is a finding (exit 3); a newer id in the same family (a trailing date dropped, version numbers removed, higher version; a newer snapshot date alone, or a `4o`-style token, never gives one) is an FYI; a trailing `[...]` suffix on a Claude id (`claude-opus-4-6[1m]`) is ignored for the lookup; an undated Claude id counts as present when the list has it only in dated form (`claude-opus-4-5` for a listed `claude-opus-4-5-20251101`: the id plus `-` and an 8-digit date, never a looser prefix); an unreachable vendor is a `could not check (<type or HTTP status>)` note (a redirect is never followed, so a key is never re-sent); a rejected key (HTTP 401/403) is also a nightly warning row, shown by `nightly_check.py status`. Claude Code aliases (`opus`, `fable`, ...) are skipped. Run by `nightly_check.py`. |
 | Example guard | `hooks/em_dash_guard.py` | A harmless PostToolUse hook showing the pattern: it flags em dashes in text the model just wrote and asks for a rewrite. |
 
@@ -449,7 +449,7 @@ refuses the tool call. The other names in `SHELL_TOOLS` are kept for other Codex
 
 ## Shared store: one memory per scope, for both agents
 
-Experimental: opt-in, and not yet proven in daily use. The default is two separate stores.
+Opt-in. The default is two separate stores.
 
 By default each agent keeps its own store per scope (`<claude_home>/projects/<slug>/memory` for
 Claude, `<codex_home>/session-notes/projects/<slug>` for Codex), so a fact one learns never
@@ -566,7 +566,7 @@ home, and outside the state dir, which holds no memory.
 
 ### The shared global store
 
-**Opt-in and experimental.** Nothing turns this on by default: a new install or an upgrade asks one
+**Opt-in.** Nothing turns this on by default: a new install or an upgrade asks one
 `[y/N]` (default no), and `install.sh --yes` never enables it, it prints the command (it only finishes a
 copy for a user who already turned the flag on). Turn it on with
 `python3 bin/shared_store.py enable-global`.

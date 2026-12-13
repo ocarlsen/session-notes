@@ -4,7 +4,7 @@
 
 [![A worker session turns down a yes relayed by another session, then commits on the one the user types with bcast](docs/media/session-notes.gif)](#watch-the-whole-film)
 
-The whole film, about five minutes of real Claude Code sessions in tmux, is under
+The whole film, about five minutes of real Claude Code sessions in `tmux`, is under
 [Watch the whole film](#watch-the-whole-film).
 
 Claude Code sessions can already message each other, and each project gets
@@ -21,7 +21,7 @@ left to you:
   each pane and type the answer yourself.
 
 session-notes covers the first with three memory skills, which work in any Claude
-Code session, and the second with four commands: three that run in tmux, and `wt`, which needs git (and `gh` for `wt pr` and `wt merge`). It is
+Code session, and the second with four commands: three that run in `tmux`, and `wt`, which needs `git` (and `gh` for `wt pr` and `wt merge`). It is
 plain Python 3.9+ with no dependencies.
 
 ## The memory loop
@@ -86,15 +86,15 @@ which labels each message as coming from another session. session-notes adds
 the part that comes from you.
 
 Claude Code's agent view (`claude agents`) now lets you reply to one
-background session as yourself, without tmux. It's the right tool when one
+background session as yourself, without `tmux`. It's the right tool when one
 worker needs one answer. It doesn't reach a session that still has its own
 terminal, and it sends to one session at a time. `bcast` covers that case:
 one line from you into several live sessions at once. The skills here need
-neither tmux nor agent view.
+neither `tmux` nor agent view.
 
 ## Watch the whole film
 
-About five minutes of real Claude Code sessions in tmux: a worker session turns
+About five minutes of real Claude Code sessions in `tmux`: a worker session turns
 down a yes relayed by another session, then commits on the one the user types
 with `bcast`.
 
@@ -106,7 +106,7 @@ Every command in one place. Most of them you never type: you ask the session
 ("start a child session for the parser fix", "merge #12") and it runs the
 command. Among the session commands, `bcast` is the exception, because it is how
 your own words reach a session. The skills run in any Claude Code session; the session commands need
-tmux; `wt` needs git (and `gh` for `wt pr` and `wt merge`). Full detail:
+`tmux`; `wt` needs `git` (and `gh` for `wt pr` and `wt merge`). Full detail:
 [docs/tools.md](docs/tools.md).
 
 | Command | Who runs it | What it does |
@@ -138,7 +138,7 @@ make test                                    # every self-test and hook smoke te
 The skills work in any terminal once installed: end a session with `/rnr`,
 and the next one you start in that project picks up from `RESUME.md`.
 
-The commands run inside tmux, with a Claude Code session or two open:
+The commands run inside `tmux`, with a Claude Code session or two open:
 
 ```sh
 python3 bin/session_peers.py --tree          # sessions, working or idle, by who launched whom
@@ -161,7 +161,7 @@ a terminal it makes the links and prints the edits for you to paste.
 1. **Skills.** Links every skill in `skills/` (`/reflect`, `/refresh`, `/rnr`, `/find-session`, `/review` and the rest) into `~/.claude/skills`.
 2. **Commands** (only with `--bin-dir`). Links every command (`handoff_session`, `session_peers`, `bcast`, `wt`, `session_bus`, `bus_nudge` and the rest) into that directory. It never overwrites a real file.
 3. **Hooks and settings.** Adds hooks to `~/.claude/settings.json` and two `env` entries: `SESSION_NOTES` (the skills use it to find the tools) and `CLAUDE_CODE_SUBAGENT_EFFORT=medium`, unless the effort already has a value. Four of the hooks only record or deliver: the session registry (which session launched which, working or idle), bus mail and parked specs, the live-context load, and `merge_consent`, which records your "yes" to one merge. Two **refuse actions**, and a third thing audits `wt merge`:
-   - `checkout_guard` blocks edits to tracked files in a repo's main checkout while it is on the default branch, any raw `gh pr merge`, and destructive git (`checkout -f`, `restore`, `reset --hard`, `clean -fd`) on a dirty tree. It also refuses the agent's edits to the session-notes config and to the merge-consent grant store, and running `hooks/merge_consent.py`. Under `[checkout_guard]` in `~/.config/session-notes/config.toml`, `exempt_repos` lifts the first three for a repo, and `exempt_paths` lifts only the edit refusal, for files matching its globs. Neither lifts those protections, so you have to type the `exempt_repos` line yourself.
+   - `checkout_guard` blocks edits to tracked files in a repo's main checkout while it is on the default branch, any raw `gh pr merge`, and destructive `git` (`checkout -f`, `restore`, `reset --hard`, `clean -fd`) on a dirty tree. It also refuses the agent's edits to the session-notes config and to the merge-consent grant store, and running `hooks/merge_consent.py`. Under `[checkout_guard]` in `~/.config/session-notes/config.toml`, `exempt_repos` lifts the first three for a repo, and `exempt_paths` lifts only the edit refusal, for files matching its globs. Neither lifts those protections, so you have to type the `exempt_repos` line yourself.
    - `resume_size_guard` guards the `RESUME.md` of the global store and of each configured scope. It refuses a shell command it can see writing one (a redirect, `tee`, `sed -i`, `cp`, `mv`, `rm`), whatever the size, though a path built from a variable or a write from inside another program gets past it. It also refuses an Edit or Write that takes one over its budget. While a file is over budget a write may only remove lines. The budget is `[budgets] resume_bytes` (12000 by default), with `[[budget_file]]` for a per-file number.
    - `wt merge` does not refuse a merge that has no recorded `merge_consent` grant (audit mode): it merges and writes a "merged without a recorded yes" line to the live log.
 
@@ -171,7 +171,7 @@ a terminal it makes the links and prints the edits for you to paste.
 6. **Environment file.** Copies a blank `templates/environment.md` to `~/.config/session-notes/environment.md`. Nothing is written from it until you run `environment_render.py apply`, which shows a diff first. The nightly check, `diff` and `render` do read it.
 7. **State home.** Moves runtime state from an older layout into `~/.local/state/session-notes`. It asks only when there is something to move.
 8. **Nightly memory checks** (macOS). A LaunchAgent that runs them every night.
-9. **bus_nudge loop** (macOS). A LaunchAgent that keeps the loop running.
+9. **`bus_nudge` loop** (macOS). A LaunchAgent that keeps the loop running.
 
 The guards are my own working policy, and a fresh install ships them. There is no switch for
 the guards other than the ones above (declining the step, `exempt_repos`, the `resume_bytes` budget). The rules are opt-in:
@@ -185,7 +185,16 @@ review verdict, green CI and the user's own yes (also in docs/tools.md). A chang
 PRs gets a long-lived `feat/<name>` branch (`wt feature`, `wt new --base`, `wt feature-pr`): see
 "Feature branches" in docs/tools.md.
 
-## Codex only
+## Works with Codex
+
+The memory loop also runs in OpenAI Codex, in the CLI and the desktop app.
+`sh install.sh --codex` links `$refresh`, `$reflect`, `$rnr` and `$review` into
+`~/.codex/skills`, registers the hooks listed below and asks you to trust them once in `/hooks`.
+Codex keeps its own store under `~/.codex/session-notes`, separate from Claude's, unless you
+turn on the shared store (below), and the tools refuse a Codex path under `~/.claude`. The
+three `tmux` commands are Claude Code only for now, but `bcast` and the bus reach Codex panes
+too: under `codex --no-daemon` bus mail arrives on the next prompt like it does in Claude Code;
+otherwise `bus_nudge` asks the idle pane to pull its inbox.
 
 No Claude Code on the machine? `sh install.sh --codex --bin-dir ~/.local/bin` is the whole install:
 the four Codex skills, the commands (`wt`, `handoff_session`, `session_peers`, `bcast`, `session_bus`,
@@ -200,31 +209,41 @@ It asks `[y/N]` before each edit, as above, and never creates `~/.claude`. Beyon
 - The same state-home and environment-file questions as above, and the two macOS job questions (the nightly memory checks and the `bus_nudge` loop).
 - There is no `resume_size_guard` hook on Codex. The same budget rule runs inside `codex_save.py commit`.
 
-Details in [docs/codex.md](docs/codex.md).
-
-## Works with Codex
-
-The memory loop also runs in OpenAI Codex, in the CLI and the desktop app.
-`sh install.sh --codex` links `$refresh`, `$reflect`, `$rnr` and `$review` into
-`~/.codex/skills` and registers hooks in `~/.codex/hooks.json`: the boot load of the index
-and RESUME (startup, resume, compaction) plus the pane registry, `time_sense`, bus mail, `merge_consent`, `checkout_guard` and the em-dash guard (the list is under
-"Codex only"). Trust them once in `/hooks`. Codex keeps its own store
-under `~/.codex/session-notes`, separate from Claude's, and the tools refuse a
-Codex path under `~/.claude`. The three tmux commands are Claude Code only for now, but
-`bcast` and the bus reach Codex panes too: under `codex --no-daemon` bus mail arrives on the
-next prompt like it does in Claude Code; otherwise `bus_nudge` asks the idle pane to pull
-its inbox.
 Setup and limits are in [docs/codex.md](docs/codex.md).
+
+## Two agents, one memory
+
+With the shared store turned on (opt-in per project), Claude Code and Codex CLI read and
+write one memory store, in both directions. The skills are the same in each agent, with
+Claude Code's `/` prefix or Codex's `$`: either agent saves with `/reflect` or `$reflect`, and
+the other picks it up with `/refresh` or `$refresh`, without a restart.
+
+In this film, about five minutes of real sessions side by side, Claude writes a small program
+and saves where things stand with `/reflect`. Codex loads it with `$refresh`, writes a test,
+sends the result to Claude over the bus and saves its own part with `$reflect`. Then a brand
+new session of each agent starts with nothing carried over but the memory, and each knows what
+the other did. One install per agent, and uninstall takes it all back out.
+
+[![Claude updates RESUME, Codex loads it with $refresh and hands its test result back over the bus](docs/media/two-agents-one-memory.gif)](#two-agents-one-memory)
+
+https://github.com/user-attachments/assets/b1f5a597-16fb-49de-a948-13d0bc073832
+
+The film runs in a throwaway sandbox, so paths on screen read `/private/tmp/sn-live-...`.
+A cleaner version filmed from a dedicated demo user is planned
+([#280](https://github.com/ocarlsen/session-notes/issues/280)).
 
 ## Honest limits
 
-- Tested on macOS, on one machine. The three tmux commands need tmux today; the
-  skills do not. Sessions outside tmux, headless jobs and other
+- Tested on macOS, on one machine. The three `tmux` commands need `tmux` today; the
+  skills do not. Sessions outside `tmux`, headless jobs and other
   machines are invisible to the commands.
-- Built on Claude Code hooks, skills and terminal titles. A title is a UI this
-  repo doesn't own, so working or idle comes from hooks first and the title
-  only as a fallback; an unrecognized title reads "unknown", not a guess. A
-  turn that starts without a prompt can show as idle.
+- Working or idle comes from session-notes' own hooks, which record when each
+  turn starts and stops. The pane title Claude Code sets (`✳` and the session
+  name) gives each session its name, but it is a UI this repo doesn't own, and
+  current releases show the same `✳` mid-turn, so the title only says
+  "working" when it carries the braille spinner older releases used. A title
+  it doesn't recognize reads "unknown", not a guess. A turn that starts
+  without a prompt can show as idle.
 - The rule is kept by honest tools, not enforced against a hostile one. Any
   program running as you could type into a pane; what this gives you is that
   the tools you run never do it for a model, and every line `bcast` types is
