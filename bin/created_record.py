@@ -4,8 +4,9 @@
     created_record.py mark --dir DIR NAME [NAME ...]
 
 install.sh calls `mark` before it writes anything for an agent: every NAME (a path under DIR) that
-does not exist yet is added, with any parent directory of it that does not exist yet to DIR/.session-notes-created.json. A NAME that already exists is never
-added, so a file you had before is never recorded (a second install adds nothing for it).
+does not exist yet is added to DIR/.session-notes-created.json, with any parent directory of it that
+does not exist yet. A NAME that already exists is never added, so a file you had before is never
+recorded (a second install adds nothing for it).
 bin/uninstall.py removes a recorded file only when the uninstall leaves it empty; any other emptied
 file is kept with a note. An install from before this record existed has none, so those files keep
 the note. The record file itself goes when its last entry does."""

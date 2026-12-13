@@ -137,7 +137,7 @@ def edit_item(plan, path, desc, new):
             os.unlink(path)
             created_record.forget(*mine)
             # a directory install created goes with its last file (never one that was there before)
-            if made_dir and not os.listdir(parent):
+            if made_dir and not os.path.islink(parent) and not os.listdir(parent):
                 os.rmdir(parent)
                 created_record.forget(*plan.created[os.path.abspath(parent)])
             return "install.sh created this file and it is now empty, so it is gone; backup kept as %s" % tilde(bak)

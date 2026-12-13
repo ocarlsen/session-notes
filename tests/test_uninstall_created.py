@@ -54,7 +54,8 @@ def scenario(bindir, case):
     'preexisting' (files were there before the mark), 'userline' (a recorded file gets a user line),
     'nothing' (marked but install wrote none of the files), 'symlink' (AGENTS.md became a link to a file
     elsewhere), 'mode' (the files are 0600), 'aliased' (the config dir is named through a symlinked root),
-    'rulesdir' (rules/ existed before the install). -> dict of what the uninstall left and printed."""
+    'rulesdir' (rules/ existed before the install), 'rulesdirlink' (the recorded rules/ became a symlink
+    to a directory elsewhere). -> dict of what the uninstall left and printed."""
     tmp = os.path.realpath(tempfile.mkdtemp(prefix="sn-created-"))
     try:
         home = os.path.join(tmp, "home")
@@ -83,6 +84,10 @@ def scenario(bindir, case):
             os.remove(os.path.join(codex, "AGENTS.md"))
             write(target, agents_text())
             os.symlink(target, os.path.join(codex, "AGENTS.md"))
+        elsewhere = os.path.join(tmp, "dotfiles", "rules")
+        if case == "rulesdirlink":
+            shutil.move(os.path.join(codex, "rules"), elsewhere)
+            os.symlink(elsewhere, os.path.join(codex, "rules"))
         if case == "mode":
             for f in ("AGENTS.md", os.path.join("rules", "default.rules")):
                 os.chmod(os.path.join(codex, f), 0o600)
@@ -95,6 +100,8 @@ def scenario(bindir, case):
                "islink": os.path.islink(os.path.join(codex, "AGENTS.md")),
                "target": open(target).read() if os.path.exists(target) else None,
                "rulesdir": os.path.isdir(os.path.join(codex, "rules")),
+               "rulesislink": os.path.islink(os.path.join(codex, "rules")),
+               "elsewhere": os.path.isdir(elsewhere),
                "bakmodes": sorted(oct(os.stat(os.path.join(dp, f)).st_mode & 0o777) for dp, _d, fs in os.walk(codex)
                                   for f in fs if ".bak-session-notes-" in f),
                "baks": sorted(f for dp, _d, fs in os.walk(codex) for f in fs if ".bak-session-notes-" in f)}
@@ -138,6 +145,9 @@ def run_cases(bindir, label):
     j = scenario(bindir, "rulesdir")
     out["cosmetic: a rules/ that existed before the install stays"] = (
         j["rulesdir"] and not j["rules"], j)
+    k = scenario(bindir, "rulesdirlink")
+    out["N1: a recorded rules/ that became a symlink stays, and the uninstall still exits 0"] = (
+        k["rc"] == 0 and k["rulesislink"] and k["elsewhere"] and "error:" not in k["out"], k)
     return out
 
 
@@ -231,9 +241,13 @@ check("red proof: removing a recorded symlink unlinks it and leaves its target (
 r7 = broken("no copymode", [("uninstall.py", "            shutil.copymode(os.path.realpath(path), bak)\n            os.unlink(path)", "            os.unlink(path)")])
 check("red proof: a removal backup without copymode loosens the mode (F3 check fails)",
       not r7["F3: the removal backups keep the 0600 mode"])
-r8 = broken("rules dir kept", [("uninstall.py", "if made_dir and not os.listdir(parent):", "if False:")])
+r8 = broken("rules dir kept", [("uninstall.py", "if made_dir and not os.path.islink(parent) and not os.listdir(parent):", "if False:")])
 check("red proof: never removing the emptied directory leaves rules/ behind (cosmetic check fails)",
       not r8["cosmetic: rules/ goes with its last file when install created it"])
+r10 = broken("rmdir on a symlinked dir", [("uninstall.py", "if made_dir and not os.path.islink(parent) and not os.listdir(parent):",
+                                         "if made_dir and not os.listdir(parent):")])
+check("red proof: rmdir on a recorded rules/ that is a symlink errors and exits 1 (N1 check fails)",
+      not r10["N1: a recorded rules/ that became a symlink stays, and the uninstall still exits 0"])
 r9 = broken("rules dir always removed", [("created_record.py", "if sub not in have and sub not in added and not os.path.lexists(os.path.join(d, sub)):",
                                           "if sub not in have and sub not in added:")])
 check("red proof: recording a directory that already existed removes it (the pre-existing rules/ check fails)",
