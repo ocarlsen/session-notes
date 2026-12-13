@@ -237,10 +237,13 @@ A cleaner version filmed from a dedicated demo user is planned
 - Tested on macOS, on one machine. The three `tmux` commands need `tmux` today; the
   skills do not. Sessions outside `tmux`, headless jobs and other
   machines are invisible to the commands.
-- Built on Claude Code hooks, skills and terminal titles. A title is a UI this
-  repo doesn't own, so working or idle comes from hooks first and the title
-  only as a fallback; an unrecognized title reads "unknown", not a guess. A
-  turn that starts without a prompt can show as idle.
+- Working or idle comes from session-notes' own hooks, which record when each
+  turn starts and stops. The pane title Claude Code sets (`✳` and the session
+  name) gives each session its name, but it is a UI this repo doesn't own, and
+  current releases show the same `✳` mid-turn, so the title only says
+  "working" when it carries the braille spinner older releases used. A title
+  it doesn't recognize reads "unknown", not a guess. A turn that starts
+  without a prompt can show as idle.
 - The rule is kept by honest tools, not enforced against a hostile one. Any
   program running as you could type into a pane; what this gives you is that
   the tools you run never do it for a model, and every line `bcast` types is
