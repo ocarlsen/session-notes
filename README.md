@@ -226,7 +226,7 @@ the other did. One install per agent, and uninstall takes it all back out.
 
 [![Claude updates RESUME, Codex loads it with $refresh and hands its test result back over the bus](docs/media/two-agents-one-memory.gif)](#two-agents-one-memory)
 
-VIDEO_URL_PENDING_UPLOAD
+https://github.com/user-attachments/assets/b1f5a597-16fb-49de-a948-13d0bc073832
 
 The film runs in a throwaway sandbox, so paths on screen read `/private/tmp/sn-live-...`.
 A cleaner version filmed from a dedicated demo user is planned
