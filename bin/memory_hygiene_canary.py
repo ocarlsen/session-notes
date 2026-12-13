@@ -592,10 +592,15 @@ def orphan_store_findings(cfg, reached=None):
             boot_budget.is_auto_memory_enabled(root)
         blind = _blind_for(boot_budget, scope_roots, bool(settings_roots))
         if blind:
-            findings.append(
-                "STORE %s: orphan judgment NOT made, the check is blind for scope %s: %s"
-                % (store_dir, ", ".join(sorted({sc for _, sc, _ in blind})),
-                   "; ".join("cannot read %s (%s)" % (p, r) for p, _, r in blind)))
+            # The verdict is withheld either way. A macOS privacy block (TCC) is a NOTE the
+            # report prints once per scope, not a finding: no memory edit fixes it.
+            priv = {(p, sc) for p, sc, _ in boot_budget.privacy_blind_reads()}
+            ordinary = [(p, sc, r) for p, sc, r in blind if (p, sc) not in priv]
+            if ordinary:
+                findings.append(
+                    "STORE %s: orphan judgment NOT made, the check is blind for scope %s: %s"
+                    % (store_dir, ", ".join(sorted({sc for _, sc, _ in ordinary})),
+                       "; ".join("cannot read %s (%s)" % (p, r) for p, _, r in ordinary)))
             continue
         if memory_md.is_file():
             memory_rp = os.path.realpath(str(memory_md))
@@ -848,13 +853,19 @@ def report_mode(cfg, out=None):
     codex_docs = codex_project_doc_findings(cfg)
     # Every file we found but could not read: the checks above are blind to it, so it is
     # a finding in its own right (an orphan verdict that leaned on one is withheld above).
+    priv = {(p, sc) for p, sc, _ in boot_budget.privacy_blind_reads()}
     blind = ["BLIND %s: cannot read (%s); the check is blind for scope %s"
-             % (p, r, sc) for p, sc, r in boot_budget.blind_reads()]
+             % (p, r, sc) for p, sc, r in boot_budget.blind_reads() if (p, sc) not in priv]
+    # macOS privacy blocks: one plain `NOTE ` line per scope (not a "- " bullet: nightly counts
+    # those as findings). Never changes the exit code.
+    notes = boot_budget.privacy_note_lines()
     if ref_imported or orphan_stores or codex_boot or codex_docs or blind:
         any_found = True
 
     if not any_found:
-        return 0  # silent when clean
+        if notes:
+            out.write("\n".join(notes) + "\n")
+        return 0  # silent when clean (a note alone is not a finding)
 
     # Clean stores stay in the report for context.
     report = build_report(results, kind)
@@ -873,6 +884,8 @@ def report_mode(cfg, out=None):
     if blind:
         report += "\n## Unreadable files (present but cannot be read; the check is blind)\n\n"
         report += "\n".join("- " + f for f in blind) + "\n"
+    if notes:
+        report += "\n" + "\n".join(notes) + "\n"
     out.write(report)
     return EXIT_FINDINGS
 
@@ -1448,6 +1461,61 @@ def _selftest():
             check(rc == EXIT_FINDINGS and "NOT made" in cap.text() and psettings in cap.text()
                   and "no CLAUDE.md entry point" not in cap.text(),
                   "blind: report_mode exits %d with the blind finding and no orphan line" % EXIT_FINDINGS)
+            # --- macOS privacy (TCC) block = a NOTE, not a finding. The fixture's scope folder
+            # stands in for ~/Documents (PRIVACY_FOLDERS is patched); EACCES stays a finding. ---
+            @contextlib.contextmanager
+            def deny_errno(err, *suffixes):
+                real_open = builtins.open
+
+                def fake_open(f, *a, **k):
+                    if str(f).endswith(suffixes):
+                        raise OSError(err, os.strerror(err))
+                    return real_open(f, *a, **k)
+                builtins.open = fake_open
+                try:
+                    yield
+                finally:
+                    builtins.open = real_open
+
+            import errno as _errno
+            saved_priv = (bb.PLATFORM, bb.HOME, bb.PRIVACY_FOLDERS)
+            bb.PLATFORM, bb.HOME, bb.PRIVACY_FOLDERS = "darwin", d, ("proj",)
+            os.makedirs(os.path.join(claude_home, "projects", "-home", "memory"), exist_ok=True)
+            try:
+                cap = _Capture()
+                with deny_errno(_errno.EPERM, "proj/.claude/settings.json"):
+                    rc = report_mode(cfg, cap)
+                txt = cap.text()
+                check(rc == 0 and txt.count("NOTE ") == 1 and "privacy protection" in txt
+                      and "Full Disk Access" in txt and "- " not in txt
+                      and "BLIND" not in txt and "STORE" not in txt,
+                      "privacy: only privacy-blocked reads -> rc 0, one plain NOTE line, no STORE/BLIND bullets")
+                with deny_errno(_errno.EPERM, "proj/.claude/settings.json"):
+                    bb.blind_reset()
+                    check([f for f in orphan_store_findings(cfg) if nstore in f] == [],
+                          "privacy: the orphan verdict is withheld without a STORE finding line")
+                cap = _Capture()
+                with deny_errno(_errno.EACCES, "proj/.claude/settings.json"):
+                    rc = report_mode(cfg, cap)
+                check(rc == EXIT_FINDINGS and "NOT made" in cap.text() and "BLIND" in cap.text()
+                      and "NOTE " not in cap.text(),
+                      "privacy control: EACCES under the same folder stays an ordinary BLIND finding")
+                # mixed: a privacy read and an EACCES read in the same scope
+                _write(os.path.join(root, "CLAUDE.md"), "# proj: no memory import\n")
+                cap = _Capture()
+                with deny_errno(_errno.EPERM, "proj/.claude/settings.json"), \
+                        deny_errno(_errno.EACCES, "proj/CLAUDE.md"):
+                    rc = report_mode(cfg, cap)
+                txt = cap.text()
+                check(rc == EXIT_FINDINGS and "NOTE " in txt and "BLIND " in txt
+                      and "proj/CLAUDE.md" in txt and "NOT made" in txt and "no CLAUDE.md entry point" not in txt,
+                      "privacy: mixed privacy + EACCES -> verdict withheld, the EACCES read is still a finding")
+                check("proj/.claude/settings.json: cannot read" not in txt,
+                      "privacy: the privacy-blocked read is not listed as a BLIND bullet")
+            finally:
+                bb.PLATFORM, bb.HOME, bb.PRIVACY_FOLDERS = saved_priv
+                bb.blind_reset()
+            _write(psettings, '{"autoMemoryEnabled": true}')
             # absent settings stay silent; malformed JSON is blind
             os.remove(psettings)
             _write(os.path.join(claude_home, "settings.json"), '{}')
