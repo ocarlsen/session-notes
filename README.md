@@ -216,7 +216,9 @@ Setup and limits are in [docs/codex.md](docs/codex.md).
 With the shared store turned on (opt-in per project), Claude Code and Codex CLI read and
 write one memory store, in both directions. The skills are the same in each agent, with
 Claude Code's `/` prefix or Codex's `$`: either agent saves with `/reflect` or `$reflect`, and
-the other picks it up with `/refresh` or `$refresh`, without a restart.
+the other picks it up with `/refresh` or `$refresh`, without a restart. To turn it on, set
+`shared_store = true` in the project's `[[scopes]]` entry and follow the
+[shared store steps](docs/tools.md#shared-store-one-memory-per-scope-for-both-agents).
 
 In this film, about five minutes of real sessions side by side, Claude writes a small program
 and saves where things stand with `/reflect`. Codex loads it with `$refresh`, writes a test,
