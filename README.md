@@ -216,6 +216,23 @@ next prompt like it does in Claude Code; otherwise `bus_nudge` asks the idle pan
 its inbox.
 Setup and limits are in [docs/codex.md](docs/codex.md).
 
+## Two agents, one memory
+
+With the shared store turned on (opt-in per project, and still experimental), Claude Code
+and Codex CLI read and write one memory store. In this film, about five minutes of real
+sessions side by side, Claude writes a small program and saves where things stand with
+`/reflect`. Codex loads it with `$refresh`, without a restart, writes a test and sends the
+result to Claude over the bus. Then a brand new session of each agent starts with nothing
+carried over but the memory. One install per agent, and uninstall takes it all back out.
+
+[![Claude updates RESUME, Codex loads it with $refresh and hands its test result back over the bus](docs/media/two-agents-one-memory.gif)](#two-agents-one-memory)
+
+VIDEO_URL_PENDING_UPLOAD
+
+The film runs in a throwaway sandbox, so paths on screen read `/private/tmp/sn-live-...`.
+A cleaner version filmed from a dedicated demo user is planned
+([#280](https://github.com/ocarlsen/session-notes/issues/280)).
+
 ## Honest limits
 
 - Tested on macOS, on one machine. The three tmux commands need tmux today; the
