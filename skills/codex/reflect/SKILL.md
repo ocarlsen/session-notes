@@ -35,6 +35,10 @@ Codex-specific points that matter most here:
 - Steps 0, 0b and Step 8's exit-readiness line run only when `workflow.enabled` is true in the
   config JSON (`SESSION_NOTES_AGENT=codex python3 $SESSION_NOTES/bin/notes_config.py`); otherwise
   skip them, as the skill's Conventions say.
+- The scope manifest and the `skills.local_dir` addendum (`reflect.md`) come from the same config
+  JSON, run in Codex mode (`SESSION_NOTES_AGENT=codex python3 $SESSION_NOTES/bin/notes_config.py`):
+  read them as the skill's Conventions say, and name them in the Step 6 report. A manifest step
+  that names a path under `~/.claude` is skipped like any other such step (next point).
 - Nothing under `~/.claude` is read or written. If a step seems to need it, skip that step and
   say so in one line.
 - Step 5b's live-context line runs as `SESSION_NOTES_AGENT=codex python3 $SESSION_NOTES/bin/live.py

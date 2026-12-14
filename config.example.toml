@@ -65,6 +65,13 @@ build_note = ""
 # file is fine; an unreadable one is an error. Empty = no addendum.
 local = "~/.config/session-notes/rules.local.md"
 
+[skills]
+# A folder of per-skill addenda, read by /reflect and /refresh (both agents): <local_dir>/reflect.md,
+# <local_dir>/refresh.md. A skill reads its file after its own conventions, and the addendum wins on
+# conflict. A file or folder that is missing is skipped by the skill and reported by nightly_check.
+# Empty = off. (A per-scope manifest, `manifest` in [[scopes]] below, is read the same way.)
+local_dir = ""
+
 [environment]
 # The private Markdown file bin/environment_render.py renders into Claude Code's
 # autoMode.environment and Codex's [auto_review] policy. Empty = environment.md in the
@@ -194,8 +201,10 @@ max_chars = 240
 # name = "recipes-app"
 # root = "~/code/recipes-app"
 # store = ""
-# # Optional: a file that describes the scope (routing notes for /reflect). The
-# # canary treats it as part of the scope, not as a memory entry. Relative to root.
+# # Optional: a file that describes the scope (routing notes, helper commands, live files to
+# # re-read). /reflect and /refresh read it first and follow what it declares for this scope; the
+# # canary treats it as part of the scope, not as a memory entry. Relative to root. A path that
+# # does not exist is reported by nightly_check.
 # manifest = ""
 # # Optional: where wt.py puts this scope's worktrees (relative to root, or absolute).
 # worktree_root = ""
