@@ -131,9 +131,10 @@ runs the live suite that way: a sandbox home with no Claude install, only
 `install.sh --codex`, and the Codex column only. In your own shell (outside a Codex session)
 `handoff_session` launches Codex when no `claude` binary resolves; `--cli codex` says so explicitly.
 
-Install from the main checkout, not from a linked git worktree: `install.sh --codex` (and
-`codex_hooks.py merge` and `launcher`) refuse a worktree up front, before any step or prompt,
-because `wt merge` deletes it.
+Install from the main checkout, not from a linked git worktree: every `install.sh` run (Claude
+and Codex alike, and `codex_hooks.py merge` and `launcher`) refuses a worktree up front, before
+any step or prompt, because `wt merge` deletes it. To preview a branch, install from a copy of
+the checkout without `.git`, or from the main checkout.
 
 Then trust the new or changed hooks (next section).
 

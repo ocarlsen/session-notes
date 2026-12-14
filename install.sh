@@ -22,8 +22,10 @@
 #     CLAUDE.md as @import lines; for Codex as a marked block in ~/.codex/AGENTS.md that
 #     every install rewrites (bin/rules_block.py)
 #   - with --codex, writes one small launcher (~/.local/bin/session-notes) that every Codex
-#     hook runs through, so hooks.json never names a checkout; refuses to run from a linked
-#     git worktree (install from the main checkout)
+#     hook runs through, so hooks.json never names a checkout
+#   - every install (Claude and Codex) refuses to run from a linked git worktree, because
+#     `wt merge` deletes it: install from the main checkout, or preview a branch from a copy
+#     of the checkout without .git
 #   - with --codex, also sets Codex's default model and reasoning effort when unset, and
 #     offers build and review profiles (codex -p build, codex -p review)
 #   - offers a blank copy of the environment file (templates/environment.md) that describes your

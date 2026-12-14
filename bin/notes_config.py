@@ -148,7 +148,7 @@ DEFAULTS = {
     "skills": {
         # A folder of per-skill addenda: <local_dir>/<skill>.md (reflect.md, refresh.md). The
         # skill reads it after its own conventions, and it wins on conflict. A missing folder
-        # or file is reported by nightly_check, never a crash. Empty = off.
+        # is reported by nightly_check, never a crash. Empty = off.
         "local_dir": "",
     },
     "workflow": {
@@ -748,6 +748,9 @@ def _resolve(cfg, base=None, env=None):
         v = cfg["em_dash"][k]
         if not isinstance(v, list) or not all(isinstance(x, str) and x.strip() for x in v):
             raise ConfigError("em_dash.%s must be a list of non-empty strings, got %r" % (k, v))
+    # A leading ~ would never match a real path fragment: expand it, like exempt_paths.
+    cfg["em_dash"]["skip_path_fragments"] = [
+        os.path.expanduser(x) for x in cfg["em_dash"]["skip_path_fragments"]]
     src = cfg["environment"]["source"]
     if not isinstance(src, str):
         raise ConfigError("environment.source must be a path string, got %r" % (src,))
@@ -758,8 +761,6 @@ def _resolve(cfg, base=None, env=None):
     local = cfg["rules"]["local"]
     cfg["rules"]["local"] = _abs(local, base) if local.strip() else ""
     ld = cfg["skills"]["local_dir"]
-    if not isinstance(ld, str):
-        raise ConfigError("skills.local_dir must be a path string, got %r" % (ld,))
     cfg["skills"]["local_dir"] = _abs(ld, base) if ld.strip() else ""
     files = []
     for i, b in enumerate(cfg["budget_file"]):
@@ -1471,6 +1472,10 @@ store = "/tmp/beta-store"
             fh.write('[em_dash]\nskip_basenames = ["A.md"]\nskip_path_fragments = ["/x/"]\n')
         check("em_dash lists kept", load(f)["em_dash"]
               == {"skip_basenames": ["A.md"], "skip_path_fragments": ["/x/"]})
+        with open(f, "w") as fh:
+            fh.write('[em_dash]\nskip_path_fragments = ["~/scratch/"]\n')
+        check("em_dash.skip_path_fragments: leading ~ expanded",
+              load(f)["em_dash"]["skip_path_fragments"] == [os.path.expanduser("~/scratch/")])
         for key, bad in (("skip_basenames", '"A.md"'), ("skip_path_fragments", "[1]"),
                          ("skip_basenames", '[""]')):
             with open(f, "w") as fh:

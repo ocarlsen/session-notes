@@ -33,6 +33,7 @@ be an older version without the Codex code. If neither works, stop and say so.
      than the session-start block into the Step 4 delta.
    - Scope manifest and addendum: read `scopes[].manifest` and `<skills.local_dir>/refresh.md` from
      `SESSION_NOTES_AGENT=codex python3 $SESSION_NOTES/bin/notes_config.py`, as the skill says.
-     A live file the manifest lists under `~/.claude` is skipped.
+     A manifest whose own path is under `~/.claude` is skipped with a one-line note (nothing under
+     `~/.claude` is read), and so is a live file it lists there.
    - Step 2b (sibling peek and message): skip.
 3. Report the delta and stop, exactly as its Step 4 says. A `$refresh` never writes.

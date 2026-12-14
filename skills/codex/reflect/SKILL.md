@@ -39,8 +39,9 @@ Codex-specific points that matter most here:
   skip them, as the skill's Conventions say.
 - The scope manifest and the `skills.local_dir` addendum (`reflect.md`) come from the same config
   JSON, run in Codex mode (`SESSION_NOTES_AGENT=codex python3 $SESSION_NOTES/bin/notes_config.py`):
-  read them as the skill's Conventions say, and name them in the Step 6 report. A manifest step
-  that names a path under `~/.claude` is skipped like any other such step (next point).
+  read them as the skill's Conventions say, and name them in the Step 6 report. A manifest whose
+  own path is under `~/.claude` is skipped with a one-line note (the next point wins), and so is
+  a manifest step that names such a path.
 - Nothing under `~/.claude` is read or written. If a step seems to need it, skip that step and
   say so in one line.
 - Step 5b's live-context line runs as `SESSION_NOTES_AGENT=codex python3 $SESSION_NOTES/bin/live.py
