@@ -198,6 +198,13 @@ DEFAULTS = {
         # may touch on the default branch. Each scope's memory store is always exempt.
         "exempt_paths": [],
     },
+    # hooks/em_dash_guard.py: extra files it never flags, ADDED to its built-in lists.
+    "em_dash": {
+        # Exact file names (basenames), e.g. "LEDGER.md".
+        "skip_basenames": [],
+        # Substrings of the absolute path, e.g. "/scratch-notes/".
+        "skip_path_fragments": [],
+    },
     # bin/environment_render.py: one private Markdown file describing your environment,
     # rendered into both agents' auto-approval reviewer settings.
     "environment": {
@@ -736,6 +743,10 @@ def _resolve(cfg, base=None, env=None):
                               % (k, g[k]))
     g["exempt_repos"] = [_abs(x, base) for x in g["exempt_repos"]]
     g["exempt_paths"] = [os.path.expanduser(x) for x in g["exempt_paths"]]
+    for k in ("skip_basenames", "skip_path_fragments"):
+        v = cfg["em_dash"][k]
+        if not isinstance(v, list) or not all(isinstance(x, str) and x.strip() for x in v):
+            raise ConfigError("em_dash.%s must be a list of non-empty strings, got %r" % (k, v))
     src = cfg["environment"]["source"]
     if not isinstance(src, str):
         raise ConfigError("environment.source must be a path string, got %r" % (src,))
@@ -1343,6 +1354,24 @@ store = "/tmp/beta-store"
             check("codex mode refuses a live.path under claude_home", False)
         except ConfigError as exc:
             check("codex mode refuses a live.path under claude_home", "claude_home" in str(exc))
+    # [em_dash] defaults and validation.
+    with tempfile.TemporaryDirectory() as d:
+        f = os.path.join(d, "e.toml")
+        check("em_dash defaults empty", load(os.path.join(d, "none.toml"))["em_dash"]
+              == {"skip_basenames": [], "skip_path_fragments": []})
+        with open(f, "w") as fh:
+            fh.write('[em_dash]\nskip_basenames = ["A.md"]\nskip_path_fragments = ["/x/"]\n')
+        check("em_dash lists kept", load(f)["em_dash"]
+              == {"skip_basenames": ["A.md"], "skip_path_fragments": ["/x/"]})
+        for key, bad in (("skip_basenames", '"A.md"'), ("skip_path_fragments", "[1]"),
+                         ("skip_basenames", '[""]')):
+            with open(f, "w") as fh:
+                fh.write("[em_dash]\n%s = %s\n" % (key, bad))
+            try:
+                load(f)
+                check("bad em_dash.%s %s refused" % (key, bad), False)
+            except ConfigError as exc:
+                check("bad em_dash.%s %s refused" % (key, bad), "em_dash." + key in str(exc))
     # [review].test_globs: default empty, a list is kept, a non-list names the key.
     with tempfile.TemporaryDirectory() as d:
         f = os.path.join(d, "r.toml")
