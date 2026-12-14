@@ -14,6 +14,22 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+_COPY = []
+
+
+def install_sh():
+    """install.sh from a .git-free copy of this checkout: install.sh refuses a linked git worktree
+    (#260), and every wt worktree is one. One copy per run, removed at exit."""
+    if not _COPY:
+        import atexit
+        import shutil
+        d = os.path.realpath(tempfile.mkdtemp(prefix="sn-install-copy-"))
+        atexit.register(shutil.rmtree, d, True)
+        shutil.copytree(ROOT, os.path.join(d, "repo"), ignore=shutil.ignore_patterns(".git", "__pycache__"))
+        _COPY.append(os.path.join(d, "repo", "install.sh"))
+    return _COPY[0]
 BIN = os.path.join(ROOT, "bin")
 FAILS = []
 
@@ -99,7 +115,7 @@ def more_tests(tmp):
     home, env = sandbox(tmp, "cd_other")
     other = os.path.join(home, ".claude-other")
     before = tree(home)
-    rc, out, err = run(["sh", os.path.join(ROOT, "install.sh"), "--dry-run"], dict(env, CLAUDE_CONFIG_DIR=other), home)
+    rc, out, err = run(["sh", install_sh(), "--dry-run"], dict(env, CLAUDE_CONFIG_DIR=other), home)
     note = [ln for ln in out.splitlines() if ln.startswith("Note: this install used")]
     check("install --dry-run with another CLAUDE_CONFIG_DIR: one note naming claude_home, the symlink case and the guard line",
           rc == 0 and len(note) == 1 and "~/.claude-other" in note[0] and "claude_home" in note[0]
@@ -110,7 +126,7 @@ def more_tests(tmp):
           and out.rstrip().splitlines()[-1].startswith("would: run"), out[-900:])
     check("the note writes nothing", tree(home) == before, tree(home))
     home, env = sandbox(tmp, "cd_same")
-    rc, out, err = run(["sh", os.path.join(ROOT, "install.sh"), "--dry-run"],
+    rc, out, err = run(["sh", install_sh(), "--dry-run"],
                        dict(env, CLAUDE_CONFIG_DIR=os.path.join(home, ".claude")), home)
     check("install --dry-run with CLAUDE_CONFIG_DIR equal to claude_home: no note", rc == 0 and "Note: this install used" not in out, out[-500:])
     # --- the canary's own selftest ignores a CLAUDE_CONFIG_DIR set in the caller's shell ---
@@ -138,7 +154,7 @@ def main():
         # --- gap 5: install.sh --dry-run names the check and writes nothing ---
         home, env = sandbox(tmp, "dry")
         before = tree(home)
-        rc, out, err = run(["sh", os.path.join(ROOT, "install.sh"), "--dry-run"], env, home)
+        rc, out, err = run(["sh", install_sh(), "--dry-run"], env, home)
         check("install --dry-run exits 0", rc == 0, out + err)
         lines = [ln for ln in out.splitlines() if "boot_budget.py --agent claude check" in ln]
         check("install --dry-run says it would run boot_budget.py --agent claude check at the end, read-only",
