@@ -19,6 +19,9 @@ It also runs `models_check.py` once in-process: the exact model ids in config [m
 the vendors' model lists, only when ANTHROPIC_API_KEY or OPENAI_API_KEY is in the environment
 (a missing id is a finding; an unreachable vendor is a could-not-check note, never a finding).
 
+It also runs the skills_config check once: a configured `scopes[].manifest` or `[skills] local_dir`
+that is missing or the wrong kind (a folder where a file belongs, or the reverse) is a finding.
+
 Every run records itself in paths.last_check (default <state_dir>/last-check.json):
 when it ran, the exit code, each check's outcome and the report. `status` reads that
 file and prints at most one line, so a brief or prompt can show it: nothing when the
@@ -278,8 +281,8 @@ def _missing(path, want_dir):
 
 def _skills_config_check(env, out, checks):
     """A configured `scopes[].manifest` or `[skills] local_dir` that does not exist is a finding:
-    /reflect and /refresh read them and skip a missing one silently, so this is the only place the
-    skip shows. Runs once (both agents share the config). Silent when all is present or unset.
+    /reflect and /refresh read them and skip a missing one (reflect Step 6 reports the skip), so
+    this is the standing check that shows it without a session. Runs once (both agents share the config). Silent when all is present or unset.
     Returns 0, 1 or 3."""
     try:
         cfg = notes_config.load(env=dict(env))
@@ -291,7 +294,12 @@ def _skills_config_check(env, out, checks):
         for label, path, want_dir in wanted:
             gone = _missing(path, want_dir)
             if gone:
-                lines.append("%s: %s does not exist (the skills skip it silently)" % (label, path))
+                if os.path.exists(path):
+                    what = "is a %s, not a %s" % ("file" if want_dir else "folder",
+                                                  "folder" if want_dir else "file")
+                else:
+                    what = "does not exist"
+                lines.append("%s: %s %s (the skills skip it)" % (label, path, what))
             elif gone is None:
                 notes.append("NOTE %s: could not check %s" % (label, path))
     except Exception as exc:  # a crash of THIS check; the others already ran
@@ -306,6 +314,8 @@ def _skills_config_check(env, out, checks):
         return 0
     checks.append({"agent": "all", "check": "skills_config", "status": "findings",
                    "findings": len(lines)})
+    if notes:
+        checks[-1]["notes"] = notes
     out.write("== all: skills_config (findings) ==\n%s\n" % "\n".join(lines + notes))
     return EXIT_FINDINGS
 
@@ -618,6 +628,8 @@ def selftest():
         src, stext, _ = sk_run('[skills]\nlocal_dir = "%s"\n' % ldir)
         check("skills_config: local_dir that is a file, not a folder, is a finding",
               src == EXIT_FINDINGS and "SKILL ADDENDA" in stext)
+        check("skills_config: wrong kind is reported as wrong kind, not missing",
+              "is a file, not a folder" in stext and "does not exist" not in stext)
         os.remove(ldir)
         os.makedirs(ldir)
         src, stext, schecks = sk_run(scope + '[skills]\nlocal_dir = "%s"\n' % ldir)

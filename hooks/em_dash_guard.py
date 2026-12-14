@@ -194,6 +194,7 @@ def selftest():
         if not cond:
             fails.append(name)
 
+    saved_cfg = os.environ.pop("SESSION_NOTES_CONFIG", None)   # never depend on the caller's
     with tempfile.TemporaryDirectory() as home:
         os.environ["HOME"] = home
         dash = "a " + EM_DASH + " b"
@@ -270,7 +271,7 @@ def selftest():
             fh.write('[em_dash]\nskip_basenames = "LEDGER.md"\n')
         check("bad config fails open to built-ins",
               w("/tmp/x/LEDGER.md") is not None and w("/tmp/x/RESUME.md") is None)
-        os.environ["SESSION_NOTES_CONFIG"] = os.path.join(home, "none.toml")
+        os.environ.pop("SESSION_NOTES_CONFIG", None)   # truly unset; HOME is a temp dir
         check("unset config is the old behavior",
               w("/tmp/x/LEDGER.md") is not None and w("/tmp/scratch-notes/a.md") is not None)
         many = "\n".join([dash] * 15)
@@ -278,6 +279,9 @@ def selftest():
                              "tool_input": {"file_path": page, "content": many}})
         check("long list truncated", big is not None and "(3 more lines)"
               in big["hookSpecificOutput"]["additionalContext"])
+    os.environ.pop("SESSION_NOTES_CONFIG", None)
+    if saved_cfg is not None:
+        os.environ["SESSION_NOTES_CONFIG"] = saved_cfg
     print("%d failed" % len(fails) if fails else "all ok")
     return 1 if fails else 0
 
