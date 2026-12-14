@@ -862,11 +862,25 @@ def load(path=None, env=None, *, text=None):
     return _resolve(cfg, base, env)
 
 
+# Variables that point git at a repository other than the one a folder belongs to. A git hook
+# exports them; every git call that asks about a GIVEN folder drops them (GIT_CEILING_DIRECTORIES,
+# GIT_CONFIG_* and the rest still apply).
+_REPO_GIT_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX",
+                  "GIT_OBJECT_DIRECTORY", "GIT_NAMESPACE")
+
+
+def git_env(base=None, **extra):
+    """A copy of base (default os.environ) without the repo-pointing GIT_* variables."""
+    env = {k: v for k, v in (os.environ if base is None else base).items() if k not in _REPO_GIT_VARS}
+    env.update(extra)
+    return env
+
+
 def _git_root(cwd):
     import subprocess
     try:
         out = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"],
-                             capture_output=True, text=True, timeout=5)
+                             capture_output=True, text=True, timeout=5, env=git_env())
     except (OSError, subprocess.SubprocessError):
         return None
     if out.returncode != 0:
@@ -896,47 +910,75 @@ def _deepest_scope(path, cfg):
     return best
 
 
-def _main_checkout_path(cwd):
-    """For a cwd inside a linked git worktree: the same relative spot inside the MAIN checkout
-    (main working tree root + cwd's path under the worktree root), else None. A bare repo, a
-    separate git dir, no git, or a failed git call all give None."""
-    import subprocess
+def _links_back(common, top):
+    """True when the main repo's own worktree records name `top` as a linked worktree: some
+    <common>/worktrees/*/gitdir points at <top>/.git. A hand-made .git file cannot forge this."""
+    want = os.path.realpath(os.path.join(top, ".git"))
     try:
-        # The question is about cwd, not the caller's repo: drop GIT_DIR and friends (a git hook sets them).
-        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-        out = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel", "--git-common-dir"],
-                             capture_output=True, text=True, timeout=5, env=env)
-    except (OSError, subprocess.SubprocessError):
-        return None
+        for n in os.listdir(os.path.join(common, "worktrees")):
+            try:
+                with open(os.path.join(common, "worktrees", n, "gitdir")) as fh:
+                    if os.path.realpath(fh.read().strip()) == want:
+                        return True
+            except OSError:
+                continue
+    except OSError:
+        return False
+    return False
+
+
+def git_facts(cwd):
+    """(main_checkout, toplevel) of the repo holding cwd; (None, None) when cwd is not in a git
+    work tree; raises OSError/subprocess.SubprocessError for ANY other answer (git missing or
+    hung, a bare repo, dubious ownership, output that is not two absolute paths).
+    main != toplevel only for a LINKED worktree whose link is verified both ways (the
+    worktree's .git names the main repo, and the main repo's worktrees/*/gitdir names it back);
+    an unverified link is reported as a plain checkout (main == toplevel)."""
+    import subprocess
+    out = subprocess.run(["git", "-C", cwd, "rev-parse", "--path-format=absolute",
+                          "--git-common-dir", "--show-toplevel"],
+                         capture_output=True, text=True, timeout=5, env=git_env(LC_ALL="C"))
     lines = out.stdout.splitlines()
-    if out.returncode != 0 or len(lines) != 2:
-        return None
-    top, common = lines[0].strip(), lines[1].strip()
-    if not top or not common:
-        return None
-    common = os.path.realpath(common if os.path.isabs(common) else os.path.join(cwd, common))
-    if os.path.basename(common) != ".git":
-        return None
-    main = os.path.dirname(common)
-    top = os.path.realpath(top)
-    if main == top:
-        return None
-    return os.path.normpath(os.path.join(main, os.path.relpath(cwd, top)))
+    if out.returncode != 0:
+        if "not a git repository" in out.stderr:
+            return None, None
+        raise subprocess.SubprocessError("git rev-parse exited %d: %s"
+                                         % (out.returncode, out.stderr.strip()[:200]))
+    if len(lines) != 2 or not all(os.path.isabs(x) for x in lines):
+        raise subprocess.SubprocessError("unexpected git rev-parse output: %r" % out.stdout[:200])
+    common, top = os.path.realpath(lines[0]), os.path.realpath(lines[1])
+    if os.path.basename(common) != ".git" or os.path.dirname(common) == top:
+        return top, top
+    if not _links_back(common, top):
+        return top, top
+    return os.path.dirname(common), top
+
+
+def scope_from_facts(cwd, facts, cfg):
+    """THE scope rule. A LINKED worktree belongs to its MAIN checkout's scope (the same spot
+    in the main checkout), wherever it lives, even under another scope's root; any other folder
+    is matched by its own path. Deepest root wins. facts is git_facts' (main, top), or None
+    when git could not answer (plain path match)."""
+    main, top = facts if facts else (None, None)
+    if main and main != top:
+        return _deepest_scope(os.path.normpath(os.path.join(main, os.path.relpath(cwd, top))), cfg)
+    return _deepest_scope(cwd, cfg)
 
 
 def scope_for(cwd, cfg=None):
-    """The configured scope dict for a working directory, or None. The scope whose root holds
-    cwd wins (deepest root). With none, a cwd inside a linked git worktree is matched by the
-    same spot in its main checkout, so a worktree kept outside the scope root still resolves.
-    The ONE lookup behind stores_for, `--scope` and the skills."""
+    """The configured scope dict for a working directory, or None, by the one rule in
+    scope_from_facts. If git cannot answer, cwd is matched by its own path. The ONE lookup
+    behind stores_for, `--scope`, live.py and the skills."""
+    import subprocess
     cfg = cfg or load()
     cwd = os.path.realpath(os.path.expanduser(cwd))
-    best = _deepest_scope(cwd, cfg)
-    if best is None and cfg["scopes"]:
-        alt = _main_checkout_path(cwd)
-        if alt:
-            best = _deepest_scope(alt, cfg)
-    return best
+    facts = None
+    if cfg["scopes"] and os.path.isdir(cwd):
+        try:
+            facts = git_facts(cwd)
+        except (OSError, subprocess.SubprocessError):
+            facts = None
+    return scope_from_facts(cwd, facts, cfg)
 
 
 def stores_for(cwd, cfg=None):
@@ -973,10 +1015,7 @@ def launch_warning(cwd, cfg=None):
     git root is above the scope root (the scope root then is not inside any checkout)."""
     cfg = cfg or load()
     cwd = os.path.realpath(os.path.expanduser(cwd))
-    best = None
-    for s in cfg["scopes"]:
-        if _under(cwd, s["root"]) and (best is None or len(s["root"]) > len(best["root"])):
-            best = s
+    best = _deepest_scope(cwd, cfg)
     if best is None:
         return ""
     root = os.path.realpath(best["root"])
@@ -1277,7 +1316,7 @@ store = "/tmp/beta-store"
         repo = os.path.join(d, "repo")
         os.makedirs(os.path.join(repo, "deep"))
         # Never let a caller's GIT_DIR / GIT_INDEX_FILE (e.g. from a hook) aim these at a real repo.
-        nogit = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        nogit = git_env()
         subprocess.run(["git", "init", "-q", repo], check=True, env=nogit)
         st = stores_for(os.path.join(repo, "deep"), cx)
         check("stores_for: codex falls back to the git root",
@@ -1334,6 +1373,58 @@ store = "/tmp/beta-store"
         bare = os.path.join(sw, "bare.git")
         subprocess.run(["git", "init", "-q", "--bare", bare], check=True, capture_output=True, env=nogit)
         check("scope_for: bare repo resolves to None", scope_for(bare, scfg) is None)
+        # A hand-made .git file naming another repo's worktree record is not a linked worktree.
+        forged = os.path.join(sw, "forged")
+        os.makedirs(forged)
+        admin = os.path.join(main, ".git", "worktrees", os.listdir(os.path.join(main, ".git", "worktrees"))[0])
+        with open(os.path.join(forged, ".git"), "w") as fh:
+            fh.write("gitdir: %s\n" % admin)
+        check("scope_for: a forged .git file resolves to None", scope_for(forged, scfg) is None)
+        check("git_facts: a forged .git file is not a linked worktree",
+              git_facts(forged)[0] == git_facts(forged)[1])
+        check("git_facts: a real linked worktree reports its main checkout",
+              git_facts(outside) == (main, os.path.realpath(outside)))
+        # A worktree of scope A's repo placed under scope B's root belongs to A (its main checkout).
+        broot = os.path.join(sw, "bee")
+        os.makedirs(broot)
+        under_b = os.path.join(broot, "wt-of-app")
+        git("worktree", "add", "-q", "-b", "b3", under_b)
+        bcfg = dict(scfg, scopes=scfg["scopes"] + [{"name": "bee", "root": broot, "store": "/b",
+                                                    "manifest": ""}])
+        check("scope_for: a worktree of A under B's root resolves to A",
+              (scope_for(under_b, bcfg) or {}).get("name") == "app")
+        check("scope_for: a plain folder under B's root resolves to B",
+              (scope_for(os.path.join(broot), bcfg) or {}).get("name") == "bee")
+        # An inherited repo-pointing GIT_* must not answer for the folder asked about, nor be touched.
+        thr = os.path.join(sw, "throwaway")
+        os.makedirs(thr)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-C", thr,
+                        "init", "-q"], check=True, env=nogit)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-C", thr,
+                        "commit", "-q", "--allow-empty", "-m", "i"], check=True, env=nogit)
+
+        def thr_state():
+            return [subprocess.run(["git", "-C", thr] + list(a), capture_output=True, text=True,
+                                   env=nogit).stdout for a in (("rev-parse", "HEAD"), ("branch", "-a"),
+                                                              ("config", "core.bare"),
+                                                              ("rev-parse", "--abbrev-ref", "HEAD"))]
+        before = thr_state()
+        saved = {k: os.environ.get(k) for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
+        os.environ.update(GIT_DIR=os.path.join(thr, ".git"), GIT_WORK_TREE=thr,
+                          GIT_INDEX_FILE=os.path.join(thr, ".git", "index"))
+        try:
+            got = ((scope_for(outside, scfg) or {}).get("name"), scope_for(plain, scfg),
+                   _git_root(main), git_facts(outside), launch_warning(main, scfg))
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        check("inherited GIT_DIR: scope_for, _git_root, git_facts, launch_warning answer about the folder",
+              got == ("app", None, main, (main, os.path.realpath(outside)), ""), got)
+        check("inherited GIT_DIR: the throwaway repo is unchanged (HEAD, branches, core.bare)",
+              thr_state() == before)
         rc = subprocess.run([sys.executable, os.path.realpath(__file__), "--scope", "--cwd", outside],
                             env=dict(os.environ, HOME=d, SESSION_NOTES_CONFIG=f),
                             capture_output=True, text=True, timeout=60)
@@ -1890,7 +1981,7 @@ store = "/tmp/beta-store"
                   os.path.join(d, "outside"), os.path.join(plain, "sub")):
             os.makedirs(x, exist_ok=True)
         for x in (nested, flat):
-            subprocess.run(gitc + ["init", "-q", x], check=True)
+            subprocess.run(gitc + ["init", "-q", x], check=True, env=git_env())
         lw = os.path.join(d, "lw.toml")
         with open(lw, "w") as fh:
             fh.write('[[scopes]]\nname = "s"\nroot = "%s"\n[[scopes]]\nname = "f"\nroot = "%s"\n'
