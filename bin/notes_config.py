@@ -901,8 +901,10 @@ def _main_checkout_path(cwd):
     separate git dir, no git, or a failed git call all give None."""
     import subprocess
     try:
+        # The question is about cwd, not the caller's repo: drop GIT_DIR and friends (a git hook sets them).
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         out = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel", "--git-common-dir"],
-                             capture_output=True, text=True, timeout=5)
+                             capture_output=True, text=True, timeout=5, env=env)
     except (OSError, subprocess.SubprocessError):
         return None
     lines = out.stdout.splitlines()
@@ -1273,7 +1275,9 @@ store = "/tmp/beta-store"
         import subprocess
         repo = os.path.join(d, "repo")
         os.makedirs(os.path.join(repo, "deep"))
-        subprocess.run(["git", "init", "-q", repo], check=True)
+        # Never let a caller's GIT_DIR / GIT_INDEX_FILE (e.g. from a hook) aim these at a real repo.
+        nogit = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        subprocess.run(["git", "init", "-q", repo], check=True, env=nogit)
         st = stores_for(os.path.join(repo, "deep"), cx)
         check("stores_for: codex falls back to the git root",
               st["project"] == codex_project_store(os.path.realpath(repo), cx["agent"]["codex_home"]))
@@ -1283,11 +1287,11 @@ store = "/tmp/beta-store"
         sw = os.path.realpath(os.path.join(d, "sw"))
         main = os.path.join(sw, "proj", "app")
         os.makedirs(main)
-        gitenv = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
+        gitenv = dict(nogit, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
                       GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
 
         def git(*a, cwd=main):
-            subprocess.run(["git", "-C", cwd] + list(a), check=True, env=gitenv,
+            subprocess.run(["git", "-c", "commit.gpgsign=false", "-C", cwd] + list(a), check=True, env=gitenv,
                            capture_output=True)
         git("init", "-q")
         os.makedirs(os.path.join(main, "src", "deep"))
@@ -1327,7 +1331,7 @@ store = "/tmp/beta-store"
         finally:
             os.environ["PATH"] = old_path
         bare = os.path.join(sw, "bare.git")
-        subprocess.run(["git", "init", "-q", "--bare", bare], check=True, capture_output=True)
+        subprocess.run(["git", "init", "-q", "--bare", bare], check=True, capture_output=True, env=nogit)
         check("scope_for: bare repo resolves to None", scope_for(bare, scfg) is None)
         rc = subprocess.run([sys.executable, os.path.realpath(__file__), "--scope", "--cwd", outside],
                             env=dict(os.environ, HOME=d, SESSION_NOTES_CONFIG=f),

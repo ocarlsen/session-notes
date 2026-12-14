@@ -36,10 +36,11 @@ skip them silently (the core reflection, Steps 1 to 7, and the lock release in S
 Step 2b's skill-feedback capture is memory capture, not workflow policy, so it stays on). If the
 config command fails or no checkout can be found, treat the pack as off and say so once.
 
-**Scope manifest and skill addendum (read both before anything scope-specific).** In the same
-JSON, the current scope is what `python3 $SESSION_NOTES/bin/notes_config.py --scope` prints
-(`name`, `root`, `store`, `manifest`; all null means global only). It also resolves a linked git
-worktree kept outside the scope root; never match the cwd against the roots by hand. If that scope's `manifest` is non-empty, read that file FIRST,
+**Scope manifest and skill addendum (read both before anything scope-specific).** The current
+scope is what `python3 $SESSION_NOTES/bin/notes_config.py --scope` prints (`name`, `root`,
+`store`, `manifest`; all null means global only). It also resolves a linked git worktree kept
+outside the scope root; never match the cwd against the roots by hand. If that scope's
+`manifest` is non-empty, read that file FIRST,
 before Step 0. It is the scope's own list of helpers, routing rules and checks for this skill;
 where it declares something, use it in place of the generic behavior at the step that says "if
 the manifest declares ...". A scope with no manifest, or a manifest that does not exist, gets the
