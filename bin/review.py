@@ -72,6 +72,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime, timezone
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -123,7 +124,7 @@ def _review_dir(owner, repo, pr, cfg):
 
 
 def _pr_view(gh, main, pr, owner_repo=None):
-    args = ["pr", "view", str(pr), "--json", "number,headRefOid,state,url,title,body,files"]
+    args = ["pr", "view", str(pr), "--json", "number,headRefOid,headRefName,isCrossRepository,state,url,title,body,files"]
     if owner_repo:
         args += ["-R", owner_repo]
     try:
@@ -133,6 +134,62 @@ def _pr_view(gh, main, pr, owner_repo=None):
     if not isinstance(view, dict) or not wt._SHA.match(view.get("headRefOid") or ""):
         raise wt.Die(1, "gh pr view returned no usable head sha for PR %s" % pr)
     return view
+
+# GitHub's API can lag a push by seconds; prepare waits this long for it to agree with the
+# local tip of the PR's branch before it refuses.
+HEAD_WAIT_TOTAL = 20.0
+HEAD_WAIT_STEP = 2.0
+_REPO_GIT_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX",
+                 "GIT_OBJECT_DIRECTORY", "GIT_NAMESPACE")
+
+
+def _clean_git(repo, *args):
+    """(rc, stdout) of git in `repo` with any caller repo-pointing GIT_* variables dropped."""
+    env = {k: v for k, v in os.environ.items() if k not in _REPO_GIT_ENV}
+    try:
+        r = subprocess.run(["git", "-C", repo] + list(args), capture_output=True, timeout=60,
+                           env=env)
+    except (OSError, subprocess.SubprocessError):
+        return None, ""
+    return r.returncode, r.stdout.decode("utf-8", errors="replace").strip()
+
+
+def local_branch_tip(repo, branch):
+    """Full sha of local branch `branch` in `repo`, or None when there is no such branch."""
+    if not branch:
+        return None
+    rc, out = _clean_git(repo, "rev-parse", "--verify", "-q", "refs/heads/%s^{commit}" % branch)
+    return out if rc == 0 and wt._SHA.match(out) else None
+
+
+def settle_head(gh, main, pr, view, owner_repo):
+    """The PR view whose head agrees with the local tip of its branch.
+
+    GitHub's API can still report the previous head right after a push. With a local copy of
+    the head branch, re-query with a short backoff until they agree; refuse if they never do.
+    No local copy (or a fork PR): the API view is used as is.
+    """
+    branch = view.get("headRefName")
+    tip = None if view.get("isCrossRepository") else local_branch_tip(main, branch)
+    if not tip:
+        return view
+    deadline = time.monotonic() + HEAD_WAIT_TOTAL
+    while view["headRefOid"] != tip and time.monotonic() < deadline:
+        time.sleep(HEAD_WAIT_STEP)
+        view = _pr_view(gh, main, pr, owner_repo)
+    api = view["headRefOid"]
+    if api == tip:
+        return view
+    rc, _ = _clean_git(main, "merge-base", "--is-ancestor", api, tip)
+    if rc == 0:
+        why = "the local tip is ahead: it has not reached GitHub yet (push it, or wait and retry)"
+    else:
+        rc, _ = _clean_git(main, "merge-base", "--is-ancestor", tip, api)
+        why = ("the local branch is behind GitHub (pull it)" if rc == 0 else
+               "the local branch and GitHub have diverged")
+    raise wt.Die(1, "PR #%s: GitHub's head %s does not match the local tip %s of branch %s after "
+                    "waiting %ds; %s. Nothing was prepared."
+                 % (pr, api, tip, branch, int(HEAD_WAIT_TOTAL), why))
 
 
 def round_notice(changes):
@@ -528,6 +585,9 @@ def build_prompt(check_output, contract, title, body, repo_path, sha, diff, diff
     parts.append("## Your instructions\n\n%s" % INSTRUCTIONS)
     parts.append("## The spec it implements (PR title and body)\n\nTitle: %s\n\n%s\n"
                  % (title, (body or "").strip() or "(empty PR body)"))
+    parts.append("## Head sha under review\n\n**%s**\n\nStart your reply with the line "
+                 "`Head sha read: %s` so the session can see which commit you reviewed. If "
+                 "what you read does not match this sha, say so and stop.\n" % (sha, sha))
     parts.append("## Where the code is\n\nLocal repo: %s\nHead sha: %s\n\nRead files at that sha "
                  "with `git -C %s show %s:<path>` for context beyond the diff.\n"
                  % (repo_path, sha, repo_path, sha))
@@ -547,6 +607,7 @@ def cmd_prepare(args, cfg):
         raise wt.Die(1, "PR #%s is %s, not OPEN" % (view["number"], view.get("state")))
     owner, repo = wt._owner_repo(view.get("url"))
     orp = "%s/%s" % (owner, repo)
+    view = settle_head(gh, main, args.pr, view, orp)
     sha = view["headRefOid"]
     num = view["number"]
     try:
@@ -561,6 +622,12 @@ def cmd_prepare(args, cfg):
         raise wt.Die(1, "gh failed: %s" % exc)
     if not login:
         raise wt.Die(1, "gh api user returned no login")
+    # The diff must be of the head recorded below: a head that moved while it was fetched
+    # means the diff and the sha could disagree, so refuse rather than guess.
+    again = _pr_view(gh, main, args.pr, orp)["headRefOid"]
+    if again != sha:
+        raise wt.Die(1, "PR #%s: the head changed from %s to %s while preparing; run prepare "
+                        "again. Nothing was prepared." % (num, sha, again))
     comments = comments if isinstance(comments, list) else []
     total, changes = count_rounds(comments, login)
 
@@ -1907,6 +1974,79 @@ def selftest():
               rc == 1 and "models.claude.reviewer_docs.effort" in err and "'max'" in err, (rc, err))
         with open(cfgfile, "w") as fh:
             fh.write(base_cfg)
+
+        # ---- stale API head right after a push (#297); throwaway repo, stubbed GitHub
+        stale = os.path.join(T, "stale")
+        os.makedirs(stale)
+        sg = lambda *a: subprocess.run(["git", "-C", stale] + list(a), check=True,
+                                       capture_output=True, text=True).stdout.strip()
+        sg("init", "-q", "-b", "feat-x")
+        sg("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "one")
+        old_tip = sg("rev-parse", "HEAD")
+        sg("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "two")
+        new_tip = sg("rev-parse", "HEAD")
+        os.chdir(stale)
+        real_view, real_sleep = _pr_view, time.sleep
+        sleeps = []
+
+        def seq_view(heads, branch="feat-x"):
+            seq = list(heads)
+
+            def fake(gh_, main_, pr_, owner_repo=None):
+                h = seq.pop(0) if len(seq) > 1 else seq[0]
+                return {"number": 7, "headRefOid": h, "headRefName": branch, "state": "OPEN",
+                        "isCrossRepository": False, "title": "t", "body": "b",
+                        "url": "https://github.com/example/proj/pull/7", "files": []}
+            return fake
+
+        globals()["_pr_view"] = seq_view([old_tip, old_tip, new_tip])
+        time.sleep = sleeps.append
+        shutil.rmtree(sdir, ignore_errors=True)
+        rc, out, err = run("prepare", "7")
+        meta = json.load(open(os.path.join(sdir, "meta.json"))) if rc == 0 else {}
+        pr_text = open(os.path.join(sdir, "prompt.md")).read() if rc == 0 else ""
+        check("stale head: API lags then catches up, prepare records the new head",
+              rc == 0 and meta.get("head_sha") == new_tip and sleeps, (rc, err, meta, sleeps))
+        check("stale head: the prompt shows the sha and asks the reviewer to state it",
+              "**%s**" % new_tip in pr_text and "Head sha read: %s" % new_tip in pr_text)
+        # GIT_DIR in the caller's env must not redirect the local-branch lookup
+        os.environ["GIT_DIR"] = os.path.join(T, "nowhere")
+        check("stale head: a caller GIT_DIR does not redirect the branch lookup",
+              local_branch_tip(stale, "feat-x") == new_tip)
+        del os.environ["GIT_DIR"]
+
+        shutil.rmtree(sdir, ignore_errors=True)
+        clock = [0.0]
+        globals()["_pr_view"] = seq_view([old_tip])
+        real_mono = time.monotonic
+        time.monotonic = lambda: clock[0]
+        time.sleep = lambda n: clock.__setitem__(0, clock[0] + n)
+        rc, out, err = run("prepare", "7")
+        check("stale head: API never catches up is refused naming both shas, nothing written",
+              rc == 1 and old_tip in err and new_tip in err and "not reached GitHub" in err
+              and not os.path.exists(sdir), (rc, err))
+        globals()["_pr_view"] = seq_view([new_tip])
+        sg("update-ref", "refs/heads/feat-x", old_tip)
+        clock[0] = 0.0
+        rc, out, err = run("prepare", "7")
+        check("stale head: a local branch behind GitHub is refused as behind",
+              rc == 1 and "behind GitHub" in err and not os.path.exists(sdir), (rc, err))
+        sg("update-ref", "refs/heads/feat-x", new_tip)
+        # no local branch of that name: old behavior, the API head is taken as is
+        globals()["_pr_view"] = seq_view([old_tip], branch="no-such-branch")
+        rc, out, err = run("prepare", "7")
+        meta = json.load(open(os.path.join(sdir, "meta.json"))) if rc == 0 else {}
+        check("stale head: no local branch keeps today's behavior",
+              rc == 0 and meta.get("head_sha") == old_tip, (rc, err))
+        # the head moving between the view and the diff is refused
+        shutil.rmtree(sdir, ignore_errors=True)
+        globals()["_pr_view"] = seq_view([old_tip, new_tip], branch="no-such-branch")
+        rc, out, err = run("prepare", "7")
+        check("stale head: a head that moves while preparing is refused, nothing written",
+              rc == 1 and "changed from" in err and not os.path.exists(sdir), (rc, err))
+        globals()["_pr_view"] = real_view
+        time.sleep, time.monotonic = real_sleep, real_mono
+        os.chdir(repo)
 
     BINDIR = saved_bindir
     os.chdir(saved_cwd)
