@@ -123,6 +123,14 @@ pre_commit = false
 index_feedback_cap = 110
 index_other_cap = 80
 
+[em_dash]
+# hooks/em_dash_guard.py already skips CLAUDE.md, MEMORY.md, RESUME.md and any path under
+# /.claude/, /memory/, /.backups/ or /logs/. These lists ADD to that, never replace it.
+# Exact file names the guard never flags, e.g. ["LEDGER.md"].
+skip_basenames = []
+# Substrings of the absolute path the guard never flags, e.g. ["/scratch-notes/"].
+skip_path_fragments = []
+
 [checkout_guard]
 # hooks/checkout_guard.py: a PreToolUse guard that refuses edits to tracked files in a repo's
 # main checkout while it is on the default branch, a raw `gh pr merge`, and destructive git

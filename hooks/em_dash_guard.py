@@ -21,7 +21,9 @@ Scope by design:
 
 Advisory, not blocking: it never undoes the write and never rewrites prose (a justified
 em dash or a code string must survive). Always exits 0; any error is silent so a guard
-hiccup can never break a write. Edit the sets below to fit your own rule.
+hiccup can never break a write. Edit the sets below to fit your own rule, or add skips
+without editing this file: config [em_dash] skip_basenames (exact file names) and
+skip_path_fragments (substrings of the path) add to the built-in lists, never replace them.
 
     python3 em_dash_guard.py --selftest
 """
@@ -40,6 +42,21 @@ _SKIP_FRAGMENTS = ("/.claude/", "/memory/", "/.backups/", "/logs/")
 _PROSE_EXTS = (".html", ".htm", ".txt", ".md")
 
 
+def _extra_skips():
+    """(basenames, fragments) the user's config ADDS to the built-in lists. Any error
+    (no notes_config, unreadable or invalid config) means no extras: the built-in lists
+    still apply and the guard never blocks a write."""
+    try:
+        bin_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "bin")
+        if bin_dir not in sys.path:
+            sys.path.insert(0, bin_dir)
+        import notes_config
+        cfg = notes_config.load()["em_dash"]
+        return set(cfg["skip_basenames"]), tuple(cfg["skip_path_fragments"])
+    except Exception:
+        return set(), ()
+
+
 def _in_scope(path):
     if not path:
         return False
@@ -47,9 +64,10 @@ def _in_scope(path):
     if not low.endswith(_PROSE_EXTS):
         return False
     base = os.path.basename(path)
-    if base in _SKIP_BASENAMES:
+    extra_bases, extra_frags = _extra_skips()
+    if base in _SKIP_BASENAMES or base in extra_bases:
         return False
-    if any(frag in path for frag in _SKIP_FRAGMENTS):
+    if any(frag in path for frag in _SKIP_FRAGMENTS + extra_frags):
         return False
     return True
 
@@ -234,6 +252,27 @@ def selftest():
             "*** Begin Patch\n*** Add File: docs/a.md\n+" + dash + "\n*** End Patch"}})
         check("apply_patch relative prose path resolved and flagged", rel is not None
               and "/work/proj/docs/a.md" in rel["hookSpecificOutput"]["additionalContext"])
+        cfgf = os.path.join(home, "cfg.toml")
+        with open(cfgf, "w") as fh:
+            fh.write('[em_dash]\nskip_basenames = ["LEDGER.md"]\n'
+                     'skip_path_fragments = ["/scratch-notes/"]\n')
+        os.environ["SESSION_NOTES_CONFIG"] = cfgf
+
+        def w(path):
+            return check_payload({"tool_name": "Write",
+                                  "tool_input": {"file_path": path, "content": dash}})
+        check("configured basename skipped", w("/tmp/x/LEDGER.md") is None)
+        check("configured fragment skipped", w("/tmp/scratch-notes/a.md") is None)
+        check("built-in basename still skipped with config", w("/tmp/x/RESUME.md") is None)
+        check("built-in fragment still skipped with config", w("/tmp/memory/a.md") is None)
+        check("other prose still flagged with config", w("/tmp/x/other.md") is not None)
+        with open(cfgf, "w") as fh:
+            fh.write('[em_dash]\nskip_basenames = "LEDGER.md"\n')
+        check("bad config fails open to built-ins",
+              w("/tmp/x/LEDGER.md") is not None and w("/tmp/x/RESUME.md") is None)
+        os.environ["SESSION_NOTES_CONFIG"] = os.path.join(home, "none.toml")
+        check("unset config is the old behavior",
+              w("/tmp/x/LEDGER.md") is not None and w("/tmp/scratch-notes/a.md") is not None)
         many = "\n".join([dash] * 15)
         big = check_payload({"tool_name": "Write",
                              "tool_input": {"file_path": page, "content": many}})
