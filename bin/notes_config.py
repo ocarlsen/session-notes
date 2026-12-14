@@ -144,6 +144,12 @@ DEFAULTS = {
         # normal; an unreadable one is an error. Empty = no addendum.
         "local": "~/.config/session-notes/rules.local.md",
     },
+    "skills": {
+        # A folder of per-skill addenda: <local_dir>/<skill>.md (reflect.md, refresh.md). The
+        # skill reads it after its own conventions, and it wins on conflict. A missing folder
+        # or file is reported by nightly_check, never a crash. Empty = off.
+        "local_dir": "",
+    },
     "workflow": {
         # Opt-in workflow pack (rules/workflow.md + rules/review-contract.md). Off = only
         # rules/core.md loads as always-on rules.
@@ -750,6 +756,10 @@ def _resolve(cfg, base=None, env=None):
     # Empty means no addendum, like handoff.build_note.
     local = cfg["rules"]["local"]
     cfg["rules"]["local"] = _abs(local, base) if local.strip() else ""
+    ld = cfg["skills"]["local_dir"]
+    if not isinstance(ld, str):
+        raise ConfigError("skills.local_dir must be a path string, got %r" % (ld,))
+    cfg["skills"]["local_dir"] = _abs(ld, base) if ld.strip() else ""
     files = []
     for i, b in enumerate(cfg["budget_file"]):
         if not isinstance(b, dict) or set(b) != {"path", "bytes"}:
@@ -1088,6 +1098,34 @@ store = "/tmp/beta-store"
             check("non-string manifest refused", False)
         except ConfigError as exc:
             check("non-string manifest refused", "manifest" in str(exc))
+        with open(f, "w") as fh:
+            fh.write("")
+        check("skills.local_dir defaults to empty (off)", load(f)["skills"]["local_dir"] == "")
+        with open(f, "w") as fh:
+            fh.write('[skills]\nlocal_dir = "~/skill-addenda"\n')
+        want_ld = os.path.join(os.path.expanduser("~"), "skill-addenda")
+        check("skills.local_dir: ~ expanded", load(f)["skills"]["local_dir"] == want_ld)
+        saved, _tomllib = _tomllib, None
+        try:
+            ld3 = load(f)["skills"]["local_dir"]
+        finally:
+            _tomllib = saved
+        check("skills.local_dir parsed by the 3.9 fallback parser too", ld3 == want_ld)
+        for bad in ('[skills]\nlocal_dir = 3\n', '[skills]\nlocal_dirr = "x"\n'):
+            with open(f, "w") as fh:
+                fh.write(bad)
+            for use_mini in (False, True):
+                saved = _tomllib
+                if use_mini:
+                    _tomllib = None
+                try:
+                    load(f)
+                    check("bad skills table %r refused (mini=%s)" % (bad, use_mini), False)
+                except ConfigError as exc:
+                    check("bad skills table %r refused (mini=%s)" % (bad, use_mini),
+                          "skills" in str(exc))
+                finally:
+                    _tomllib = saved
         dangling = os.path.join(d, "dangling.toml")
         os.symlink(os.path.join(d, "gone.toml"), dangling)
         try:

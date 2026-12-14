@@ -25,6 +25,15 @@ python3 $SESSION_NOTES/bin/notes_config.py
 the global store. Do not hardcode scope names or paths here: a new scope must refresh correctly
 with zero skill edits.
 
+**Scope manifest and skill addendum.** If the current scope's `manifest` (same JSON) is
+non-empty and exists, read it now: it may declare a live-files section (exactly what to re-read
+for this scope) and a subject pick-up chain; where it does, use those in Steps 2 and 3 in place
+of the generic discovery below. No manifest, or a missing file, means the generic behavior (say
+once if a configured manifest was missing). Then, if `skills.local_dir` is non-empty and
+`<skills.local_dir>/refresh.md` exists, read it: it is the user's addendum and wins on conflict.
+Step 4 says so in one line only when a configured manifest or addendum was missing; a clean
+read stays silent.
+
 ## Step 2: re-read the files for that scope (use the Read tool on each that exists)
 
 **Always (global store):**
@@ -36,6 +45,7 @@ boot-prefix state that can have gone stale.)
 
 **Current scope, if any:**
 - `<scope store>/MEMORY.md` and `<scope store>/RESUME.md`
+- every other live file the manifest's live-files section lists, if it has one
 
 **The nearest CLAUDE.md files:** walk up from the cwd to the home directory, plus the global
 `<claude_home>/CLAUDE.md`, reading each folder-root `CLAUDE.md` (or `.claude/CLAUDE.md`) that
@@ -119,7 +129,8 @@ strictly worse carrier than the durable stores reflect already writes.
 
 When the user passed a subject (e.g. `/refresh billing`), after reloading, search the files just
 read and the scope's memory store (`grep -ril <subject> <store>`) for it, read the matching memory
-files, and peek any sibling whose name or cwd matches. If nothing matches, say so in one line.
+files (and any place the manifest's subject pick-up chain names), and peek any sibling whose name
+or cwd matches. If nothing matches, say so in one line.
 
 ## Step 4: report concisely
 

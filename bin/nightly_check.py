@@ -31,6 +31,7 @@ record could not be written. `status` always exits 0.
 import argparse
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -227,6 +228,7 @@ def _run_checks(env, run, out, checks, models_opener=None):
                 worst = EXIT_FINDINGS
     worst = max_rc(worst, _hooks_check(env, out, checks, kinds))
     worst = max_rc(worst, _environment_check(env, out, checks))
+    worst = max_rc(worst, _skills_config_check(env, out, checks))
     return max_rc(worst, _models_check(env, out, checks, models_opener))
 
 
@@ -259,6 +261,53 @@ def _hooks_check(env, out, checks, kinds):
         out.write("== %s: hook_registration (findings) ==\n%s\n" % (kind, "\n".join(lines)))
         worst = max_rc(worst, EXIT_FINDINGS)
     return worst
+
+
+def _missing(path, want_dir):
+    """True when `path` is definitely absent or the wrong kind (ENOENT, ENOTDIR, a file where a
+    folder belongs and the reverse); False when present; None when it cannot be told (a
+    permission block, e.g. macOS privacy), which is never a finding."""
+    try:
+        st = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return None
+    return not (stat.S_ISDIR(st.st_mode) if want_dir else stat.S_ISREG(st.st_mode))
+
+
+def _skills_config_check(env, out, checks):
+    """A configured `scopes[].manifest` or `[skills] local_dir` that does not exist is a finding:
+    /reflect and /refresh read them and skip a missing one silently, so this is the only place the
+    skip shows. Runs once (both agents share the config). Silent when all is present or unset.
+    Returns 0, 1 or 3."""
+    try:
+        cfg = notes_config.load(env=dict(env))
+        lines, notes = [], []
+        wanted = [("MANIFEST %s" % s["name"], s["manifest"], False)
+                  for s in cfg["scopes"] if s["manifest"]]
+        if cfg["skills"]["local_dir"]:
+            wanted.append(("SKILL ADDENDA", cfg["skills"]["local_dir"], True))
+        for label, path, want_dir in wanted:
+            gone = _missing(path, want_dir)
+            if gone:
+                lines.append("%s: %s does not exist (the skills skip it silently)" % (label, path))
+            elif gone is None:
+                notes.append("NOTE %s: could not check %s" % (label, path))
+    except Exception as exc:  # a crash of THIS check; the others already ran
+        checks.append({"agent": "all", "check": "skills_config", "status": "crashed", "findings": 0})
+        out.write("== all: skills_config (CRASHED %s: %s) ==\n" % (type(exc).__name__, exc))
+        return 1
+    if not lines:
+        if notes:   # could-not-check: shown, never a finding
+            checks.append({"agent": "all", "check": "skills_config", "status": "clean",
+                           "findings": 0, "notes": notes})
+            out.write("== all: skills_config (note) ==\n%s\n" % "\n".join(notes))
+        return 0
+    checks.append({"agent": "all", "check": "skills_config", "status": "findings",
+                   "findings": len(lines)})
+    out.write("== all: skills_config (findings) ==\n%s\n" % "\n".join(lines + notes))
+    return EXIT_FINDINGS
 
 
 def _environment_check(env, out, checks):
@@ -535,6 +584,48 @@ def selftest():
               nrc == 0 and "could not check" in nbuf.text
               and nchecks == [{"agent": "all", "check": "environment_render", "status": "clean",
                                "findings": 0}])
+
+        # --- skills_config: a configured scope manifest / skills.local_dir that is missing
+        sd = os.path.join(d, "sk")
+        os.makedirs(os.path.join(sd, "root"))
+        sconf = os.path.join(sd, "config.toml")
+        senv = {"SESSION_NOTES_CONFIG": sconf, "HOME": sd}
+
+        def sk_run(toml):
+            with open(sconf, "w") as fh:
+                fh.write(toml)
+            sbuf, schecks = _Buf(), []
+            return _skills_config_check(senv, sbuf, schecks), sbuf.text, schecks
+
+        src, stext, schecks = sk_run("")
+        check("skills_config: nothing configured: rc 0, silent, no row",
+              src == 0 and stext == "" and schecks == [])
+        scope = '[[scopes]]\nname = "s1"\nroot = "%s"\nmanifest = "scope.md"\n' % os.path.join(sd, "root")
+        src, stext, schecks = sk_run(scope)
+        check("skills_config: a missing manifest is a finding naming scope and path",
+              src == EXIT_FINDINGS and "MANIFEST s1: %s" % os.path.join(sd, "root", "scope.md") in stext
+              and schecks == [{"agent": "all", "check": "skills_config", "status": "findings",
+                               "findings": 1}])
+        open(os.path.join(sd, "root", "scope.md"), "w").close()
+        src, stext, schecks = sk_run(scope)
+        check("skills_config: a present manifest: rc 0, silent", src == 0 and stext == "" and schecks == [])
+        ldir = os.path.join(sd, "addenda")
+        src, stext, schecks = sk_run(scope + '[skills]\nlocal_dir = "%s"\n' % ldir)
+        check("skills_config: a missing local_dir is a finding",
+              src == EXIT_FINDINGS and "SKILL ADDENDA: %s" % ldir in stext
+              and schecks[0]["findings"] == 1)
+        open(ldir, "w").close()
+        src, stext, _ = sk_run('[skills]\nlocal_dir = "%s"\n' % ldir)
+        check("skills_config: local_dir that is a file, not a folder, is a finding",
+              src == EXIT_FINDINGS and "SKILL ADDENDA" in stext)
+        os.remove(ldir)
+        os.makedirs(ldir)
+        src, stext, schecks = sk_run(scope + '[skills]\nlocal_dir = "%s"\n' % ldir)
+        check("skills_config: manifest and local_dir present: rc 0, silent",
+              src == 0 and stext == "" and schecks == [])
+        src, stext, schecks = sk_run('[skills]\nlocal_dir = 3\n')
+        check("skills_config: a bad config is a crash of this check (rc 1), not a finding",
+              src == 1 and "CRASHED" in stext and schecks[0]["status"] == "crashed")
 
         # --- models_check: in-process, opener injected, no network
         import models_check as mc

@@ -30,5 +30,8 @@ be an older version without the Codex code. If neither works, stop and say so.
    - Step 2: also run `SESSION_NOTES_AGENT=codex python3 $SESSION_NOTES/bin/live.py show` (live
      context: what other sessions just did; empty in an isolated scope) and carry entries newer
      than the session-start block into the Step 4 delta.
+   - Scope manifest and addendum: read `scopes[].manifest` and `<skills.local_dir>/refresh.md` from
+     `SESSION_NOTES_AGENT=codex python3 $SESSION_NOTES/bin/notes_config.py`, as the skill says.
+     A live file the manifest lists under `~/.claude` is skipped.
    - Step 2b (sibling peek and message): skip.
 3. Report the delta and stop, exactly as its Step 4 says. A `$refresh` never writes.

@@ -36,6 +36,18 @@ skip them silently (the core reflection, Steps 1 to 7, and the lock release in S
 Step 2b's skill-feedback capture is memory capture, not workflow policy, so it stays on). If the
 config command fails or no checkout can be found, treat the pack as off and say so once.
 
+**Scope manifest and skill addendum (read both before anything scope-specific).** In the same
+JSON, the current scope is the configured scope whose `root` contains the cwd (deepest root
+wins); none means global only. If that scope's `manifest` is non-empty, read that file FIRST,
+before Step 0. It is the scope's own list of helpers, routing rules and checks for this skill;
+where it declares something, use it in place of the generic behavior at the step that says "if
+the manifest declares ...". A scope with no manifest, or a manifest that does not exist, gets the
+generic behavior throughout (say once that a configured manifest was missing). Then, if
+`skills.local_dir` is non-empty and `<skills.local_dir>/reflect.md` exists, read it after this
+file's conventions: it is the user's own addendum, and it wins on conflict. Never hardcode a
+scope's helper names or paths in this skill: a new declaration goes in that scope's manifest.
+Step 6 names what was read.
+
 ---
 
 ## Step 0: Check for uncommitted work, FIRST, before anything else
@@ -47,7 +59,7 @@ and proceed to Step 1. Dirty: surface it and resolve BEFORE reflecting. Two situ
 
 **(a) A per-session WORKTREE.** The tree is isolated, so everything dirty is this session's and
 `git add -A` is fine. If the project works through PRs, offer that path rather than a direct
-commit to the main branch. Ask: **"Commit (or open a PR with) this session's changes before
+commit to the main branch (if the manifest declares a commit or PR path, offer that one). Ask: **"Commit (or open a PR with) this session's changes before
 reflecting?"**
 
 **(b) A SHARED checkout.** The dirty tree may contain other sessions' in-flight hunks. **Stage
@@ -57,6 +69,10 @@ yours, peek siblings first (`$SESSION_NOTES/bin/session_peers.py`; a file a live
 visibly mid-flight on goes in the "other" bucket) and ask only about files still unattributed.
 Present the split ("this session's" vs "other/unsure") with a per-concern commit plan and ask:
 **"Commit these before reflecting?"**
+
+If the manifest declares an after-hours or hold guard and it is active, follow what it says
+about offering a commit or push now. If the manifest declares a snapshot step to run before the
+first write, run it here.
 
 Either way: on yes, do it; on "just reflect"/"skip", leave the tree untouched and proceed. Never
 push unless the user asks for the push.
@@ -76,7 +92,10 @@ would tax filing itself, and filing is the behavior we want. Nor is the backlog 
 re-list each turn: this step covers only what THIS session created.
 
 1. **Enumerate from the conversation**: every item this session's own tool calls created. If the
-   project has a tracker you can query, confirm each one's current state there.
+   project has a tracker you can query, confirm each one's current state there. If the manifest
+   declares a filed-items record and a verification command, read the record, union it with any
+   item the conversation shows filed another way, and run the command to confirm each id's state;
+   a manifest that declares neither means this check rests on the conversation alone.
 2. **Decide each one**, and act where the answer is "now":
    - **Small and self-contained**: offer to fix it in-session, with its size named.
    - **Already fixed in passing**: close it now rather than leaving a stale open item.
@@ -98,6 +117,8 @@ From the config printed above and the cwd:
 - **Global memory dir**: `paths.global_store`.
 - **Scope memory dir**: if the cwd is inside a configured scope's `root`, that scope's `store`
   (the deepest matching root wins). Otherwise there is no scope store: only global applies.
+- **Scope routing**: if the manifest declares which kinds of fact belong in the scope store and
+  which in the global store, apply it when you choose where a memory goes.
 - **Project CLAUDE.md**: the folder-root `CLAUDE.md` of the scope root (or the cwd). Both root
   `CLAUDE.md` and `.claude/CLAUDE.md` auto-load; edit whichever exists, never create a second copy.
 - **Global CLAUDE.md**: `<paths.claude_home>/CLAUDE.md`.
@@ -160,6 +181,10 @@ the non-obvious gotcha, the preference expressed, things that exist ONLY in this
 Half-captured (fact in the tracker, reasoning not)? Save only the missing half and **link** to the
 record. It is a valid and common outcome to conclude there's little or nothing to add. Do NOT
 manufacture memories to look thorough. Less, but only the gaps.
+
+If the manifest declares a registry of single-sourced facts (a value that must live in exactly
+one place), check whether this session changed, retired or newly pinned such a value, and update
+the registry the way the manifest says.
 
 ### Step 2b: Skill feedback
 
@@ -332,7 +357,8 @@ Write in this order:
 
 4. **Promotions**: copy to global, delete from project, update both MEMORY.md files.
 
-5. **Deletions**: remove the file and its index line.
+5. **Deletions**: remove the file and its index line. If the manifest declares a delete helper
+   (one that records what was removed), use it instead of a bare delete.
 
 Then check the boot-prefix budget (exit 1 names each file over budget; trim the index or move
 detail into memory bodies):
@@ -350,7 +376,8 @@ hand-offs (one line each); each scope's own RESUME sits beside its store, `@impo
 folder's CLAUDE.md. Refresh whichever scope(s) THIS session touched; touch the global one only
 when a cross-cutting item changed. New scope: create its RESUME and add the `@import`.
 
-- **Peek siblings before writing** (`python3 $SESSION_NOTES/bin/session_peers.py`): it protects
+- **Peek siblings before writing** (`python3 $SESSION_NOTES/bin/session_peers.py`, or the peers
+  helper the manifest declares): it protects
   the write race (merge around a sibling's fresh entry) and stale claims (don't persist "nothing
   in flight" about work a sibling is visibly mid-build on). Peek output is judgment-only; never
   quote or persist it.
@@ -361,6 +388,8 @@ when a cross-cutting item changed. New scope: create its RESUME and add the `@im
   story lives in git, the tracker or memory: write it THERE, point HERE. Test: if a sentence
   doesn't change what the next session DOES, cut it.
 - Keep a light checklist at most, and prune stale `[x]` items.
+- If the manifest declares a RESUME writer, linter or pruner, use them in that order in place of
+  the hand edit and hand trim described here; the rules above still bind what you write.
 - **Over its cap:** when the RESUME is over its cap (`resume_bytes` in the config's
   `[budgets]`), hand-trim it in this step. `python3 $SESSION_NOTES/bin/boot_budget.py check` lists every
   file over its cap.
@@ -387,6 +416,10 @@ conversation itself does not carry across sessions.
 Brief list: files created/updated/deleted and where; CLAUDE.md changes; promotions. One short
 sentence per item. No paragraphs.
 
+**Always name what this reflect read**: one line, `scope manifest: <path or none>; skill
+addendum: <path or none>`. A configured manifest or addendum that was missing says so here
+(`<path> (missing)`), so a skipped read is never silent.
+
 **Always include the Step 2b canary line**: `skill feedback: N skills used, M rows logged`, even
 when both are zero (N/M derived as Step 2b describes, never counted by feel). If `propose` (Step
 2b, item 6) found a qualifying habit for any skill, name it and the exact
@@ -404,7 +437,9 @@ because <reason + size>**.
 For each memory store this reflect wrote to (global and scope): if the store directory is inside
 a git repo, show `git -C <store> -c pager.diff=false diff --stat` plus the untracked files, and
 offer to commit them with a one-line message. Stage only the files this reflect touched. **Never
-push without the user's ask.** Not a git repo: skip silently.
+push without the user's ask.** Not a git repo: skip silently. If the manifest declares a commit
+path for a tracked CLAUDE.md or other scope file this reflect edited, follow it, including any
+refusal it returns (leave the file as is and let Step 8 warn).
 
 ---
 
@@ -423,6 +458,9 @@ lose, kill or clobber something:
    name the files, offer to commit now.
 2. **A background job/agent/build/deploy this session started is still running**: exit kills it.
 3. **An open worktree with un-merged work**: FYI, not a hard blocker.
+4. **An open PR this session still owns**: if the manifest declares an owned-PR check, RUN it,
+   never answer from memory. A non-zero exit (owns one, or could not tell) names each PR and
+   passes on the check's own handover line. No declared check: skip this case.
 
 Do NOT flag safe-by-design states: an uncommitted memory store the user declined to commit, or
 another session's dirty files.
