@@ -268,11 +268,11 @@ def worktree_problem(repo):
     if git_dir == common:
         return None
     if os.path.basename(common) != ".git":
-        return ("codex_hooks: %s is a linked worktree of a bare repository; install from a "
+        return ("session-notes: %s is a linked worktree of a bare repository; install from a "
                 "clone that is not a worktree (a worktree is deleted when its change merges, "
-                "and the hooks would point at it)" % repo)
-    return ("codex_hooks: %s is a linked git worktree; install from the main checkout (%s) "
-            "(a worktree is deleted when its change merges, and the hooks would point at it)"
+                "and the links and hooks would point at it)" % repo)
+    return ("session-notes: %s is a linked git worktree; install from the main checkout (%s) "
+            "(a worktree is deleted when its change merges, and the links and hooks would point at it)"
             % (repo, os.path.dirname(common)))
 
 

@@ -15,6 +15,22 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+_COPY = []
+
+
+def install_sh():
+    """install.sh from a .git-free copy of this checkout: install.sh refuses a linked git worktree
+    (#260), and every wt worktree is one. One copy per run, removed at exit."""
+    if not _COPY:
+        import atexit
+        import shutil
+        d = os.path.realpath(tempfile.mkdtemp(prefix="sn-install-copy-"))
+        atexit.register(shutil.rmtree, d, True)
+        shutil.copytree(ROOT, os.path.join(d, "repo"), ignore=shutil.ignore_patterns(".git", "__pycache__"))
+        _COPY.append(os.path.join(d, "repo", "install.sh"))
+    return _COPY[0]
 BIN, HOOKS = os.path.join(ROOT, "bin"), os.path.join(ROOT, "hooks")
 sys.path.insert(0, BIN)
 sys.path.insert(0, HOOKS)
@@ -371,7 +387,7 @@ def test_install_dry_run(tmp):
     seed_old(b)
     before = snap(b.home)
     env = dict(b.env, PATH=os.pathsep.join([os.path.dirname(shutil.which("python3") or "/usr/bin/python3"), "/usr/bin", "/bin"]))
-    p = subprocess.run(["sh", os.path.join(ROOT, "install.sh"), "--dry-run"], cwd=b.home, env=env, capture_output=True,
+    p = subprocess.run(["sh", install_sh(), "--dry-run"], cwd=b.home, env=env, capture_output=True,
                        text=True, stdin=subprocess.DEVNULL, timeout=180)
     out = p.stdout
     check("install.sh --dry-run: shows the global store plan with the every-folder message, writes nothing",
@@ -383,7 +399,7 @@ def test_install_dry_run(tmp):
     check("install.sh --dry-run: registers launch_warning on Claude's SessionStart",
           "hooks/launch_warning.py" in out and '"matcher": "startup|resume"' in out)
     bs = Box(tmp, "inst-single", codex=False)
-    p = subprocess.run(["sh", os.path.join(ROOT, "install.sh"), "--dry-run"], cwd=bs.home, env=dict(env, HOME=bs.home,
+    p = subprocess.run(["sh", install_sh(), "--dry-run"], cwd=bs.home, env=dict(env, HOME=bs.home,
                        SESSION_NOTES_CONFIG=bs.cfg), capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=180)
     check("install.sh --dry-run with one agent: says nothing to share yet",
           "only one agent's home was found" in p.stdout, p.stdout[-500:])

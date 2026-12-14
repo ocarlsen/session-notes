@@ -212,6 +212,47 @@ def main():
               and os.path.islink(os.path.join(mid1.home, ".codex", "skills", "reflect")))
         check("codex uninstalled first: the Claude skills are intact",
               sorted(os.listdir(os.path.join(mid2.home, ".claude", "skills"))) == skills)
+
+        # --- a linked git worktree is refused by either agent's install, before any write (#260) ---
+        gitrepo = os.path.join(tmp, "gitrepo")
+        shutil.copytree(ROOT, gitrepo, ignore=shutil.ignore_patterns(".git", "__pycache__"))
+        gitenv = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        gitc = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
+        for cmd in (["git", "init", "-q", "-b", "main"], ["git", "add", "-A"], gitc + ["commit", "-q", "-m", "x"]):
+            subprocess.run(cmd, cwd=gitrepo, env=gitenv, check=True, capture_output=True)
+        gitwt = os.path.join(tmp, "gitwt")
+        subprocess.run(["git", "worktree", "add", "-q", "-b", "side", gitwt], cwd=gitrepo, env=gitenv,
+                       check=True, capture_output=True)
+        for flag in ("--claude", "--codex"):
+            for repo_dir, label, want in ((gitwt, "a linked worktree", 1), (gitrepo, "a plain clone", 0)):
+                b = Box(tmp, "wt%s%d" % (flag.strip("-"), want), repo_dir)
+                rc, out = b.sh(flag, "--dry-run", "--bin-dir", b.bin)
+                check("install.sh %s from %s: %s" % (flag, label, "refused" if want else "accepted"),
+                      (rc == 0) == (want == 0) and ("linked git worktree" in out) == bool(want), (rc, out[-400:]))
+                if want:
+                    check("install.sh %s from a linked worktree: refused before any write or step" % flag,
+                          not b.state() and "would:" not in out, (b.state(), out[-300:]))
+
+        # --- the end-of-install summary of skipped links ---
+        clean = Box(tmp, "skipclean", repo)
+        rc, out = clean.install("--claude")
+        check("a clean Claude install prints no 'Not linked' summary", rc == 0 and "Not linked" not in out, out[-400:])
+        sk = Box(tmp, "skipsome", repo)
+        os.makedirs(os.path.join(sk.home, ".claude", "skills", "reflect"))
+        elsewhere = os.path.join(sk.base, "elsewhere")
+        os.makedirs(elsewhere)
+        os.makedirs(sk.bin, exist_ok=True)
+        os.symlink(elsewhere, os.path.join(sk.bin, "wt"))
+        rc, out = sk.install("--claude")
+        tail = out.split("Not linked", 1)[1] if "Not linked" in out else ""
+        check("a real dir and a foreign symlink in the way are listed once, with the fix, in the summary",
+              rc == 0 and out.count("Not linked") == 1 and "  ~/.claude/skills/reflect\n" in tail
+              and "wt\n" in tail and "move each aside" in tail and "skip: " in out, out[-700:])
+        dry = Box(tmp, "skipdry", repo)
+        os.makedirs(os.path.join(dry.home, ".codex", "skills", "reflect"))
+        rc, out = dry.sh("--codex", "--dry-run")
+        check("a Codex --dry-run lists the skipped skill too",
+              rc == 0 and "Not linked" in out and "~/.codex/skills/reflect" in out.split("Not linked", 1)[1], out[-500:])
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print("\n%d failed" % len(FAILS) if FAILS else "\nall passed")

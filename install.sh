@@ -117,11 +117,10 @@ if [ "$UNINSTALL" = 1 ]; then
   exec python3 "$REPO/bin/uninstall.py" "$@"
 fi
 
-# A linked git worktree is deleted when its change merges: never install Codex hooks from one.
-# The check lives in codex_hooks.py (one source of truth); it prints the message and exits 1.
-if [ "$CODEX" = 1 ]; then
-  python3 "$REPO/bin/codex_hooks.py" check-repo --repo "$REPO" || exit 1
-fi
+# A linked git worktree is deleted when its change merges: never install links or hooks from one
+# (either agent). The check lives in codex_hooks.py (one source of truth); it prints the message
+# and exits 1, before anything is written.
+python3 "$REPO/bin/codex_hooks.py" check-repo --repo "$REPO" || exit 1
 
 # A path under $HOME prints as ~/...: shorter, and the hook commands, which run in a shell,
 # still resolve if the home directory's absolute path changes.
@@ -130,15 +129,30 @@ SHOWN=$(tilde "$REPO")
 
 run() { if [ "$DRY" = 1 ]; then echo "would: $*"; else "$@"; fi; }
 
+# Every dest link() skipped, one per line, for the summary printed when the install ends.
+SKIPPED=""
+note_skip() { SKIPPED="$SKIPPED$(tilde "$1")
+"; }
+
+print_skipped() {
+  [ -n "$SKIPPED" ] || return 0
+  echo
+  echo "Not linked (a real file or a foreign symlink is in the way):"
+  printf '%s' "$SKIPPED" | sed 's/^/  /'
+  echo "To install these, move each aside (or remove the foreign symlink) and run install.sh again."
+}
+trap 'rc=$?; print_skipped; exit $rc' EXIT
+
 link() {  # link SRC DEST: create or refresh a symlink, never clobber a real file
   src=$1 dest=$2
   if [ -L "$dest" ]; then
     case "$(readlink "$dest")" in
       "$REPO"/*) run ln -sfn "$src" "$dest" ;;
-      *) echo "skip: $dest is a symlink to somewhere else (remove it to install)" >&2; return 0 ;;
+      *) echo "skip: $dest is a symlink to somewhere else (remove it to install)" >&2; note_skip "$dest"; return 0 ;;
     esac
   elif [ -e "$dest" ]; then
     echo "skip: $dest exists and is not a symlink (move it aside to install)" >&2
+    note_skip "$dest"
     return 0
   else
     run ln -s "$src" "$dest"
