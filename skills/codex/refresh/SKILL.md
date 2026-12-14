@@ -22,6 +22,7 @@ be an older version without the Codex code. If neither works, stop and say so.
 1. Read `$SESSION_NOTES/skills/codex/ADAPTER.md`: the Codex substitutions.
 2. Read `$SESSION_NOTES/skills/refresh/SKILL.md` in full, and follow it with every substitution
    from the adapter applied. In particular:
+   - The current scope is `python3 $SESSION_NOTES/bin/notes_config.py --scope`.
    - Step 1: the stores are `python3 $SESSION_NOTES/bin/notes_config.py --stores`.
    - Step 2: read `<global>/MEMORY.md`, `<global>/RESUME.md`, `<project>/MEMORY.md`,
      `<project>/RESUME.md` (each that exists), then `~/.codex/AGENTS.md` and each AGENTS.md

@@ -20,8 +20,9 @@ python3 $SESSION_NOTES/bin/notes_config.py
 ```
 
 `paths.global_store` is the global memory store. `scopes` lists each configured scope with its
-`root` (project folder) and `store` (memory dir). The current scope is the configured scope whose
-`root` contains the cwd (deepest root wins); none means bare/global. Every session ALSO reloads
+`root` (project folder) and `store` (memory dir). The current scope is what
+`python3 $SESSION_NOTES/bin/notes_config.py --scope` prints (`name`, `root`, `store`, `manifest`;
+all null means bare/global). It also resolves a linked git worktree kept outside the scope root. Every session ALSO reloads
 the global store. Do not hardcode scope names or paths here: a new scope must refresh correctly
 with zero skill edits.
 
