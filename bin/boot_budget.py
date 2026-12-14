@@ -3099,6 +3099,48 @@ def selftest():
                 check("move the scope out of ~/Documents" in privacy_note_lines()[0],
                       "privacy: scope root inside the protected folder -> 'move the scope'")
                 blind_reset()
+                # shared global store: an import of its MEMORY.md/RESUME.md that sits in a privacy-blocked file
+                # of the ~ boot chain must not read as "boot set does not import"
+                saved_global_claude = global_claude.read_text()
+                saved_cfg = cfg_file.read_text()
+                gnotes = tmp_home / "Documents" / "gnotes.md"
+                _write(cfg_file, saved_cfg + "[global]\nshared = true\n")
+                _write(global_claude, f"# global\n@{gnotes}\n")
+                real_proc_home2 = os.environ.get("HOME")
+                os.environ["HOME"] = str(Path(d) / "prochome2")  # the shared store path expands ~ from the process HOME
+                reload_config()
+                gs_dir = Path(_cfg()["paths"]["global_store"])
+                check(str(gs_dir).startswith(d), "shared global fixture: the shared store sits under the sandbox")
+                if not str(gs_dir).startswith(d):
+                    raise RuntimeError("refusing to write outside the sandbox")
+                try:
+                    gs_mem, gs_res = gs_dir / "MEMORY.md", gs_dir / "RESUME.md"
+                    _write(gs_mem, "- shared index\n")
+                    _write(gs_res, "- shared resume\n")
+
+                    def gs_import_lines():
+                        reload_config()
+                        return [ln for ln in global_store_findings() if "boot set does not import" in ln]
+                    _write(gnotes, f"# notes\n@{gs_mem}\n@{gs_res}\n")
+                    check(gs_import_lines() == [], "shared global: imports reached through a readable chain file -> silent")
+                    _write(gnotes, "# notes: no imports\n")
+                    check(len(gs_import_lines()) == 2 and all(ln.startswith("GLOBAL STORE") for ln in gs_import_lines()),
+                          "shared global control: readable chain file without the imports -> GLOBAL STORE does not import (x2)")
+                    _write(gnotes, f"# notes\n@{gs_mem}\n@{gs_res}\n")
+                    with deny_errno(1, "Documents/gnotes.md"):
+                        got = gs_import_lines()
+                        notes_out = privacy_note_lines()
+                    check(got == [] and len(notes_out) == 1 and notes_out[0].startswith("NOTE ")
+                          and "~/Documents" in notes_out[0],
+                          "shared global: the import hides in a privacy-blocked file -> no 'does not import' line, a NOTE instead")
+                finally:
+                    if real_proc_home2 is None:
+                        os.environ.pop("HOME", None)
+                    else:
+                        os.environ["HOME"] = real_proc_home2
+                    _write(global_claude, saved_global_claude)
+                    _write(cfg_file, saved_cfg)
+                    reload_config()
                 # every finding line the fixtures produce starts with a FINDING_PREFIXES entry
                 _write(fin_root / "CLAUDE.md", "# fin\n")  # unimported again: RESUME NOT LOADED and NATIVE CUT fire
                 reload_config()
