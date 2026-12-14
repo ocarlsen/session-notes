@@ -33,6 +33,7 @@ uses anything fancier fails loudly instead of being half-read.
 
     python3 notes_config.py            # print the resolved config as JSON
     python3 notes_config.py --stores [--cwd DIR]   # this folder's stores, as JSON
+    python3 notes_config.py --scope [--cwd DIR]    # the current scope: name, root, store, manifest
     python3 notes_config.py --live-path           # the live-context file's path
     python3 notes_config.py --model ROLE [--agent claude|codex]
                                                   # `ROLE: model=M effort=E (agent=A)` from [models]
@@ -886,10 +887,62 @@ def model_line(role, agent=None, cfg=None):
     return "%s: model=%s effort=%s (agent=%s)" % (role, m["model"], m["effort"], agent)
 
 
+def _deepest_scope(path, cfg):
+    best = None
+    for s in cfg["scopes"]:
+        if _under(path, s["root"]) and (best is None or len(s["root"]) > len(best["root"])):
+            best = s
+    return best
+
+
+def _main_checkout_path(cwd):
+    """For a cwd inside a linked git worktree: the same relative spot inside the MAIN checkout
+    (main working tree root + cwd's path under the worktree root), else None. A bare repo, a
+    separate git dir, no git, or a failed git call all give None."""
+    import subprocess
+    try:
+        # The question is about cwd, not the caller's repo: drop GIT_DIR and friends (a git hook sets them).
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        out = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel", "--git-common-dir"],
+                             capture_output=True, text=True, timeout=5, env=env)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    lines = out.stdout.splitlines()
+    if out.returncode != 0 or len(lines) != 2:
+        return None
+    top, common = lines[0].strip(), lines[1].strip()
+    if not top or not common:
+        return None
+    common = os.path.realpath(common if os.path.isabs(common) else os.path.join(cwd, common))
+    if os.path.basename(common) != ".git":
+        return None
+    main = os.path.dirname(common)
+    top = os.path.realpath(top)
+    if main == top:
+        return None
+    return os.path.normpath(os.path.join(main, os.path.relpath(cwd, top)))
+
+
+def scope_for(cwd, cfg=None):
+    """The configured scope dict for a working directory, or None. The scope whose root holds
+    cwd wins (deepest root). With none, a cwd inside a linked git worktree is matched by the
+    same spot in its main checkout, so a worktree kept outside the scope root still resolves.
+    The ONE lookup behind stores_for, `--scope` and the skills."""
+    cfg = cfg or load()
+    cwd = os.path.realpath(os.path.expanduser(cwd))
+    best = _deepest_scope(cwd, cfg)
+    if best is None and cfg["scopes"]:
+        alt = _main_checkout_path(cwd)
+        if alt:
+            best = _deepest_scope(alt, cfg)
+    return best
+
+
 def stores_for(cwd, cfg=None):
     """{"agent", "global", "scope", "root", "project"} for a working directory.
 
-    The configured scope whose root holds cwd wins (deepest root). With none, codex
+    The configured scope for cwd wins (scope_for: deepest root, a linked worktree outside the
+    root matched through its main checkout). With none, codex
     mode falls back to the git root of cwd, keyed like a scope, so every repo gets
     its own Codex store with no config. Claude mode has no fallback: Claude Code's
     own per-project folder already keys on the launch folder. `project` is None when no
@@ -898,10 +951,7 @@ def stores_for(cwd, cfg=None):
     cwd = os.path.realpath(os.path.expanduser(cwd))
     out = {"agent": cfg["agent"]["kind"], "global": cfg["paths"]["global_store"],
            "scope": None, "root": None, "project": None}
-    best = None
-    for s in cfg["scopes"]:
-        if _under(cwd, s["root"]) and (best is None or len(s["root"]) > len(best["root"])):
-            best = s
+    best = scope_for(cwd, cfg)
     if best:
         out.update(scope=best["name"], root=best["root"], project=best["store"])
     elif cfg["agent"]["kind"] == "codex":
@@ -1225,12 +1275,70 @@ store = "/tmp/beta-store"
         import subprocess
         repo = os.path.join(d, "repo")
         os.makedirs(os.path.join(repo, "deep"))
-        subprocess.run(["git", "init", "-q", repo], check=True)
+        # Never let a caller's GIT_DIR / GIT_INDEX_FILE (e.g. from a hook) aim these at a real repo.
+        nogit = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        subprocess.run(["git", "init", "-q", repo], check=True, env=nogit)
         st = stores_for(os.path.join(repo, "deep"), cx)
         check("stores_for: codex falls back to the git root",
               st["project"] == codex_project_store(os.path.realpath(repo), cx["agent"]["codex_home"]))
         check("stores_for: claude has no git fallback",
               stores_for(repo, cc)["project"] is None)
+        # scope_for: a linked worktree OUTSIDE the scope root resolves through its main checkout.
+        sw = os.path.realpath(os.path.join(d, "sw"))
+        main = os.path.join(sw, "proj", "app")
+        os.makedirs(main)
+        gitenv = dict(nogit, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
+                      GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
+
+        def git(*a, cwd=main):
+            subprocess.run(["git", "-c", "commit.gpgsign=false", "-C", cwd] + list(a), check=True, env=gitenv,
+                           capture_output=True)
+        git("init", "-q")
+        os.makedirs(os.path.join(main, "src", "deep"))
+        open(os.path.join(main, "src", "deep", "f"), "w").close()
+        git("add", "-A")
+        git("commit", "-q", "-m", "x")
+        outside = os.path.join(sw, "wts", "pipeline")
+        inside = os.path.join(main, "worktrees", "inner")
+        git("worktree", "add", "-q", "-b", "b1", outside)
+        git("worktree", "add", "-q", "-b", "b2", inside)
+        scfg = {"agent": {"kind": "claude"}, "paths": {"global_store": "/g"},
+                "scopes": [{"name": "app", "root": main, "store": "/s", "manifest": ""}]}
+        check("scope_for: main checkout unchanged", (scope_for(main, scfg) or {}).get("name") == "app")
+        check("scope_for: worktree inside the root unchanged",
+              (scope_for(inside, scfg) or {}).get("name") == "app")
+        check("scope_for: worktree outside the root resolves",
+              (scope_for(outside, scfg) or {}).get("name") == "app")
+        check("scope_for: subdir of an outside worktree resolves",
+              (scope_for(os.path.join(outside, "src", "deep"), scfg) or {}).get("name") == "app")
+        st = stores_for(os.path.join(outside, "src"), scfg)
+        check("stores_for: outside worktree gets the scope store",
+              st["scope"] == "app" and st["project"] == "/s" and st["root"] == main, st)
+        plain = os.path.join(sw, "plain")
+        os.makedirs(plain)
+        check("scope_for: plain dir outside resolves to None", scope_for(plain, scfg) is None)
+        other = os.path.join(sw, "other")
+        os.makedirs(other)
+        git("init", "-q", cwd=other)
+        check("scope_for: unrelated repo resolves to None", scope_for(other, scfg) is None)
+        old_path = os.environ["PATH"]
+        os.environ["PATH"] = os.path.join(d, "no-such-bin")
+        try:
+            check("scope_for: git missing resolves to None (and does not raise)",
+                  scope_for(outside, scfg) is None)
+            check("scope_for: git missing leaves plain cwd matching alone",
+                  (scope_for(main, scfg) or {}).get("name") == "app")
+        finally:
+            os.environ["PATH"] = old_path
+        bare = os.path.join(sw, "bare.git")
+        subprocess.run(["git", "init", "-q", "--bare", bare], check=True, capture_output=True, env=nogit)
+        check("scope_for: bare repo resolves to None", scope_for(bare, scfg) is None)
+        rc = subprocess.run([sys.executable, os.path.realpath(__file__), "--scope", "--cwd", outside],
+                            env=dict(os.environ, HOME=d, SESSION_NOTES_CONFIG=f),
+                            capture_output=True, text=True, timeout=60)
+        check("CLI --scope runs and prints the four keys",
+              rc.returncode == 0 and set(json.loads(rc.stdout)) == {"name", "root", "store", "manifest"},
+              (rc.returncode, rc.stdout, rc.stderr))
         try:
             load(f, env={"SESSION_NOTES_AGENT": "gpt"})
             check("bad agent refused", False)
@@ -1817,6 +1925,13 @@ if __name__ == "__main__":
             # The stores this session reads and writes, for the cwd (or --cwd DIR).
             i = sys.argv.index("--cwd") + 1 if "--cwd" in sys.argv else 0
             print(json.dumps(stores_for(sys.argv[i] if i else os.getcwd()), indent=2))
+            sys.exit(0)
+        if "--scope" in sys.argv:
+            # The current scope for the cwd (or --cwd DIR); all null when none applies.
+            i = sys.argv.index("--cwd") + 1 if "--cwd" in sys.argv else 0
+            sc = scope_for(sys.argv[i] if i else os.getcwd())
+            print(json.dumps({k: (sc[k] if sc else None) for k in ("name", "root", "store", "manifest")},
+                             indent=2))
             sys.exit(0)
         if "--model" in sys.argv:
             i = sys.argv.index("--model") + 1

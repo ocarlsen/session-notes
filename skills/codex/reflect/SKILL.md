@@ -26,6 +26,8 @@ be an older version without the Codex code. If neither works, stop and say so.
 
 Codex-specific points that matter most here:
 
+- The current scope (`name`, `root`, `store`, `manifest`) is `python3 $SESSION_NOTES/bin/notes_config.py --scope`;
+  never match the cwd against scope roots by hand.
 - Stores come from `python3 $SESSION_NOTES/bin/notes_config.py --stores` (Codex mode). Create
   the store directory on its first write; an empty or missing store is the normal start.
 - Steps 5 to 5b write through `codex_save.py` only (adapter, "Writing memory"): stage every
