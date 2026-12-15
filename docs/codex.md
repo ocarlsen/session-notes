@@ -83,7 +83,7 @@ sh install.sh --codex --bin-dir ~/.local/bin
 
 It asks `[y/N]` before each step:
 
-1. Link the four Codex skills (`$reflect`, `$refresh`, `$rnr`, `$review`) into `~/.codex/skills/`.
+1. Link the six Codex skills (`$reflect`, `$refresh`, `$rnr`, `$review`, `$deeper`, `$walkthrough`) into `~/.codex/skills/`.
    Then link the commands the rules and `AGENTS.md` tell Codex to run (`wt`, `handoff_session`,
    `session_peers`, `bcast`, `session_bus`, `bus_nudge`, and the memory tools) into `--bin-dir`,
    which must be on the `PATH` your Codex shell sees (the desktop app's `PATH` lacks `~/.local/bin`

@@ -69,60 +69,26 @@ class LiveError(ValueError):
 UNDETERMINED = "undetermined"
 
 
-def _git_facts(cwd):
-    """(main_checkout, toplevel) of the repo holding cwd, (None, None) when cwd is not in a
-    git work tree, or raises OSError/subprocess.SubprocessError for ANY other answer: git
-    missing or hung, a non-zero exit that is not "not a git repository" (dubious ownership,
-    a moved main checkout), or output that is not exactly two absolute paths (an old git).
-    Fail closed: the caller then reads and writes nothing.
-    Every GIT_* variable is dropped so an inherited GIT_DIR cannot answer for another repo,
-    and LC_ALL=C keeps the "not a git repository" message in English."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env["LC_ALL"] = "C"
-    out = subprocess.run(["git", "-C", cwd, "rev-parse", "--path-format=absolute",
-                          "--git-common-dir", "--show-toplevel"],
-                         capture_output=True, text=True, timeout=5, env=env)
-    lines = out.stdout.splitlines()
-    if out.returncode != 0:
-        if "not a git repository" in out.stderr:
-            return None, None
-        raise subprocess.SubprocessError("git rev-parse exited %d: %s"
-                                         % (out.returncode, out.stderr.strip()[:200]))
-    if len(lines) != 2 or not all(os.path.isabs(x) for x in lines):
-        raise subprocess.SubprocessError("unexpected git rev-parse output: %r" % out.stdout[:200])
-    common, top = os.path.realpath(lines[0]), os.path.realpath(lines[1])
-    main = os.path.dirname(common) if os.path.basename(common) == ".git" else top
-    return main, top
-
-
-def _deepest(path, scopes):
-    best = None
-    for s in scopes:
-        r = os.path.realpath(s["root"])
-        if notes_config._under(path, r) and (best is None or len(r) > best[0]):
-            best = (len(r), s)
-    return best[1] if best else None
-
-
 def scope_for(cwd, cfg=None):
     """(tag, mode, path) for a working directory. path is None when mode is "none".
 
-    A LINKED git worktree always belongs to the scope of its MAIN checkout, wherever wt.py
-    or git put it (even under another scope's root); any other folder is matched by its own
-    path. If git cannot answer cleanly (see _git_facts), the result is mode "none" with tag
-    UNDETERMINED, even inside a shared scope: fail closed, read and write nothing."""
+    The scope comes from notes_config.scope_from_facts, the one rule (a LINKED git worktree
+    belongs to its MAIN checkout's scope, any other folder to its own path). Unlike
+    notes_config.scope_for, if git cannot answer cleanly (see notes_config.git_facts) the
+    result is mode "none" with tag UNDETERMINED, even inside a shared scope: fail closed,
+    read and write nothing."""
     cfg = cfg or notes_config.load()
     cwd = os.path.realpath(os.path.expanduser(cwd))
-    main = top = None
+    facts = (None, None)
     if os.path.isdir(cwd):
         try:
-            main, top = _git_facts(cwd)
+            facts = notes_config.git_facts(cwd)
         except (OSError, subprocess.SubprocessError):
             return UNDETERMINED, "none", None
-    linked = bool(main) and main != top
-    hit = _deepest(main if linked else cwd, cfg["scopes"])
+    hit = notes_config.scope_from_facts(cwd, facts, cfg)
     if hit:
         return _scope_result(hit, cfg)
+    main = facts[0]
     tag = os.path.basename(main) if main else "unscoped"
     return tag or "unscoped", "shared", cfg["live"]["path"]
 
@@ -348,26 +314,27 @@ def selftest():
         d = os.path.realpath(d)
         for sub in ("recipes", "fin", "client", "plain", "repo-x"):
             os.makedirs(os.path.join(d, sub))
+        genv = notes_config.git_env()  # a caller's GIT_DIR must never reach these repos
         gitc = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com"]
         for sub in ("repo-x", "recipes", "fin", "client"):
-            subprocess.run(gitc + ["init", "-q", os.path.join(d, sub)], check=True)
+            subprocess.run(gitc + ["init", "-q", os.path.join(d, sub)], check=True, env=genv)
             subprocess.run(gitc + ["-C", os.path.join(d, sub), "commit", "-q", "--allow-empty",
-                                   "-m", "init"], check=True)
+                                   "-m", "init"], check=True, env=genv)
         os.makedirs(os.path.join(d, "work"))
-        subprocess.run(gitc + ["init", "-q", os.path.join(d, "work", "client")], check=True)
+        subprocess.run(gitc + ["init", "-q", os.path.join(d, "work", "client")], check=True, env=genv)
         subprocess.run(gitc + ["-C", os.path.join(d, "work", "client"), "commit", "-q",
-                               "--allow-empty", "-m", "init"], check=True)
+                               "--allow-empty", "-m", "init"], check=True, env=genv)
         wa = os.path.join(d, "work", ".client-worktrees", "feat")
         wb = os.path.join(d, "work", "shared-wt", "feat2")
         for w in (wa, wb):
             subprocess.run(gitc + ["-C", os.path.join(d, "work", "client"), "worktree", "add", "-q",
-                                   "-b", os.path.basename(w), w], check=True)
+                                   "-b", os.path.basename(w), w], check=True, env=genv)
         wts = {}
         for sub, repo in (("recipes", "recipes"), ("fin", "fin"), ("client", "client"),
                           ("repo-x", "repo-x")):
             wts[sub] = os.path.join(d, ".%s-worktrees" % repo, "feat")
             subprocess.run(gitc + ["-C", os.path.join(d, sub), "worktree", "add", "-q", "-b", "feat",
-                                   wts[sub]], check=True)
+                                   wts[sub]], check=True, env=genv)
         cfgf = os.path.join(d, "c.toml")
         with open(cfgf, "w") as fh:
             fh.write('[paths]\nstate_dir = "%(d)s/state"\n[time]\ntimezone = "Etc/GMT+8"\n'
@@ -380,7 +347,7 @@ def selftest():
                      '[[scopes]]\nname = "inner-none"\nroot = "%(d)s/work/client"\nlive = "none"\n'
                      % {"d": d})
         cfg = notes_config.load(cfgf)
-        env = {k: v for k, v in os.environ.items() if k != "SESSION_NOTES_AGENT"}
+        env = notes_config.git_env({k: v for k, v in os.environ.items() if k != "SESSION_NOTES_AGENT"})
         env["SESSION_NOTES_CONFIG"] = cfgf
         shared = os.path.join(d, "state", "live-context.md")
         own = os.path.join(d, "fin", "live.md")
@@ -491,6 +458,39 @@ def selftest():
             rc, out, err = run("note", "-", "--cwd", w, stdin="leak")
             check("worktree %s: note exits 3, shared file byte-identical" % label,
                   rc == 3 and open(shared).read() == snap, (rc, err))
+
+        # a forged .git file (naming another repo's worktree record) is not trusted
+        forged = os.path.join(d, "plain", "forged")
+        os.makedirs(forged)
+        admin = os.path.join(d, "work", "client", ".git", "worktrees",
+                             os.listdir(os.path.join(d, "work", "client", ".git", "worktrees"))[0])
+        with open(os.path.join(forged, ".git"), "w") as fh:
+            fh.write("gitdir: %s\n" % admin)
+        check("forged .git file (names a repo that does not name it back): fails closed, UNDETERMINED",
+              scope_for(forged, cfg) == (UNDETERMINED, "none", None), scope_for(forged, cfg))
+        # a worktree of scope A's repo placed under scope B's root takes A's scope (same rule as notes_config)
+        under = os.path.join(d, "recipes", "wt-of-fin")
+        subprocess.run(gitc + ["-C", os.path.join(d, "fin"), "worktree", "add", "-q", "-b", "wfin", under],
+                       check=True, env=genv)
+        check("worktree of fin under recipes' root resolves to finance (live and notes_config)",
+              scope_for(under, cfg) == ("finance", "own", own)
+              and notes_config.scope_for(under, cfg)["name"] == "finance", scope_for(under, cfg))
+
+        # git >= 2.48 --relative-paths: a none-scope repo's worktree outside the root still verifies
+        gv = subprocess.run(["git", "--version"], capture_output=True, text=True, env=genv).stdout
+        m = re.search(r"(\d+)\.(\d+)", gv)
+        if m and (int(m.group(1)), int(m.group(2))) >= (2, 48):
+            relw = os.path.join(d, "relwt", "rel")
+            subprocess.run(gitc + ["-C", os.path.join(d, "work", "client"), "worktree", "add", "-q",
+                                   "--relative-paths", "-b", "relb", relw], check=True, env=genv)
+            snap = open(shared).read()
+            check("relative-paths worktree outside the root resolves to the none scope",
+                  scope_for(relw, cfg) == ("inner-none", "none", None), scope_for(relw, cfg))
+            rc, out, err = run("note", "-", "--cwd", relw, stdin="leak")
+            check("relative-paths worktree: note exits 3, shared file unchanged",
+                  rc == 3 and open(shared).read() == snap, (rc, err))
+        else:
+            print("skip relative-paths worktree (git %s is older than 2.48)" % gv.strip())
 
         # fail closed when git cannot answer, and ignore an inherited GIT_DIR
         empty = os.path.join(d, "emptybin")
