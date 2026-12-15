@@ -183,8 +183,9 @@ def interpreter_segments(cmd, cwd, depth=0, outer=(), budget=None):
         budget = [_RECURSION_BUDGET]
     if budget[0] <= 0:
         # Work budget spent (repeated unterminated heredocs make the bodies overlap): fail safe,
-        # judge the unparsed text as an interpreter program so a write hidden here is still seen.
-        return [([cmd], [], cwd)]
+        # judge the unparsed text and the enclosing heredoc bodies (strip_heredocs may have moved
+        # a write out of cmd into them) as an interpreter program, so a write hidden here is seen.
+        return [([cmd], list(outer), cwd)]
     budget[0] -= 1
     out = []
     bodies = list(dict.fromkeys(_heredoc_bodies(cmd) + list(outer)))  # dedupe by text, keep order
@@ -571,6 +572,13 @@ def selftest():
         rc, err = bash(many + "echo hi")
         check("12 nested unterminated heredocs with no RESUME.md mention pass fast",
               rc == 0 and err == "" and time.monotonic() - t0 < 2.0, (rc, err))
+        # budget spent before a quoted bash -c whose heredoc body only the outer parse saw: the
+        # fallback must still judge that body (#306 review finding 1)
+        for lead in ("bash -c true;", "eval true;"):
+            tail = "bash -c 'python3 - <<P\nopen(\"%s\",\"w\")\nP\n'" % R
+            rc, err = bash(lead * 59 + tail)
+            check("budget spent by 59x %r, then a bash -c heredoc write: refused" % lead,
+                  rc == 2 and "inline interpreter program" in err, (rc, err))
         # widened no-alignment false positive (accepted, pinned): a stray << swallows a later cat
         rc, err = bash("echo $((1<<n)); python3 - <<EOF\nprint(1)\nEOF\ncat %s" % R)
         check("pinned accepted false positive: stray << then python heredoc then cat R", rc == 2, (rc, err))
