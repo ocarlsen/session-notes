@@ -11,7 +11,7 @@ This pack loads only when the config sets `[workflow] enabled = true`.
 ## Every change goes through a worktree and a PR
 - Never edit tracked files on a repo's default branch. Start with `wt new <name>`: it cuts a
   branch and a worktree off the up-to-date default branch.
-- A change that will take several PRs (a build, fix rounds, nit follow-ups) gets a long-lived
+- A change that will take several PRs (a build and its fix rounds) gets a long-lived
   feature branch: `wt feature <name>` creates `feat/<name>` off the default branch, and every PR
   for it is cut with `wt new <n> --base feat/<name>` and merges into that branch, each with its own
   review verdict and the user's yes. When the feature is done, `wt feature-pr <name>` opens one
