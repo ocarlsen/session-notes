@@ -101,7 +101,8 @@ nit sweep fixes or drops them in one batch, when the user asks for one:
 1. `python3 $SESSION_NOTES/bin/review.py nits list` writes a markdown file (it prints the path and a
    count line): one section per merged PR whose newest own APPROVE has no nit marker after it, the
    nits verbatim, a stale hint per touched file, and the unticked lines of the open `Leftover review
-   nits` issue. `--since YYYY-MM-DD` reads older verdicts (default: the rule-change date).
+   nits` issue. `--since DATE` (a date or a UTC timestamp) reads older verdicts (default: the first
+   verdict written in this format).
 2. `/walkthrough <file>`. Its Step 1b checks that each quoted line still exists; a nit whose code is
    gone is dropped with the reason.
 3. One worktree and one PR titled `Nit sweep`. Its body lists every nit verbatim with its
