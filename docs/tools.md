@@ -16,6 +16,7 @@ The README covers the install and the pieces most people use first: the skills, 
   /rnr       refresh, then reflect
   /walkthrough  walk any list one item at a time as a struck-through checklist
   /detached  tmux sessions with no client attached
+  /nit-sweep  fix or drop the leftover review nits in one PR
 
   handoff_session.py --name worker --spec "..."
        lead ──launches──> worker      (parent recorded at startup)

@@ -1,6 +1,6 @@
 ---
 name: review
-description: "Run the contract review on a pull request in Codex: a fresh-context reviewer tries to refute the change, and its verdict is posted on the PR so `wt merge` can read it. Use when the user says $review, 'review PR N', or 'run the review on this PR'."
+description: "Run the contract review on a pull request in Codex: a fresh-context reviewer tries to refute the change, and its verdict is posted on the PR so `wt merge` can read it. Use when the user says $review, 'review PR N', or 'run the review on this PR'. Also covers the nit sweep (the review skill's 'Sweeping nits' section): 'nit sweep', 'sweep the nits'."
 ---
 
 # $review (Codex)
