@@ -172,7 +172,7 @@ above."
   reconciled position rather than an opening bid.
   - **Transport:** spawn a sub-agent with the reviewer model from `[models]` (print it with
     `python3 $SESSION_NOTES/bin/notes_config.py --model reviewer_large`, or the line the repo's
-    review tooling prints; never a model of your own choosing). If it is unavailable or out of credits,
+    review tooling prints; never a model of your own choosing). If it is unavailable or the plan's usage is used up,
     use whatever fallback the addendum names; if none is reachable, do NOT stall: present the
     recommendation marked **unreviewed**, and say so in that row.
   - **Ask it to REFUTE the position, not to grade it.** One pass per position; a second only on
