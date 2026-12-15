@@ -1662,6 +1662,106 @@ def selftest():
     chk(shrow["tmux_session"] not in cxtree.split() or shrow["tmux_session"] == clrow["tmux_session"],
         "tree does not draw the shell pane")
 
+    # ---- --detached: tmux stubbed (no real server), sessions with no client attached
+    class _R:
+        def __init__(self, rc=0, out="", err=""):
+            self.returncode, self.stdout, self.stderr = rc, out, err
+
+    def sess(name, att, path="/tmp/s"):
+        return _SEP.join([name, str(att), path])
+
+    def pn(session, win, pane_id, title, cmd, cwd="/tmp/w"):
+        return _SEP.join([session, win, pane_id, title, cwd, "1", cmd, "", "1", ""])
+    sess_out = "\n".join([sess("12", 0, "/tmp/twelve"), sess("busy", 1), sess("lead", 0),
+                          sess("plain", 0, "/tmp/plainpath"), sess("cdx", 0)])
+    pane_out = "\n".join([pn("12", "0", "%1", "⠐ build api", "2.1.220", "/tmp/api"),
+                          pn("busy", "0", "%2", IDLE_GLYPH + " b", "2.1.220"),
+                          pn("lead", "0", "%3", "zsh", "zsh", "/tmp/lead"),
+                          pn("lead", "1", "%4", IDLE_GLYPH + " lead", "2.1.220", "/tmp/leadproj"),
+                          pn("plain", "0", "%5", "vim", "vim", "/tmp/plainpane"),
+                          pn("cdx", "0", "%6", "codex", "codex", "/tmp/cx")])
+    saved = _tmux
+    mode = {"v": "ok"}
+
+    def fake_tmux(args, timeout=10):
+        if mode["v"] == "noserver":
+            return _R(1, "", "no server running on /tmp/tmux-501/default\n")
+        if mode["v"] == "noconnect":
+            return _R(1, "", "error connecting to /tmp/tmux-501/default (No such file or directory)\n")
+        if mode["v"] == "bad":
+            return _R(1, "", "protocol version mismatch\n")
+        if mode["v"] == "nobin":
+            raise FileNotFoundError("tmux")
+        return _R(0, sess_out if args[0] == "list-sessions" else pane_out)
+    globals()["_tmux"] = fake_tmux
+    saved_env = os.environ.pop("TMUX", None)
+    try:
+        ss, err = list_sessions()
+        chk(err is None and len(ss) == 5, "detached: list_sessions parses every session")
+        rows = detached_sessions(ss, list_peers())
+        names = [r["name"] for r in rows]
+        chk(names == ["12", "cdx", "lead", "plain"], "detached: attached session filtered out, order stable")
+        by = {r["name"]: r for r in rows}
+        chk(by["12"]["agent"] == "claude" and by["12"]["state"] == "working" and by["12"]["cwd"] == "/tmp/api",
+            "detached: claude session shows agent, working state, folder")
+        chk(by["lead"]["agent"] == "claude" and by["lead"]["state"] == "idle" and by["lead"]["cwd"] == "/tmp/leadproj",
+            "detached: the agent pane (not the shell) gives agent and folder")
+        chk(by["cdx"]["agent"] == "codex", "detached: a codex session is an agent")
+        chk(by["plain"]["agent"] == "" and by["plain"]["state"] == "" and by["plain"]["cwd"] == "/tmp/plainpane",
+            "detached: a non-agent session is included, no agent fields")
+        chk(all(r["attached"] == 0 and set(r) == {"name", "attached", "agent", "state", "cwd"} for r in rows),
+            "detached: json row shape")
+        chk("every tmux session" in render_detached([]), "detached: empty human line")
+        chk("/tmp/api" in render_detached(rows) and "plain" in render_detached(rows), "detached: human table")
+        import io
+        import contextlib
+
+        def run_main(argv):
+            sv = sys.argv
+            sys.argv = ["session_peers.py"] + argv
+            buf, ebuf = io.StringIO(), io.StringIO()
+            try:
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(ebuf):
+                    try:
+                        rc = main()
+                    except SystemExit as e:
+                        rc = e.code
+            finally:
+                sys.argv = sv
+            return rc, buf.getvalue(), ebuf.getvalue()
+        rc, out, _ = run_main(["--detached", "--names"])
+        chk(rc == 0 and out == "12\ncdx\nlead\nplain\n", "detached --names: one name per line, nothing else")
+        rc, out, _ = run_main(["--detached", "--json"])
+        chk(rc == 0 and [r["name"] for r in json.loads(out)] == names, "detached --json: list of objects")
+        rc, out, err = run_main(["--names"])
+        chk(rc != 0 and out == "" and "--detached" in err, "--names without --detached is refused")
+        sess_out = sess("a", 1)
+        rc, out, _ = run_main(["--detached", "--names"])
+        chk(rc == 0 and out == "", "detached --names: all attached -> empty, exit 0")
+        rc, out, _ = run_main(["--detached"])
+        chk(rc == 0 and "every tmux session has a client attached" in out, "detached: all attached says so")
+        for m in ("noserver", "noconnect", "nobin"):
+            mode["v"] = m
+            rc, out, err = run_main(["--detached", "--names"])
+            chk(rc == 0 and out == "" and err == "", "detached --names: %s -> nothing, exit 0" % m)
+            rc, out, err = run_main(["--detached"])
+            chk(rc == 0 and "no tmux server" in out and err == "", "detached: %s -> one clear line, exit 0" % m)
+            rc, out, _ = run_main(["--detached", "--json"])
+            chk(rc == 0 and json.loads(out) == [], "detached --json: %s -> []" % m)
+        mode["v"] = "bad"
+        for argv in (["--detached"], ["--detached", "--names"], ["--detached", "--json"]):
+            rc, out, err = run_main(argv)
+            chk(rc != 0 and out == "" and "protocol version mismatch" in err,
+                "detached %s: a real tmux error exits non-zero on stderr" % " ".join(argv[1:]))
+        mode["v"] = "ok"
+        sess_out = sess("z", 0)
+        rc, out, _ = run_main(["--detached", "--names"])
+        chk(rc == 0 and out == "z\n", "detached: TMUX unset does not crash")
+    finally:
+        globals()["_tmux"] = saved
+        if saved_env is not None:
+            os.environ["TMUX"] = saved_env
+
     print("%d failed" % len(fails) if fails else "all ok")
     return 1 if fails else 0
 
