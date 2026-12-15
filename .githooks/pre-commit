@@ -8,8 +8,12 @@ LOG=$(mktemp)
 trap 'command rm -f "$LOG"' EXIT
 if ! make -s -C "$ROOT" test >"$LOG" 2>&1; then
   echo "pre-commit: make test failed:"
-  # each FAIL line and its indented detail, so the cause shows without a second run
-  awk '/^FAIL/ {p = 1; print; next} p && /^    / {print; next} {p = 0}' "$LOG" | head -80
+  # each FAIL line and its indented detail (the runner indents 4 spaces, test_git_env.py 2), so
+  # the cause shows without a second run
+  awk '/^FAIL/ {p = 1; print; next} p && /^  / {print; next} {p = 0}' "$LOG" > "$LOG.fail"
+  head -80 "$LOG.fail"
+  n=$(wc -l < "$LOG.fail"); [ "$n" -gt 80 ] && echo "... ($((n - 80)) more lines: run make test)"
+  command rm -f "$LOG.fail"
   grep -q '^FAIL' "$LOG" || tail -20 "$LOG"
   exit 1
 fi

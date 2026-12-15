@@ -1,9 +1,41 @@
 #!/bin/sh
 # Run every --selftest in the repo with HOME pointed at a throwaway directory,
-# so no test can read or write the real ~/.claude. CI runs exactly this.
+# so no test can read or write the real ~/.claude. `make test` (and so CI) runs it through
+# tests/test_git_env.py, with GIT_DIR set the way a git hook sets it.
+# The jobs are independent, so they run concurrently (SELFTEST_JOBS=N, default the CPU
+# count, 1 = serial), each in its own sandbox HOME. Results print in the fixed job order.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-SANDBOX=$(mktemp -d)
+
+if [ "${1:-}" = "--job" ]; then
+  # Worker: run job number $2 from $JOBFILE inside its own sandbox HOME, and write its
+  # PASS/FAIL block to $RESDIR/$2.txt (the parent prints the blocks in job order).
+  i=$2
+  IFS='|' read -r filter rel args serial <<JOBLINE
+$(sed -n "${i}p" "$JOBFILE")
+JOBLINE
+  jhome="$SANDBOX/jobs/$i"
+  mkdir -p "$jhome"
+  export HOME="$jhome"
+  export SESSION_NOTES_CONFIG="$jhome/config.toml"
+  : > "$SESSION_NOTES_CONFIG"   # empty config = all defaults
+  res="$RESDIR/$i.txt"
+  # shellcheck disable=SC2086
+  if out=$(python3 "$ROOT/$rel" $args 2>&1); then
+    echo "PASS $rel" > "$res"
+  else
+    echo "FAIL $rel" > "$res"
+    case "$filter" in
+      tail) echo "$out" | tail -20 | sed 's/^/    /' >> "$res" ;;
+      full) echo "$out" | sed 's/^/    /' >> "$res" ;;
+      *)    echo "$out" | grep -v '^ok' | sed 's/^/    /' >> "$res" ;;
+    esac
+    : > "$RESDIR/$i.fail"
+  fi
+  exit 0
+fi
+
+SANDBOX=$(mktemp -d)        # parent of every per-job HOME ($SANDBOX/jobs/N); the state-home grep below covers all of them
 CONSENT_SNAP=$(mktemp -d)   # outside the tests' HOME, so no test can read or alter its baseline
 trap 'command rm -rf "$SANDBOX" "$CONSENT_SNAP"' EXIT
 REAL_HOME=$HOME
@@ -13,9 +45,6 @@ MARK="$SANDBOX/.start"
 CONSENT="$REAL_HOME/.local/state/session-notes-consent"
 python3 "$ROOT/tests/consent_guard.py" snap "$CONSENT" "$CONSENT_SNAP"
 : > "$MARK"
-export HOME="$SANDBOX"
-export SESSION_NOTES_CONFIG="$SANDBOX/config.toml"
-: > "$SESSION_NOTES_CONFIG"   # empty config = all defaults
 unset TMUX TMUX_PANE
 # A git hook runs this with GIT_DIR, GIT_INDEX_FILE and friends exported for the repo being
 # committed to. A self-test's `git -C <tmpdir> ...` would then act on THAT repo (GIT_DIR
@@ -27,115 +56,64 @@ for v in $(env | sed -n 's/^\(SESSION_NOTES_PARENT_[A-Za-z0-9_]*\)=.*/\1/p'); do
 # Same for knobs a session can inherit: a Codex shell exports SESSION_NOTES_AGENT=codex
 # (install.sh --codex), and the bus reads CLAUDE_SESSION_BUS_DELIVERIES at import.
 unset SESSION_NOTES_AGENT CLAUDE_SESSION_BUS_DELIVERIES CLAUDE_CONFIG_DIR
-fail=0
+
+# The job list, one per line: filter|path|args|serial. The filter picks the failure detail
+# (tail = last 20 lines, full = everything, nook = everything but the "ok" lines). A job
+# marked serial runs after the concurrent ones, alone.
+JOBFILE="$SANDBOX/jobs.txt"
+RESDIR="$SANDBOX/results"
+mkdir -p "$RESDIR"
+: > "$JOBFILE"
 for f in "$ROOT"/bin/*.py "$ROOT"/hooks/*.py "$ROOT"/skills/*/*.py "$ROOT"/tools/*.py "$ROOT"/tests/live/*.py "$ROOT"/tests/leak_scan.py; do
   [ -f "$f" ] || continue
   grep -q -- "--selftest" "$f" || continue
-  if out=$(python3 "$f" --selftest 2>&1); then
-    echo "PASS ${f#$ROOT/}"
-  else
-    echo "FAIL ${f#$ROOT/}"; echo "$out" | tail -20 | sed 's/^/    /'; fail=1
-  fi
+  echo "tail|${f#$ROOT/}|--selftest|" >> "$JOBFILE"
 done
-if out=$(python3 "$ROOT/tests/test_snippets.py" 2>&1); then
-  echo "PASS tests/test_snippets.py"
-else
-  echo "FAIL tests/test_snippets.py"; echo "$out" | sed 's/^/    /'; fail=1
-fi
-if out=$(python3 "$ROOT/tests/test_codex_bus_text.py" 2>&1); then
-  echo "PASS tests/test_codex_bus_text.py"
-else
-  echo "FAIL tests/test_codex_bus_text.py"; echo "$out" | sed 's/^/    /'; fail=1
-fi
-if out=$(python3 "$ROOT/tests/test_hooks.py" 2>&1); then
-  echo "PASS tests/test_hooks.py"
-else
-  echo "FAIL tests/test_hooks.py"; echo "$out" | grep -v '^ok' | sed 's/^/    /'; fail=1
-fi
-if out=$(python3 "$ROOT/tests/test_install_codex.py" 2>&1); then
-  echo "PASS tests/test_install_codex.py"
-else
-  echo "FAIL tests/test_install_codex.py"; echo "$out" | grep -v '^ok' | sed 's/^/    /'; fail=1
-fi
-if out=$(python3 "$ROOT/tests/test_install_agents.py" 2>&1); then
-  echo "PASS tests/test_install_agents.py"
-else
-  echo "FAIL tests/test_install_agents.py"; echo "$out" | grep -v '^ok' | sed 's/^/    /'; fail=1
-fi
-if out=$(python3 "$ROOT/tests/test_install_checks.py" 2>&1); then
-  echo "PASS tests/test_install_checks.py"
-else
-  echo "FAIL tests/test_install_checks.py"; echo "$out" | grep -v '^ok' | sed 's/^/    /'; fail=1
-fi
-if out=$(python3 "$ROOT/tests/test_uninstall.py" 2>&1); then
-  echo "PASS tests/test_uninstall.py"
-else
-  echo "FAIL tests/test_uninstall.py"; echo "$out" | grep -v '^ok' | sed 's/^/    /'; fail=1
-fi
-if out=$(python3 "$ROOT/tests/test_uninstall_created.py" 2>&1); then
-  echo "PASS tests/test_uninstall_created.py"
-else
-  echo "FAIL tests/test_uninstall_created.py"; echo "$out" | grep -v '^ok' | sed 's/^/    /'; fail=1
-fi
-if out=$(python3 "$ROOT/skills/find-session/test_find_session.py" 2>&1); then
-  echo "PASS skills/find-session/test_find_session.py"
-else
-  echo "FAIL skills/find-session/test_find_session.py"; echo "$out" | tail -20 | sed 's/^/    /'; fail=1
-fi
-if out=$(python3 "$ROOT/tests/test_state_home.py" 2>&1); then
-  echo "PASS tests/test_state_home.py"
-else
-  echo "FAIL tests/test_state_home.py"; echo "$out" | grep -v '^ok' | sed 's/^/    /'; fail=1
-fi
-if out=$(python3 "$ROOT/tests/test_global_store.py" 2>&1); then
-  echo "PASS tests/test_global_store.py"
-else
-  echo "FAIL tests/test_global_store.py"; echo "$out" | grep -v '^ok' | sed 's/^/    /'; fail=1
-fi
-if out=$(python3 "$ROOT/tests/test_default_deny.py" 2>&1); then
-  echo "PASS tests/test_default_deny.py"
-else
-  echo "FAIL tests/test_default_deny.py"; echo "$out" | grep -v '^ok' | sed 's/^/    /'; fail=1
-fi
-if out=$(python3 "$ROOT/tests/test_shared_offer.py" 2>&1); then
-  echo "PASS tests/test_shared_offer.py"
-else
-  echo "FAIL tests/test_shared_offer.py"; echo "$out" | grep -v '^ok' | sed 's/^/    /'; fail=1
-fi
-if out=$(python3 "$ROOT/tests/test_fence_legacy.py" 2>&1); then
-  echo "PASS tests/test_fence_legacy.py"
-else
-  echo "FAIL tests/test_fence_legacy.py"; echo "$out" | grep -v '^ok' | sed 's/^/    /'; fail=1
-fi
-if out=$(python3 "$ROOT/tests/test_custom_store_memo.py" 2>&1); then
-  echo "PASS tests/test_custom_store_memo.py"
-else
-  echo "FAIL tests/test_custom_store_memo.py"; echo "$out" | grep -v '^ok' | sed 's/^/    /'; fail=1
-fi
-if out=$(python3 "$ROOT/tests/test_codex_save_hardening.py" 2>&1); then
-  echo "PASS tests/test_codex_save_hardening.py"
-else
-  echo "FAIL tests/test_codex_save_hardening.py"; echo "$out" | grep -v '^ok' | sed 's/^/    /'; fail=1
-fi
+cat >> "$JOBFILE" <<'JOBS'
+full|tests/test_snippets.py||
+full|tests/test_codex_bus_text.py||
+nook|tests/test_hooks.py||
+nook|tests/test_install_codex.py||
+nook|tests/test_install_agents.py||
+nook|tests/test_install_checks.py||
+nook|tests/test_uninstall.py||
+nook|tests/test_uninstall_created.py||
+tail|skills/find-session/test_find_session.py||
+nook|tests/test_state_home.py||
+nook|tests/test_global_store.py||
+nook|tests/test_default_deny.py||
+nook|tests/test_shared_offer.py||
+nook|tests/test_fence_legacy.py||
+nook|tests/test_custom_store_memo.py||
+nook|tests/test_codex_save_hardening.py||
+nook|tests/test_dance_film.py||
+nook|tests/test_dance_stage_film.py||
+nook|tests/consent_guard.py|--selftest|
+JOBS
+NJOBS=$(wc -l < "$JOBFILE" | tr -d ' ')
 
-if out=$(HOME="$SANDBOX" python3 "$ROOT/tests/test_dance_film.py" 2>&1); then
-  echo "PASS tests/test_dance_film.py"
-else
-  echo "FAIL tests/test_dance_film.py"; echo "$out" | grep -v '^ok' | sed 's/^/    /'; fail=1
-fi
+JOBS_N=${SELFTEST_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}
+case "$JOBS_N" in ''|*[!0-9]*|0) echo "SELFTEST_JOBS must be a positive integer, got '$JOBS_N'" >&2; exit 2 ;; esac
 
-if out=$(HOME="$SANDBOX" python3 "$ROOT/tests/test_dance_stage_film.py" 2>&1); then
-  echo "PASS tests/test_dance_stage_film.py"
-else
-  echo "FAIL tests/test_dance_stage_film.py"; echo "$out" | grep -v '^ok' | sed 's/^/    /'; fail=1
-fi
+export ROOT SANDBOX JOBFILE RESDIR
+# Env scrubs above are inherited by every worker; each worker sets its own HOME and
+# SESSION_NOTES_CONFIG. Real HOME is only touched by the checks below.
+conc=$(awk -F'|' '$4 == "" { print NR }' "$JOBFILE")
+ser=$(awk -F'|' '$4 != "" { print NR }' "$JOBFILE")
+echo "$conc" | sed '/^$/d' | xargs -P "$JOBS_N" -n 1 sh "$ROOT/tests/run_selftests.sh" --job
+echo "$ser" | sed '/^$/d' | xargs -P 1 -n 1 sh "$ROOT/tests/run_selftests.sh" --job
 
-if out=$(python3 "$ROOT/tests/consent_guard.py" --selftest 2>&1); then
-  echo "PASS tests/consent_guard.py"
-else
-  echo "FAIL tests/consent_guard.py"; echo "$out" | grep -v '^ok' | sed 's/^/    /'; fail=1
-fi
-
+fail=0
+i=1
+while [ "$i" -le "$NJOBS" ]; do
+  if [ -f "$RESDIR/$i.txt" ]; then
+    cat "$RESDIR/$i.txt"
+  else
+    echo "FAIL job $i produced no result"; fail=1
+  fi
+  [ -f "$RESDIR/$i.fail" ] && fail=1
+  i=$((i + 1))
+done
 # No test may write into the real home. session-notes' old default state lived
 # under ~/.claude/session-notes and its config lives under ~/.config/session-notes,
 # so anything created or changed there during this run is a leak out of the
