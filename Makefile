@@ -3,8 +3,9 @@
 # Everything CI runs, plus the private-term leak scan.
 check: test leak stage-guard
 
+# test_git_env.py runs tests/run_selftests.sh (with GIT_DIR set, as a git hook does) and prints
+# its output, so the suite runs once.
 test:
-	sh tests/run_selftests.sh
 	python3 tests/test_git_env.py
 	python3 tools/upstream_drift.py map
 
