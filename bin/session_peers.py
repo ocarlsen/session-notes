@@ -411,8 +411,10 @@ def list_peers():
 
 
 # A tmux "no server" error, as opposed to a real failure talking to a running server.
-_NO_SERVER_RE = re.compile(r"no server running|error connecting to|no current client|failed to connect",
-                           re.I)
+# Only these mean "no server": anything else (File name too long, Operation not permitted, a
+# non-zero rc with nothing on stderr ...) is a real failure the caller must see.
+_NO_SERVER_RE = re.compile(r"no server running|error connecting to .*\((No such file or directory|"
+                           r"Connection refused)\)", re.I)
 _SESS_FMT = _SEP.join(("#{session_name}", "#{session_attached}", "#{session_path}"))
 
 
@@ -422,14 +424,14 @@ def list_sessions():
     try:
         r = _tmux(["list-sessions", "-F", _SESS_FMT])
     except FileNotFoundError:
-        return [], None
+        return None, "tmux not found on PATH"
     except (OSError, subprocess.TimeoutExpired) as e:
         return None, "tmux list-sessions failed: %s" % e
     if r.returncode != 0:
         err = (r.stderr or "").strip()
-        if not err or _NO_SERVER_RE.search(err):
+        if _NO_SERVER_RE.search(err):
             return [], None
-        return None, "tmux list-sessions failed: %s" % err
+        return None, "tmux list-sessions failed: %s" % (err or "exit %d, no message" % r.returncode)
     out = []
     for ln in r.stdout.splitlines():
         parts = ln.split(_SEP)
@@ -459,7 +461,7 @@ def detached_sessions(sessions, panes):
                      "agent": ag["harness"] if ag else "",
                      "state": (ag["state"] or "unknown") if ag else "",
                      "cwd": (first["cwd"] if first else "") or s["path"]})
-    rows.sort(key=lambda r: (0, int(r["name"]), "") if r["name"].isdigit() else (1, 0, r["name"].lower()))
+    rows.sort(key=lambda r: (0, int(r["name"]), "") if r["name"].isdecimal() else (1, 0, r["name"].lower()))
     return rows
 
 
@@ -1014,7 +1016,7 @@ def session_sort_key(p):
     """Numeric tmux session names first in numeric order (so 9 sorts before
     13), then named sessions alphabetically."""
     name = p["tmux_session"] or ""
-    return (0, int(name), "") if name.isdigit() else (1, 0, name.lower())
+    return (0, int(name), "") if name.isdecimal() else (1, 0, name.lower())
 
 
 def display_name(p):
@@ -1688,8 +1690,18 @@ def selftest():
             return _R(1, "", "no server running on /tmp/tmux-501/default\n")
         if mode["v"] == "noconnect":
             return _R(1, "", "error connecting to /tmp/tmux-501/default (No such file or directory)\n")
+        if mode["v"] == "refused":
+            return _R(1, "", "error connecting to /tmp/tmux-501/default (Connection refused)\n")
         if mode["v"] == "bad":
             return _R(1, "", "protocol version mismatch\n")
+        if mode["v"] == "toolong":
+            return _R(1, "", "error connecting to /tmp/tmux-501/default (File name too long)\n")
+        if mode["v"] == "perm":
+            return _R(1, "", "error connecting to /tmp/tmux-501/default (Operation not permitted)\n")
+        if mode["v"] == "noclient":
+            return _R(1, "", "no current client\n")
+        if mode["v"] == "empty":
+            return _R(1, "", "")
         if mode["v"] == "nobin":
             raise FileNotFoundError("tmux")
         return _R(0, sess_out if args[0] == "list-sessions" else pane_out)
@@ -1740,7 +1752,7 @@ def selftest():
         chk(rc == 0 and out == "", "detached --names: all attached -> empty, exit 0")
         rc, out, _ = run_main(["--detached"])
         chk(rc == 0 and "every tmux session has a client attached" in out, "detached: all attached says so")
-        for m in ("noserver", "noconnect", "nobin"):
+        for m in ("noserver", "noconnect", "refused"):
             mode["v"] = m
             rc, out, err = run_main(["--detached", "--names"])
             chk(rc == 0 and out == "" and err == "", "detached --names: %s -> nothing, exit 0" % m)
@@ -1748,11 +1760,22 @@ def selftest():
             chk(rc == 0 and "no tmux server" in out and err == "", "detached: %s -> one clear line, exit 0" % m)
             rc, out, _ = run_main(["--detached", "--json"])
             chk(rc == 0 and json.loads(out) == [], "detached --json: %s -> []" % m)
-        mode["v"] = "bad"
-        for argv in (["--detached"], ["--detached", "--names"], ["--detached", "--json"]):
+        for m, want in (("bad", "protocol version mismatch"), ("nobin", "tmux not found on PATH"),
+                        ("toolong", "File name too long"), ("perm", "Operation not permitted"),
+                        ("noclient", "no current client"), ("empty", "exit 1")):
+            mode["v"] = m
+            for argv in (["--detached"], ["--detached", "--names"], ["--detached", "--json"]):
+                rc, out, err = run_main(argv)
+                chk(rc not in (0, None) and out == "" and want in err and len(err.splitlines()) == 1,
+                    "detached %s: %s -> one stderr line, non-zero, empty stdout" % (" ".join(argv[1:]), m))
+        mode["v"] = "ok"
+        sess_out = "\n".join([sess("10", 0), sess("\u0663", 0), sess("9", 0), sess("abc", 0)])
+        rc, out, _ = run_main(["--detached", "--names"])
+        chk(rc == 0 and out.split() == ["\u0663", "9", "10", "abc"], "detached: non-ASCII digit name sorts, no crash")
+        for argv in (["--detached", "--peek", "x"], ["--detached", "--tree"], ["--detached", "--me"],
+                     ["--detached", "--all"], ["--detached", "--checks"], ["--detached", "--names", "--json"]):
             rc, out, err = run_main(argv)
-            chk(rc != 0 and out == "" and "protocol version mismatch" in err,
-                "detached %s: a real tmux error exits non-zero on stderr" % " ".join(argv[1:]))
+            chk(rc not in (0, None) and out == "", "%s is refused" % " ".join(argv))
         mode["v"] = "ok"
         sess_out = sess("z", 0)
         rc, out, _ = run_main(["--detached", "--names"])
@@ -1797,6 +1820,10 @@ def main():
         return selftest()
     if args.names and not args.detached:
         ap.error("--names is only valid with --detached")
+    if args.detached and (args.peek or args.tree or args.me or args.checks is not None or args.all
+                          or (args.names and args.json)):
+        ap.error("--detached cannot be combined with --peek, --tree, --me, --checks, --all, "
+                 "or --names together with --json")
     if args.detached:
         sessions, err = list_sessions()
         if err:

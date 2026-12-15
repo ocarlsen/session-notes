@@ -44,5 +44,7 @@ python3 $SESSION_NOTES/bin/session_peers.py --detached --names   # one name per 
 python3 $SESSION_NOTES/bin/session_peers.py --detached --json    # name, attached, agent, state, cwd
 ```
 
-Both exit 0 with no output when nothing is detached or no tmux server is running, and exit non-zero
-with a message on stderr when tmux itself fails. Over ssh, run the same command on the remote host.
+With nothing detached, or no tmux server running, `--names` prints nothing and `--json` prints `[]`
+(exit 0). A missing tmux binary or any other tmux failure prints one line on stderr and exits non-zero
+with empty stdout, in every mode. Session names are raw (spaces, a leading `-` are possible): read
+`--names` line by line and quote, for example `tmux attach -t "=$name"`. Over ssh, run the same command on the remote host.
