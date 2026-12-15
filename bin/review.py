@@ -144,6 +144,10 @@ def _pr_view(gh, main, pr, owner_repo=None):
 # local tip of the PR's branch before it refuses.
 HEAD_WAIT_TOTAL = 20.0
 HEAD_WAIT_STEP = 2.0
+# settle_head's clock, as module names so the selftest can stub them without patching the time
+# module (subprocess's own timeout polling calls time.sleep, which made a stub of it flaky).
+_sleep = time.sleep
+_clock = time.monotonic
 _REPO_GIT_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX",
                  "GIT_OBJECT_DIRECTORY", "GIT_NAMESPACE")
 
@@ -194,9 +198,9 @@ def settle_head(gh, main, pr, view, owner_repo):
         # a "diverged" pair is often a force-push GitHub has not caught up with yet.
         def behind(a):
             return _clean_git(main, "merge-base", "--is-ancestor", tip, a)[0] == 0
-        deadline = time.monotonic() + HEAD_WAIT_TOTAL
-        while api != tip and not behind(api) and time.monotonic() < deadline:
-            time.sleep(HEAD_WAIT_STEP)
+        deadline = _clock() + HEAD_WAIT_TOTAL
+        while api != tip and not behind(api) and _clock() < deadline:
+            _sleep(HEAD_WAIT_STEP)
             waited += HEAD_WAIT_STEP
             view = _pr_view(gh, main, pr, owner_repo)
             api = view["headRefOid"]
@@ -2012,7 +2016,7 @@ def selftest():
         old_tip = sg("rev-parse", "HEAD")
         sg("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "two")
         new_tip = sg("rev-parse", "HEAD")
-        real_view, real_sleep, real_mono = _pr_view, time.sleep, time.monotonic
+        real_view, real_sleep, real_mono = _pr_view, _sleep, _clock
         real_git_env = {k: v for k, v in os.environ.items() if k.startswith("GIT_")}
         os.chdir(stale)
         try:
@@ -2029,7 +2033,7 @@ def selftest():
                 return fake
 
             globals()["_pr_view"] = seq_view([old_tip, old_tip, new_tip])
-            time.sleep = sleeps.append
+            globals()["_sleep"] = sleeps.append
             shutil.rmtree(sdir, ignore_errors=True)
             rc, out, err = run("prepare", "7")
             meta = json.load(open(os.path.join(sdir, "meta.json"))) if rc == 0 else {}
@@ -2047,8 +2051,8 @@ def selftest():
             shutil.rmtree(sdir, ignore_errors=True)
             clock = [0.0]
             globals()["_pr_view"] = seq_view([old_tip])
-            time.monotonic = lambda: clock[0]
-            time.sleep = lambda n: clock.__setitem__(0, clock[0] + n)
+            globals()["_clock"] = lambda: clock[0]
+            globals()["_sleep"] = lambda n: clock.__setitem__(0, clock[0] + n)
             rc, out, err = run("prepare", "7")
             check("stale head: API never catches up is refused naming both shas, nothing written",
                   rc == 1 and old_tip in err and new_tip in err and "not reached GitHub" in err
@@ -2062,7 +2066,9 @@ def selftest():
             sg("update-ref", "refs/heads/feat-x", new_tip)
             # not fetched: GitHub's head is absent from the local object store
             sleeps.clear()
-            time.sleep = sleeps.append
+            clock[0] = 0.0
+            # record AND advance the fake clock, so a regression that waits fails instead of hanging
+            globals()["_sleep"] = lambda n: (sleeps.append(n), clock.__setitem__(0, clock[0] + n))
             globals()["_pr_view"] = seq_view(["f" * 40])
             rc, out, err = run("prepare", "7")
             check("stale head: a GitHub head not in the local store says not fetched, no sleep",
@@ -2081,7 +2087,7 @@ def selftest():
             sg("update-ref", "refs/heads/feat-x", side_tip)
             sleeps.clear()
             clock[0] = 0.0
-            time.sleep = lambda n: (sleeps.append(n), clock.__setitem__(0, clock[0] + n))
+            globals()["_sleep"] = lambda n: (sleeps.append(n), clock.__setitem__(0, clock[0] + n))
             rc, out, err = run("prepare", "7")
             check("stale head: diverged waits, then is refused with the force-push hint",
                   rc == 1 and "diverged" in err and "force-pushed" in err and sleeps
@@ -2097,7 +2103,7 @@ def selftest():
             shutil.rmtree(sdir, ignore_errors=True)
             sg("checkout", "-q", "feat-x")
             sg("update-ref", "refs/heads/feat-x", new_tip)
-            time.sleep = lambda n: clock.__setitem__(0, clock[0] + n)
+            globals()["_sleep"] = lambda n: clock.__setitem__(0, clock[0] + n)
             # no local branch of that name: old behavior, the API head is taken as is
             globals()["_pr_view"] = seq_view([old_tip], branch="no-such-branch")
             rc, out, err = run("prepare", "7")
@@ -2112,7 +2118,7 @@ def selftest():
                   rc == 1 and "changed from" in err and not os.path.exists(sdir), (rc, err))
         finally:
             globals()["_pr_view"] = real_view
-            time.sleep, time.monotonic = real_sleep, real_mono
+            globals()["_sleep"], globals()["_clock"] = real_sleep, real_mono
             for k in [k for k in os.environ if k.startswith("GIT_")]:
                 del os.environ[k]
             os.environ.update(real_git_env)

@@ -67,7 +67,7 @@ local = "~/.config/session-notes/rules.local.md"
 
 [skills]
 # A folder of per-skill addenda: <local_dir>/<skill>.md (reflect.md, refresh.md, walkthrough.md,
-# deeper.md). A skill reads its file after its own conventions, and the addendum wins on
+# deeper.md, detached.md). A skill reads its file after its own conventions, and the addendum wins on
 # conflict. A missing or wrong-kind file or folder is skipped by the skill and reported by nightly_check.
 # Empty = off. (A per-scope manifest, `manifest` in [[scopes]] below, is read the same way.)
 local_dir = ""

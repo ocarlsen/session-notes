@@ -65,10 +65,12 @@ rewritten prompt in a fenced block, ready to paste into a new session.
 ## Step 4: offer a second, independent answer
 
 Close with exactly one yes/no question: offer to have a second model answer the same prompt
-independently (a fresh sub-agent on a stronger model, which spends extra usage), and merge both
-answers into one spec.
+independently (a fresh sub-agent on the reviewer model,
+`python3 $SESSION_NOTES/bin/notes_config.py --model reviewer_large`, run in this session on the
+user's plan), and merge both answers into one spec.
 
-Never run it on your own: it runs only on the user's yes to that question. On a yes, give the
+Never run it on your own: a second full answer takes time and a share of the plan's usage, so it
+runs only on the user's yes to that question. On a yes, give the
 second model fresh context: the filled-in Step 3 prompt and the paths from Step 1, not your
 answer. Then merge the two answers into one spec, marking where they agree and where they
 differ, and end with the merged rewritten prompt. Still read-only.
