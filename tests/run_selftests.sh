@@ -100,8 +100,13 @@ export ROOT SANDBOX JOBFILE RESDIR
 # SESSION_NOTES_CONFIG. Real HOME is only touched by the checks below.
 conc=$(awk -F'|' '$4 == "" { print NR }' "$JOBFILE")
 ser=$(awk -F'|' '$4 != "" { print NR }' "$JOBFILE")
-echo "$conc" | sed '/^$/d' | xargs -P "$JOBS_N" -n 1 sh "$ROOT/tests/run_selftests.sh" --job
-echo "$ser" | sed '/^$/d' | xargs -P 1 -n 1 sh "$ROOT/tests/run_selftests.sh" --job
+# GNU xargs runs its command once on empty input, so an empty phase is skipped, not piped.
+if [ -n "$conc" ]; then
+  echo "$conc" | xargs -P "$JOBS_N" -n 1 sh "$ROOT/tests/run_selftests.sh" --job
+fi
+if [ -n "$ser" ]; then
+  echo "$ser" | xargs -P 1 -n 1 sh "$ROOT/tests/run_selftests.sh" --job
+fi
 
 fail=0
 i=1

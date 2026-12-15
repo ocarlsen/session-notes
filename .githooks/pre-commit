@@ -5,7 +5,7 @@ ROOT=$(git rev-parse --show-toplevel)
 python3 "$ROOT/tests/leak_scan.py" --staged || exit 1
 python3 "$ROOT/tests/leak_scan.py" || exit 1
 LOG=$(mktemp)
-trap 'command rm -f "$LOG"' EXIT
+trap 'command rm -f "$LOG" "$LOG.fail"' EXIT
 if ! make -s -C "$ROOT" test >"$LOG" 2>&1; then
   echo "pre-commit: make test failed:"
   # each FAIL line and its indented detail (the runner indents 4 spaces, test_git_env.py 2), so
