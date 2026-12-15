@@ -27,13 +27,19 @@ config error), never waved through. An unreadable payload or an internal error e
 line on stderr, so a hiccup cannot break unrelated writes. Exit 2 + stderr is the refusal.
 
 The command is parsed BEFORE the config is loaded, so a broken config refuses only a command
-that writes some RESUME.md, never `cat`/`grep`/`git log` on one. The old RESUME.md of a scope
+that writes some RESUME.md or runs an inline interpreter program whose text contains "RESUME.md"
+(even `python3 -c "print('RESUME.md')"`), never `cat`/`grep`/`git log` on one. The old RESUME.md of a scope
 that migrated to a shared store is refused ("write the shared store's RESUME.md instead").
 Known limits, as with checkout_guard: a program that writes on its own (`python3 script.py`: its
 text is not in the command), a program piped in (`echo '...' | python3`), an interpreter
 program that builds the name from pieces (`'RESUME' + '.md'`) or reaches a store only through a
 chdir the command does not show, and a shell path built from `$VAR` or `"$HOME/..."` (not
-expanded) are not seen. Also not caught, because
+expanded) are not seen. Also not seen: an interpreter reached through a wrapper the parser does
+not strip (`/usr/bin/env python3 -c ...`, `uv run python -c ...`), a program inside `$(...)`
+within double quotes (`echo "$(python3 -c ...)"`, `python3 -c "$(cat <<'EOF' ...)"`), and a
+home-relative literal built at run time (`Path.home() / '.../RESUME.md'`,
+`os.environ['HOME'] + '/.../RESUME.md'`). A heredoc fed to a script file
+(`python3 tool.py note - <<EOF`) is data, not a program, and is not judged. Also not caught, because
 the parser knows redirects, tee, sed/perl -i, cp/mv/rm/install/ln/unlink, truncate and dd of=, and not: rsync, `git checkout --`,
 patch, `sort -o`, sponge, ed and `find -delete`. This hook is a net for the common slip, not a wall.
 
@@ -154,6 +160,39 @@ def _heredoc_bodies(cmd):
     return bodies
 
 
+_VALUE_FLAGS = {"python": ("-X", "-W"), "perl": ("-I", "-M", "-m"), "ruby": ("-I", "-r"),
+                "node": ("-r", "--require")}
+
+
+def _scan_interp(argv):
+    """(inline programs from -c/-e/-E/-p args, stdin_is_program) for an interpreter argv.
+    stdin is the program only when there is no script operand (or it is `-` or /dev/stdin)."""
+    kind = re.match(r"[a-z]+", os.path.basename(argv[0])).group(0)
+    kind = "node" if kind == "nodejs" else kind
+    vflags = _VALUE_FLAGS.get(kind, ())
+    progs, i = [], 1
+    while i < len(argv):
+        a = argv[i]
+        if a in ("-", "/dev/stdin"):
+            return progs, True
+        if not a.startswith("-"):
+            return progs, False  # a script operand: stdin is its data
+        if a in vflags:
+            i += 2
+            continue
+        m = _PROG_ATTACHED_RE.match(a)
+        if m:
+            progs.append(m.group(1))
+        elif (_PROG_FLAG_RE.match(a) or a == "--eval") and i + 1 < len(argv):
+            progs.append(argv[i + 1])
+            i += 2
+            continue
+        elif a == "-m" and kind == "python":
+            return progs, False  # `python -m mod`: stdin is data
+        i += 1
+    return progs, True
+
+
 def interpreter_programs(cmd, cwd, depth=0):
     """(program text, cwd) for every inline interpreter program in a shell command: a heredoc or
     here-string on an interpreter's stdin, or its -c / -e / -E argument; also inside bash -c / eval."""
@@ -163,14 +202,21 @@ def interpreter_programs(cmd, cwd, depth=0):
     ins = []
     segs = cg.split_segments(cg.strip_heredocs(cmd), stdin=ins)
     k = 0
+    nops = sum(1 for sin in ins for op, _w in sin if op in ("<<", "<<skip"))
+    # operator count and body count disagree (a `<<` in a comment, quote or $((..))), or a body
+    # is unterminated: fail safe by handing EVERY body to every interpreter segment
+    misaligned = nops != len(bodies) or any(b is None for b in bodies)
     for (seg, _writes, _sub), sin in zip(segs, ins):
         mine = []
         for op, word in sin:
-            if op == "<<":
-                mine.append(bodies[k] if k < len(bodies) else None)
+            if op in ("<<", "<<skip"):
+                if not misaligned and op == "<<":
+                    mine.append(bodies[k])
                 k += 1
             elif op == "<<<":
                 mine.append(word)
+        if misaligned and any(op in ("<<", "<<skip") for op, _w in sin):
+            mine += [b for b in bodies if b]
         try:
             argv = shlex.split(seg)
         except ValueError:
@@ -183,15 +229,10 @@ def interpreter_programs(cmd, cwd, depth=0):
             cwd = cg._literal_dir(argv[1], cwd) or cwd
             continue
         if _INTERP_RE.match(name):
-            out += [(b, cwd) for b in mine if b]
-            for n, a in enumerate(argv[1:], 1):
-                if not a.startswith("-") or a == "-":
-                    break
-                m = _PROG_ATTACHED_RE.match(a)
-                if m:
-                    out.append((m.group(1), cwd))
-                elif (_PROG_FLAG_RE.match(a) or a == "--eval") and n + 1 < len(argv):
-                    out.append((argv[n + 1], cwd))
+            progs, stdin_prog = _scan_interp(argv)
+            out += [(t, cwd) for t in progs]
+            if stdin_prog:
+                out += [(b, cwd) for b in mine if b]
         elif name in cg.SHELLS and depth < 3:
             script = cg._script_of(argv)
             if script:
@@ -462,6 +503,21 @@ def selftest():
               rc == 0 and err == "", (rc, err))
         rc, err = run({"tool_name": "Bash", "tool_input": {"command": "python3 script.py %s" % resume}})
         check("known limit: a script FILE is not seen", rc == 0, (rc, err))
+        # round 1 of PR #298: script-file stdin is data, misaligned heredocs fail safe, value flags
+        py_hd = "python3 - <<'EOF'\nopen('%s','w').write('x')\nEOF" % resume
+        for pre in ("# shift: 1 <<n\n", "echo 'a <<X' ;\n", "echo $((1<<n));\n"):
+            rc, err = run({"tool_name": "Bash", "tool_input": {"command": pre + py_hd}})
+            check("stray << before an interpreter heredoc still refused: %s" % pre.strip()[:20],
+                  rc == 2 and "Edit or Write" in err, (rc, err))
+        rc, err = run({"tool_name": "Bash", "tool_input": {"command":
+                       "python3 -W ignore -c \"open('%s','w')\"" % resume}})
+        check("a value-taking flag before -c does not hide the program", rc == 2, (rc, err))
+        rc, err = run({"tool_name": "Bash", "tool_input": {"command":
+                       "perl -I lib -e 'open(F, \">%s\")'" % resume}})
+        check("perl -I DIR -e is still seen", rc == 2, (rc, err))
+        rc, err = run({"tool_name": "Bash", "tool_input": {"command":
+                       "python3 tool.py note - <<'EOF'\nmoved items out of %s\nEOF" % resume}})
+        check("a heredoc fed to a script FILE is data: passes", rc == 0 and err == "", (rc, err))
         # Codex boot pack: a shared scope's RESUME that still loads but is near the cliff warns, never blocks
         def set_cap(n):
             with open(cfgf) as fh:
