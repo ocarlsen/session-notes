@@ -35,7 +35,7 @@ here, never restated.
         `VERDICT: CHANGES`, or when that line disagrees with <V>. A CHANGES that brings the
         account's CHANGES verdicts past the fix-round limit prints a stop-and-report line.
         --dry-run prints the comment and posts nothing.
-    review.py nits list [--since YYYY-MM-DD] [--out FILE]
+    review.py nits list [--since DATE] [--out FILE]
         The nit sweep's first step. Reads, in one comments call and one merged-PR call, the
         verdict comments by the configured account since --since (default NITS_SINCE) and writes
         a markdown file (default under the state dir; the path is printed): one section per merged
@@ -44,7 +44,7 @@ here, never restated.
         `none`: skipped and counted), a stale hint per touched file (gone on origin/main, or
         changed since the merge commit), and the unticked lines of the open `Leftover review
         nits` issue. Last line: `N unswept PRs, M nits, K tracking lines`.
-    review.py nits mark <sweepPR> --dispositions FILE [--since YYYY-MM-DD] [--dry-run]
+    review.py nits mark <sweepPR> --dispositions FILE [--since DATE] [--dry-run]
         After the sweep PR merged (refuses otherwise): FILE has one line per nit, `<PR> N<k>
         fixed` or `<PR> N<k> dropped <reason>` (`<PR> all fixed|dropped <reason>` for a verdict
         with no numbered nits). Refuses the whole file on a malformed line, an unknown PR or
@@ -862,7 +862,7 @@ def cmd_post(args, cfg):
 # Non-blocking findings stay in the verdict comment under `## Non-blocking`. `nits list` finds the
 # merged PRs whose newest own APPROVE has no own marker comment after it; `nits mark` posts those
 # markers once a sweep PR has merged. No state file: the PR comments are the record.
-NITS_SINCE = "2026-12-15"            # the rule-change date: older verdicts are not parsed, by design
+NITS_SINCE = "2026-12-15T18:13:16Z"  # the first verdict in the `## Non-blocking` format (#323 round 1); older ones are not parsed
 TRACKING_TITLE = "Leftover review nits"
 SWEEP_TITLE = "Nit sweep"           # the sweep PR's title (skills/review/SKILL.md names it too)
 _NB_HEADING = re.compile(r"^## Non-blocking[ \t]*$", re.M)
@@ -953,7 +953,7 @@ def find_unswept(comments, login, merged, since):
             if v:
                 if wt.comment_edited(c):
                     edited = c.get("id") or "?"
-                elif v[0] == wt.APPROVE and (c.get("created_at") or "")[:10] >= since:
+                elif v[0] == wt.APPROVE and (c.get("created_at") or "") >= _since_ts(since):
                     verdict = c
                 continue
             mk = wt.parse_nits_marker(c.get("body"))
@@ -1060,8 +1060,8 @@ def _nits_gather(gh, main, since):
     try:
         orp = gh.run(["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"], main).strip()
         login = gh.run(["api", "user", "--jq", ".login"], main).strip()
-        comments = gh.json(["api", "--paginate", "repos/%s/issues/comments?since=%sT00:00:00Z&per_page=100"
-                            % (orp, since)], main)
+        comments = gh.json(["api", "--paginate", "repos/%s/issues/comments?since=%s&per_page=100"
+                            % (orp, _since_ts(since))], main)
         merged = gh.json(["pr", "list", "-R", orp, "--state", "merged", "--limit", "500", "--json",
                           "number,title,mergedAt,mergeCommit,files"], main)
     except wt.GhError as exc:
@@ -1073,10 +1073,15 @@ def _nits_gather(gh, main, since):
     return orp, login, items, none_count, notes
 
 
+def _since_ts(since):
+    """A --since value as a UTC timestamp: a bare date means its first second."""
+    return since if "T" in since else since + "T00:00:00Z"
+
+
 def _check_since(since):
     since = since or NITS_SINCE
-    if not re.match(r"^\d{4}-\d{2}-\d{2}$", since):
-        raise wt.Die(1, "--since must be YYYY-MM-DD, got %r" % since)
+    if not re.match(r"^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}:\d{2}Z)?$", since):
+        raise wt.Die(1, "--since must be YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ (UTC), got %r" % since)
     return since
 
 
@@ -1245,12 +1250,12 @@ def build_parser():
     n = sub.add_parser("nits", help="list and mark non-blocking review nits (the nit sweep)")
     ns = n.add_subparsers(dest="nits_cmd")
     nl = ns.add_parser("list", help="write a markdown list of the unswept nits")
-    nl.add_argument("--since", metavar="YYYY-MM-DD", help="oldest verdict to read (default %s)" % NITS_SINCE)
+    nl.add_argument("--since", metavar="DATE", help="oldest verdict to read (default %s)" % NITS_SINCE)
     nl.add_argument("--out", metavar="FILE")
     nm = ns.add_parser("mark", help="post the nit markers once the sweep PR has merged")
     nm.add_argument("sweep_pr", type=int)
     nm.add_argument("--dispositions", required=True, metavar="FILE")
-    nm.add_argument("--since", metavar="YYYY-MM-DD", help="as for list (default %s)" % NITS_SINCE)
+    nm.add_argument("--since", metavar="DATE", help="as for list (default %s)" % NITS_SINCE)
     nm.add_argument("--dry-run", action="store_true")
     return ap
 
@@ -2588,6 +2593,24 @@ def selftest():
               [i for i in items if i["number"] == 16][0]["section"] is None, items)
         check("nits: a sweep PR is never listed", 17 not in got, got)
         check("nits: a verdict older than --since is not read", 18 not in got, got)
+        early, late = ap(30, 21, nb2), ap(31, 22, nb2)
+        early["created_at"] = early["updated_at"] = "2026-12-15T18:00:00Z"
+        late["created_at"] = late["updated_at"] = "2026-12-15T19:00:00Z"
+        tgot = [i["number"] for i in find_unswept([early, late], "reviewer-bot", [mpr(21), mpr(22)],
+                                                  "2026-12-15T18:42:49Z")[0]]
+        check("nits: a timestamp --since cuts within the day", tgot == [22], tgot)
+        dgot = [i["number"] for i in find_unswept([early, late], "reviewer-bot", [mpr(21), mpr(22)],
+                                                  "2026-12-15")[0]]
+        check("nits: a date --since keeps the whole day", dgot == [21, 22], dgot)
+        check("nits: --since takes a date or a UTC timestamp",
+              _check_since("2026-12-15") == "2026-12-15"
+              and _check_since("2026-12-15T18:42:49Z") == "2026-12-15T18:42:49Z", "")
+        try:
+            _check_since("2026-12-15 18:42")
+            bad = False
+        except wt.Die:
+            bad = True
+        check("nits: a malformed --since is refused", bad, "")
         it10 = [i for i in items if i["number"] == 10][0]
         check("nits: the section is verbatim and numbered",
               it10["ids"] == ["N1", "N2"] and "typo" in it10["section"] and "## Other" not in it10["section"],
