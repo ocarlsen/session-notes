@@ -21,8 +21,23 @@ line on stderr, so a hiccup cannot break unrelated writes. Exit 2 + stderr is th
 The command is parsed BEFORE the config is loaded, so a broken config refuses only a command
 that writes some RESUME.md, never `cat`/`grep`/`git log` on one. The old RESUME.md of a scope
 that migrated to a shared store is refused ("write the shared store's RESUME.md instead").
-Known limits, as with checkout_guard: a program that writes on its own (`python3 script.py`), and
-a path built from `$VAR` or `"$HOME/..."` (not expanded) are not seen. Also not caught, because
+Also refused (#295): a shell segment whose command is an interpreter (python*, perl*, ruby*, node,
+nodejs; also inside bash -c / eval) and whose text names a configured or legacy RESUME.md. The text
+judged is the segment's own arguments after the interpreter name, plus that segment's here-strings
+and, when it has any `<<`, EVERY heredoc body in the command. There is NO per-interpreter flag
+parsing: which token is the program is never decided. A hit is a RESUME.md named as a resolved
+absolute, `~/` or cwd-relative literal, or, failing that, a bare "RESUME.md" in an unresolvable form
+while the cwd or a literal path in the text lies inside a configured store. One carve-out: an
+argument that is exactly a known RESUME.md path is skipped, so `python3 script.py <R>` and
+`python3 -m json.tool <R>` pass. Accepted false positives: a heredoc or argument naming <R> fed to a
+script (`tool.py note - <<EOF`) from a store-related context, an interpreter that only reads it
+(`python3 -c "print(len(open('<R>').read()))"`), and a python heredoc after an unrelated heredoc
+that names <R>. Accepted miss: `python3 -c "open(sys.argv[1],'w')" <R>`.
+Known limits, as with checkout_guard: a program that writes on its own (`python3 script.py`), piped
+programs (`echo ... | python3`), `/usr/bin/env python3`, `uv run python`, `$(...)` inside double
+quotes, names built from pieces, home-relative literals (`Path.home()/'...RESUME.md'`), a quoted
+`<<WORD` colliding with the real terminator, and a path (`$VAR` or `"$HOME/..."`) not expanded are
+not seen. Also not caught, because
 the parser knows redirects, tee, sed/perl -i, cp/mv/rm/install/ln/unlink, truncate and dd of=, and not: rsync, `git checkout --`,
 patch, `sort -o`, sponge, ed and `find -delete`. This hook is a net for the common slip, not a wall.
 
@@ -46,6 +61,13 @@ BASH_REFUSAL = ("%s is a RESUME.md: a shell command that writes it cannot be siz
                 "Edit or Write tool on it instead (a write that leaves it over its budget is then "
                 "refused with the instruction to move finished items to RESUME-archive.md beside "
                 "it, verbatim, then retry).")
+
+INTERP_REFUSAL = ("%s: an inline interpreter program (python, perl, ruby, node) names a RESUME.md, "
+                  "and what it writes cannot be size-checked. To edit it use the Edit or Write tool "
+                  "(judged against the budget; if over budget, move finished items to "
+                  "RESUME-archive.md beside it, verbatim, then retry). To read or count it use the "
+                  "Read tool, `cat` or `wc -m`. If the text only mentions it, drop the path from "
+                  "the text.")
 
 
 def _read(path):
@@ -112,6 +134,112 @@ def bash_resume_targets(cmd, cwd, depth=0):
     return out
 
 
+_INTERP_RE = re.compile(r"^(?:python[0-9.]*|perl[0-9.]*|ruby[0-9.]*|node(?:js)?)$")
+_RESUME_TOKEN_RE = re.compile(r"[A-Za-z0-9_~./+@${}-]*RESUME\.md")
+_ABS_LITERAL_RE = re.compile(r"(?:~|/)[A-Za-z0-9_./~+@-]*")
+
+
+def _heredoc_bodies(cmd):
+    """Terminated heredoc bodies of cmd, found like checkout_guard.strip_heredocs (which drops
+    them). A `<<` that never finds its terminator is skipped, as strip_heredocs skips it."""
+    import checkout_guard as cg
+    lines = cmd.split("\n")
+    bodies, i = [], 0
+    while i < len(lines):
+        line = lines[i]
+        i += 1
+        for m in cg._HEREDOC_RE.finditer(line):
+            dash, term = m.group(1) == "-", m.group(2) or m.group(3) or m.group(4)
+            j = i
+            while j < len(lines):
+                if (lines[j].lstrip("\t") if dash else lines[j]) == term:
+                    break
+                j += 1
+            if j < len(lines):
+                bodies.append("\n".join(lines[i:j]))
+                i = j + 1
+    return bodies
+
+
+def interpreter_segments(cmd, cwd, depth=0):
+    """[(argv after the interpreter name, extra texts, cwd)] for every shell segment whose command
+    is an interpreter, also inside bash -c / eval. Extra texts are the segment's here-strings and,
+    when it has any `<<`, every heredoc body of cmd (no operator/body alignment)."""
+    import checkout_guard as cg
+    out = []
+    bodies = _heredoc_bodies(cmd)
+    ins = []
+    segs = cg.split_segments(cg.strip_heredocs(cmd), stdin=ins)
+    for (seg, _writes, _sub), sin in zip(segs, ins):
+        extra = [w for op, w in sin if op == "<<<"]
+        if any(op in ("<<", "<<skip") for op, _w in sin):
+            extra += bodies
+        try:
+            argv = shlex.split(seg)
+        except ValueError:
+            argv = []
+        argv = cg.strip_prefix(argv) if argv else argv
+        if not argv:
+            continue
+        name = os.path.basename(argv[0])
+        if name in ("cd", "pushd") and len(argv) > 1:
+            cwd = cg._literal_dir(argv[1], cwd) or cwd
+        elif _INTERP_RE.match(name):
+            out.append((argv[1:], extra, cwd))
+        elif name in cg.SHELLS and depth < 3:
+            script = cg._script_of(argv)
+            if script:
+                out += interpreter_segments(script, cwd, depth + 1)
+            for b in extra:
+                out += interpreter_segments(b, cwd, depth + 1)
+        elif name == "eval" and depth < 3 and len(argv) > 1:
+            out += interpreter_segments(" ".join(argv[1:]), cwd, depth + 1)
+    return out
+
+
+def _inside(path, dirs):
+    return any(path == d or path.startswith(d + os.sep) for d in dirs)
+
+
+def program_hit(text, cwd, known):
+    """The known RESUME.md that text names, else None. A RESUME.md named in a form that cannot be
+    resolved counts as a hit when the cwd or a literal path in the text lies inside a configured
+    store (fail safe)."""
+    dirs = {os.path.dirname(k) for k in known}
+    ambiguous = False
+    for m in _RESUME_TOKEN_RE.finditer(text):
+        tok = m.group(0)
+        if "$" in tok or "{" in tok or "}" in tok:
+            ambiguous = True
+            continue
+        t = os.path.expanduser(tok)
+        if os.path.isabs(t):
+            real = os.path.realpath(t)
+            if real in known:
+                return real
+            continue
+        ambiguous = True  # relative: resolves against the cwd only if the program never chdirs
+        real = os.path.realpath(os.path.join(cwd, t))
+        if real in known:
+            return real
+    if ambiguous:
+        if _inside(os.path.realpath(cwd), dirs):
+            return os.path.join(os.path.realpath(cwd), "RESUME.md")
+        for lit in _ABS_LITERAL_RE.findall(text):
+            real = os.path.realpath(os.path.expanduser(lit))
+            if _inside(real, dirs):
+                return os.path.join(real, "RESUME.md")
+    return None
+
+
+def interpreter_hit(args, extra, cwd, known):
+    """The known RESUME.md an interpreter segment names, else None. An argument that is itself
+    exactly a known RESUME.md path is skipped (a script's operand, not program text)."""
+    kept = [a for a in args
+            if os.path.realpath(os.path.join(cwd, os.path.expanduser(a))) not in known]
+    return program_hit("\n".join([" ".join(kept)] + extra), cwd, known)
+
+
 WARNINGS = []  # non-blocking notes decide() collected for main to report in the hook's stdout JSON
 
 
@@ -153,14 +281,22 @@ def decide(payload):
         if not isinstance(cmd, str) or "RESUME.md" not in cmd:
             return None
         targets = bash_resume_targets(cmd, cwd)
-        if not targets:
+        segs = [x for x in interpreter_segments(cmd, cwd)
+                if "RESUME.md" in "\n".join([" ".join(x[0])] + x[1])]
+        if not targets and not segs:
             return None  # nothing it writes is a RESUME.md: no config needed, none loaded
         cfg, err = _load_or_refuse()
         if err:
             return err
         known = resume_guard.configured_resumes(cfg) | set(resume_guard.legacy_resumes(cfg))
         hit = next((t for t in targets if t in known), None)
-        return BASH_REFUSAL % hit if hit else None
+        if hit:
+            return BASH_REFUSAL % hit
+        for args, extra, c in segs:
+            hit = interpreter_hit(args, extra, c, known)
+            if hit:
+                return INTERP_REFUSAL % hit
+        return None
     return None
 
 
@@ -309,6 +445,88 @@ def selftest():
         check("broken config: a command that DOES write a RESUME.md is refused loudly", rc == 2 and "missing.toml" in err, (rc, err))
         rc, err = run({"tool_name": "Bash", "tool_input": {"command": 'echo x > "$HOME/RESUME.md"'}}, bad)
         check("known limit: a $HOME path is not expanded, so it is not seen", rc == 0, (rc, err))
+        # #295: an inline interpreter program (or its heredoc / here-string) that names a RESUME.md
+        R = resume
+
+        def bash(cmd, e=None, cwd=None):
+            pl = {"tool_name": "Bash", "tool_input": {"command": cmd}}
+            if cwd:
+                pl["cwd"] = cwd
+            return run(pl, e)
+        py_w = "open('%s','w').write('x')" % R
+        refused = [
+            ("python3 heredoc", "python3 - <<'EOF'\n%s\nEOF" % py_w),
+            ("python3 -c", 'python3 -c "open(\'%s\',\'a\').write(\'x\')"' % R),
+            ("bash -c python3 -c", 'bash -c "python3 -c \\"%s\\""' % py_w),
+            ("here-string", "python3 - <<< \"%s\"" % py_w),
+            ("eval", 'eval "python3 -c \\"%s\\""' % py_w),
+            ("python3 -E -c", 'python3 -E -c "%s"' % py_w),
+            ("python3 -s -E -c", 'python3 -s -E -c "%s"' % py_w),
+            ("python3 -Wignore -c", 'python3 -Wignore -c "%s"' % py_w),
+            ("python3 -Wonce -c", 'python3 -Wonce -c "%s"' % py_w),
+            ("perl -p -e", 'perl -p -e "%s"' % py_w),
+            ("perl -MEncode -e", 'perl -MEncode -e "%s"' % py_w),
+            ("perl -MStorable -e", 'perl -MStorable -e "%s"' % py_w),
+            ("ruby -rdate -e", 'ruby -rdate -e "%s"' % py_w),
+            ("ruby -rtempfile -e", 'ruby -rtempfile -e "%s"' % py_w),
+            ("node -p -e", 'node -p -e "%s"' % py_w),
+            ("python3 -W ignore -c", 'python3 -W ignore -c "%s"' % py_w),
+            ("python3 -X dev -c", 'python3 -X dev -c "%s"' % py_w),
+            ("perl -I lib -e", 'perl -I lib -e "%s"' % py_w),
+            ("node -r mod -e", 'node -r mod -e "%s"' % py_w),
+            ("attached -c'...'", "python3 -c'%s'" % py_w),
+            ("node --eval", 'node --eval "%s"' % py_w),
+            ("os.path.join literal", "python3 -c \"import os;open(os.path.join('%s','RESUME.md'),'a')\"" % store),
+            ("~/ literal under HOME", "python3 -c \"open('~/../store/RESUME.md','w')\""),
+        ]
+        py_hd = "python3 - <<'EOF'\n%s\nEOF" % py_w
+        for pre in ("# shift: 1 <<n\n", "echo 'a <<X' ;\n", "echo $((1<<n));\n"):
+            refused.append(("stray << before a heredoc: %s" % pre.strip()[:16], pre + py_hd))
+        refused.append(("unrelated heredoc then python heredoc",
+                        "cat > /tmp/x <<'A'\nhi\nA\npython3 - <<'EOF'\nopen('%s')\nEOF" % R))
+        for name, cmd in refused:
+            rc, err = bash(cmd)
+            check("interpreter naming a RESUME.md refused: %s" % name,
+                  rc == 2 and "inline interpreter program" in err, (rc, err))
+        rc, err = bash("python3 -c \"open('RESUME.md','a')\"", cwd=store)
+        check("interpreter with cwd inside a store naming bare RESUME.md refused", rc == 2, (rc, err))
+        rc, err = bash("cd %s && python3 -c \"open('RESUME.md','a')\"" % store)
+        check("cd <store> && python3 -c naming RESUME.md refused", rc == 2, (rc, err))
+        rc, err = bash("python3 -c \"open('%s','w')\"" % R)
+        check("interpreter-hit refusal says Read/cat/wc -m and does not suggest a script file",
+              rc == 2 and "Read tool, `cat` or `wc -m`" in err and "Edit or Write" in err
+              and "script" not in err, (rc, err))
+        # accepted false positives, pinned
+        for name, cmd in (("script heredoc naming R (accepted FP)",
+                           "python3 tool.py note - <<EOF\nmoved items out of %s\nEOF" % R),
+                          ("stdin-read heredoc naming R (accepted FP)",
+                           "python3 -c 'import sys;print(sys.stdin.read())' <<EOF\n%s\nEOF" % R)):
+            rc, err = bash(cmd)
+            check("pinned: %s" % name, rc == 2, (rc, err))
+        # anti-population: none of these may be refused
+        passes = [
+            ("script file operand", "python3 script.py %s" % R, None),
+            ("cd store then script RESUME.md", "cd %s && python3 fix.py RESUME.md" % store, None),
+            ("python3 -m json.tool", "python3 -m json.tool %s" % R, None),
+            ("cat piped to python", "cat %s | python3 -c \"import sys; print(len(sys.stdin.read()))\"" % R, None),
+            ("wc then python", "wc -m %s && python3 -c 'print(1)'" % R, None),
+            ("git add then wt.py in store", "git add RESUME.md && python3 /x/wt.py pr", store),
+            ("git commit msg then wt.py", "git commit -m 'trim RESUME.md' && python3 bin/wt.py pr", None),
+            ("script heredoc, cwd outside stores", "python3 tool.py note - <<EOF\ntrimmed RESUME.md today\nEOF", None),
+            ("live.py note naming RESUME.md", "python3 bin/live.py note \"see RESUME.md\"", None),
+            ("heredoc naming a non-RESUME store file", "cat <<EOF\n%s\nEOF" % other, None),
+            ("python heredoc naming RESUME.md outside stores",
+             "python3 - <<'EOF'\nopen('%s','w')\nEOF" % stray, None),
+            ("cat R", "cat %s" % R, None),
+            ("grep R", "grep -n a %s" % R, None),
+            ("wc R", "wc -m %s" % R, None),
+            ("echo RESUME.md", "echo RESUME.md", None),
+        ]
+        for name, cmd, cwd_ in passes:
+            rc, err = bash(cmd, cwd=cwd_)
+            check("interpreter anti-population passes: %s" % name, rc == 0 and err == "", (rc, err))
+        rc, err = bash("python3 -c 'print(1)'", bad)
+        check("broken config: python3 -c 'print(1)' is untouched", rc == 0 and err == "", (rc, err))
         # Codex boot pack: a shared scope's RESUME that still loads but is near the cliff warns, never blocks
         def set_cap(n):
             with open(cfgf) as fh:
