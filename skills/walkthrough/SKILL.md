@@ -91,7 +91,7 @@ do NOT restart per group; they are how the user addresses items ("do #4", "skip 
 
 - **One line per item, pointer-dense**: the identifier (ticket, PR, filename) plus a half-line of
   why it matters. **Never restate the full body**; it already lives in the source.
-- **Mark blocked items** with what they are blocked ON (`⏳ waiting on your balance number`) so the
+- **Mark blocked items** with what they are blocked ON (`⏳ waiting on the vendor's reply`) so the
   list doubles as the ask.
 - **Preserve the source's order**: stay isomorphic to it; don't re-sort.
 - **A source with its OWN numbering or sections keeps its numbers**: mirror the document's section
@@ -113,8 +113,8 @@ do NOT restart per group; they are how the user addresses items ("do #4", "skip 
   each archive by re-reading the thread's labels (the inbox label gone), and say "kept" for a row
   the user declines. **A row handed to a child session (⏭️) is closed too, so it still gets the
   offer**: ask in the same message as the handoff, or tell the child to make the offer. A thread
-  the walk has READ to the user is marked read even when kept. Re-marking a thread unread later is
-  the user's deliberate re-surface: never undo it.
+  the user re-marks unread later is their deliberate re-surface: never undo it. (Marking read what
+  the walk read aloud is a user choice: put it in the addendum if you want it.)
 - **A READ that the walker can do is the walker's job, never a question to the user.** Never write
   a line that assigns the user a check the walk can do ("check for responses", "remember to
   look"); say the walk does it. When the lookup needs a browser, a profile or a long read, hand it
@@ -132,7 +132,7 @@ Work the items in that order unless redirected. **On ANY state change** (an item
 spawned, a decision taken) **re-render the WHOLE list**. Do not print a delta or say "same as
 above."
 
-- **Exception: a long run of the SAME yes/no decision** (say 74 follow-backs): render once, then
+- **Exception: a long run of the SAME yes/no decision** (say dozens of follow-backs): render once, then
   one bare line per row ending "Yes or no?", full re-render only at the end.
 - **Closed items stay in the list, struck through** with a short outcome tag:
   `~~4. Item~~ ✅ closed: <one-clause why>`. Never delete a finished row; the strikethrough IS the
@@ -155,8 +155,9 @@ above."
   mid-walk.** The bullets above govern items that are IN SCOPE of the walk. This one governs an
   anomaly that turned up in tool output (a status command, a grep, a report body, a PR list each
   return a whole population, not the one row you asked about), that no row asked about, and whose
-  resolution would not change any row's answer. File it when you see it (never skip the filing to
-  stay quiet), then say nothing until the final all-strikethrough render, and close with one line
+  resolution would not change any row's answer. File it when you see it in the ledger the repo or
+  the addendum names (never skip the filing to stay quiet; with no named ledger, create none and
+  never open an issue unasked: only name it in the closing line), then say nothing until the final all-strikethrough render, and close with one line
   naming what was filed, by id, stated plainly as YOUR findings rather than the user's requests.
   Keep them OUT of the numbered rows and out of "Spawned this session": a numbered row is
   addressable by number, which is exactly how a list of your findings becomes the user's to-do
@@ -223,7 +224,7 @@ its work. A live session holding the row means the row is in flight: report it, 
 
 **Once a row is handed off, its stage is whatever the child's pane says NOW, never what you last
 knew.** The user drives the child directly, so it moves without you. Before ANY sentence naming a
-handed-off row's state ("waiting on your theme lock", "next is X"), peek the child and read its
+handed-off row's state ("waiting on your answer", "next is X"), peek the child and read its
 live record.
 
 **OFFER IT BY DEFAULT: THE TEST IS DECISION vs WORK, AND YOU ARE BIASED THE WRONG WAY.** The
@@ -290,7 +291,7 @@ the user asked for should arrive READY TO WORK, not idle:
   read that file.
 - **STAGED (`--spec` / `--spec-file`)**: for a handoff you are PROPOSING that the user has not
   asked for. Parks the spec on the bus and stops; the pane sits idle until its recipient types
-  something, and that typed prompt is the authorization (staged-go pattern).
+  something, and that typed prompt is the authorization (see `handoff_session.py --help`).
 
 The two modes are mutually exclusive (passing both is refused). **Neither mode ever types into a
 pane**: no `send-keys`, ever. The invariant is attribution: never inject text indistinguishable

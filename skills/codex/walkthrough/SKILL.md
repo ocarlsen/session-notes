@@ -8,8 +8,7 @@ description: "Walk the user through a list of items one by one in Codex, as a si
 ## First: find the checkout (do not trust the working folder)
 
 Run this once and use the path it prints, as a literal absolute path, everywhere this skill or the
-adapter says `$SESSION_NOTES`. Put `SESSION_NOTES_AGENT=codex` in front of every helper call
-except `codex_save.py commit`, which must run with exactly its own text.
+adapter says `$SESSION_NOTES`. Put `SESSION_NOTES_AGENT=codex` in front of every helper call.
 
 ```bash
 python3 -c "import os; p=os.path.realpath(os.path.expanduser(os.environ.get('CODEX_HOME','~/.codex')+'/skills/walkthrough')); print(p.rsplit('/skills/codex/',1)[0])"
