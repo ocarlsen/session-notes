@@ -100,7 +100,7 @@ do NOT restart per group; they are how the user addresses items ("do #4", "skip 
 - **A nested source walks nested.** When the source has sections that each hold items, the outer
   list is the sections; entering a section walks ITS items as an inner list (`3.1, 3.2 ...`), then
   strike the section through on the outer list and move on. A one-line section closes in one step.
-- No preamble above the list: the list IS the answer.
+- No preamble above the list: the list IS the answer (except the `addendum:` line from Conventions).
 - **A row whose action is MANUAL and in-app renders its links inline; never offer to produce
   them.** Follow-backs, likes or replies on a social site, an external form: build the URLs from
   the handles and hand them over in the same message the row comes up, each with a half-line on who
