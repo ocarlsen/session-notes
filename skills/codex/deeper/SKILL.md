@@ -25,5 +25,6 @@ be an older version without the Codex code. If neither works, stop and say so.
      `SESSION_NOTES_AGENT=codex python3 $SESSION_NOTES/bin/notes_config.py`.
    - Step 1 reads the subject's own files only; never read anything under `~/.claude`.
    - Step 4: use a Codex sub-agent (`spawn_agent`) only on the user's yes, with the model and
-     effort set on the call.
+     effort printed by `SESSION_NOTES_AGENT=codex python3 <checkout>/bin/notes_config.py --model
+     reviewer_large` set on the call.
 3. Stay read-only, exactly as the skill says. A `$deeper` never writes.
