@@ -18,8 +18,11 @@ If it fails, use `$SESSION_NOTES` when that holds a directory with `skills/codex
 Never fall back to a `bin/` or `skills/` in the current folder. If neither works, stop and say so.
 
 1. Read `$SESSION_NOTES/skills/codex/ADAPTER.md`: the Codex substitutions.
-2. Read `$SESSION_NOTES/skills/codex/review/SKILL.md` and follow it for the review of the sweep PR.
-3. Read `$SESSION_NOTES/skills/nit-sweep/SKILL.md` and follow it with every substitution from the
-   adapter applied: its steps are the "Sweeping nits" section of `$SESSION_NOTES/skills/review/SKILL.md`,
-   starting with `review.py nits list` (it calls `gh`, so run it outside the sandbox) and using
-   `$walkthrough` for the walk.
+2. Read `$SESSION_NOTES/skills/nit-sweep/SKILL.md` and follow it with every substitution from the
+   adapter applied: its steps are the "Sweeping nits" section of `$SESSION_NOTES/skills/review/SKILL.md`.
+   `review.py nits list` and `review.py nits mark` call `gh`, so run both outside the sandbox.
+3. The walk (sweep step 2): do not chain to `$walkthrough`. Read
+   `$SESSION_NOTES/skills/codex/walkthrough/SKILL.md` and follow its procedure inline.
+4. The review (sweep step 4): read `$SESSION_NOTES/skills/codex/review/SKILL.md` and follow it for
+   the sweep PR. It stops at the `wt merge` hand-off; after the user's yes and the merge, come back
+   here for sweep step 5 (`nits mark`).

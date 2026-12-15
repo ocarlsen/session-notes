@@ -8,9 +8,10 @@ description: "Sweep the non-blocking review nits left in merged PRs' verdict com
 A thin entry point. The procedure lives in one place: the "Sweeping nits" section of the review
 skill.
 
-1. Find the session-notes checkout: `$SESSION_NOTES` when set, else the directory two levels above
-   this skill's real path (`realpath` of this file, then up past `skills/nit-sweep/`). If neither
-   holds `skills/review/SKILL.md`, stop and say so.
+1. Find the session-notes checkout: `$SESSION_NOTES` when set, else the folder that holds `skills/`
+   on this file's real path (`realpath` of this file, then up past `skills/nit-sweep/SKILL.md`). If
+   neither holds `skills/review/SKILL.md`, stop and say so. Use that path, as a literal absolute
+   path, wherever this skill or the review skill says `$SESSION_NOTES`.
 2. Read `$SESSION_NOTES/skills/review/SKILL.md` in full: the sweep PR goes through that skill's
    normal review (Steps 1 to 6).
 3. Follow its "Sweeping nits" section from step 1 (`review.py nits list`). If the list is empty
