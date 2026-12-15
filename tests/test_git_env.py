@@ -50,13 +50,12 @@ def main():
         env = dict(os.environ)
         env["GIT_DIR"] = os.path.join(sentinel, ".git")
         env["GIT_INDEX_FILE"] = os.path.join(sentinel, ".git", "index")
-        run = subprocess.run(["sh", os.path.join(ROOT, "tests", "run_selftests.sh")], env=env,
-                             capture_output=True, text=True)
+        # `make test` runs the suite only through here, so its output goes straight to ours
+        # (not captured): a hung or cancelled run still shows how far it got.
+        sys.stdout.flush()
+        run = subprocess.run(["sh", os.path.join(ROOT, "tests", "run_selftests.sh")], env=env)
         after = (git(sentinel, "rev-parse", "HEAD"), git(sentinel, "config", "--get", "core.bare"),
                  git(sentinel, "ls-files"))
-    # `make test` runs the suite only through here, so its PASS/FAIL lines are this run's output.
-    sys.stdout.write(run.stdout)
-    sys.stdout.write(run.stderr)
     if before != after:
         print("FAIL self-tests run from a git hook changed the repo they were run in:")
         print("  before (HEAD, core.bare, files): %r" % (before,))
