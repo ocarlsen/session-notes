@@ -51,7 +51,8 @@ def main():
         env["GIT_DIR"] = os.path.join(sentinel, ".git")
         env["GIT_INDEX_FILE"] = os.path.join(sentinel, ".git", "index")
         # `make test` runs the suite only through here, so its output goes straight to ours
-        # (not captured): a hung or cancelled run still shows how far it got.
+        # (not captured, so stderr stays in order). The runner prints its results only after
+        # every job has finished.
         sys.stdout.flush()
         run = subprocess.run(["sh", os.path.join(ROOT, "tests", "run_selftests.sh")], env=env)
         after = (git(sentinel, "rev-parse", "HEAD"), git(sentinel, "config", "--get", "core.bare"),
