@@ -14,6 +14,7 @@ The README covers the install and the pieces most people use first: the skills, 
   /reflect   writes durable lessons to the right store (lock-serialized)
   /refresh   reloads the stores mid-session (imports are read once at boot)
   /rnr       refresh, then reflect
+  /detached  tmux sessions with no client attached
 
   handoff_session.py --name worker --spec "..."
        lead ──launches──> worker      (parent recorded at startup)
