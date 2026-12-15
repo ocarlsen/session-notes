@@ -864,27 +864,58 @@ def cmd_post(args, cfg):
 # markers once a sweep PR has merged. No state file: the PR comments are the record.
 NITS_SINCE = "2026-12-15"            # the rule-change date: older verdicts are not parsed, by design
 TRACKING_TITLE = "Leftover review nits"
+SWEEP_TITLE = "Nit sweep"           # the sweep PR's title (skills/review/SKILL.md names it too)
 _NB_HEADING = re.compile(r"^## Non-blocking[ \t]*$", re.M)
 _NIT_ID = re.compile(r"^[ \t]*(?:[-*][ \t]+)?\**(N\d+)\b", re.M)
 _UNTICKED = re.compile(r"^[ \t]*[-*] \[ \] .*$", re.M)
 _DISPOSITION = re.compile(r"^#?(\d+) (N\d+|all) (fixed|dropped)(?: (.+))?$")
 
 
+_FENCE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
+
+
+def _fenced_lines(text):
+    """[(line, in_fence)]: a fence line itself and everything up to its matching close count as
+    fenced (``` or ~~~, any length >= 3; the close is the same character, at least as long)."""
+    out, fence = [], None
+    for line in (text or "").split("\n"):
+        m = _FENCE.match(line)
+        if fence is None:
+            if m:
+                fence = m.group(1)
+            out.append((line, fence is not None))
+        else:
+            out.append((line, True))
+            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence) \
+                    and not line.strip()[len(m.group(1)):].strip():
+                fence = None
+    return out
+
+
 def nit_section(body):
-    """The text under `## Non-blocking` (to the next `## ` heading), or None without the heading."""
-    m = _NB_HEADING.search(body or "")
-    if not m:
+    """The text under the LAST unfenced `## Non-blocking` heading (to the next unfenced `## `
+    heading), or None without the heading. Fenced quotes of headings never count."""
+    lines = _fenced_lines(body)
+    start = None
+    for i, (ln, fenced) in enumerate(lines):
+        if not fenced and _NB_HEADING.match(ln):
+            start = i
+    if start is None:
         return None
-    rest = body[m.end():]
-    nxt = re.search(r"^## ", rest, re.M)
-    return (rest[:nxt.start()] if nxt else rest).strip()
+    end = len(lines)
+    for j in range(start + 1, len(lines)):
+        if not lines[j][1] and lines[j][0].startswith("## "):
+            end = j
+            break
+    return "\n".join(ln for ln, _ in lines[start + 1:end]).strip()
 
 
 def nit_ids(section):
     seen = []
-    for i in _NIT_ID.findall(section or ""):
-        if i not in seen:
-            seen.append(i)
+    for ln, fenced in _fenced_lines(section):
+        m = None if fenced else _NIT_ID.match(ln)
+        if m and m.group(1) not in seen:
+            seen.append(m.group(1))
     return seen
 
 
@@ -1119,7 +1150,8 @@ def plan_marks(disp, items, sweep):
         it = by.get(pr)
         if it is None:
             raise wt.Die(1, "PR %s is not in the unswept list (already swept, nothing to sweep, or "
-                            "not merged): run `nits list`" % pr)
+                            "not merged): run `nits list`; if it ran with a different "
+                            "--since, pass the same --since to `nits mark`" % pr)
         ids = it["ids"]
         if e["all"]:
             per = {i: e["all"] for i in ids} if ids else {"all": e["all"]}
@@ -1166,12 +1198,15 @@ def cmd_nits_mark(args, cfg, gh=None):
     disp = parse_dispositions(text)
     try:
         orp = gh.run(["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"], main).strip()
-        view = gh.json(["pr", "view", str(sweep), "-R", orp, "--json", "number,state"], main)
+        view = gh.json(["pr", "view", str(sweep), "-R", orp, "--json", "number,state,title"], main)
     except wt.GhError as exc:
         raise wt.Die(1, "gh pr view failed: %s" % exc)
     if not isinstance(view, dict) or view.get("state") != "MERGED":
         raise wt.Die(1, "sweep PR #%s is not merged (state %s); merge it, then run `nits mark`"
                         % (sweep, view.get("state") if isinstance(view, dict) else "unknown"))
+    if not (view.get("title") or "").lower().startswith(SWEEP_TITLE.lower()):
+        raise wt.Die(1, "PR #%s is titled %r, not %r: check the number (marking the wrong PR hides "
+                        "its nits for good)" % (sweep, view.get("title"), SWEEP_TITLE))
     _, _, items, _, _ = _nits_gather(gh, main, _check_since(args.since))
     plan = plan_marks(disp, items, sweep)
     plan[sweep] = wt.NITS_SWEEP_LINE + "\n"
@@ -2494,6 +2529,7 @@ def selftest():
             def __init__(self, comments, merged, issues=(), sweep_state="MERGED"):
                 self.comments, self.merged, self.issues = comments, merged, list(issues)
                 self.sweep_state, self.posted = sweep_state, []
+                self.sweep_title = "Nit sweep"
 
             def run(self, args, cwd):
                 if args[:2] == ["repo", "view"]:
@@ -2513,7 +2549,8 @@ def selftest():
                 if args[:2] == ["pr", "list"]:
                     return self.merged
                 if args[:2] == ["pr", "view"]:
-                    return {"number": int(args[2]), "state": self.sweep_state}
+                    return {"number": int(args[2]), "state": self.sweep_state,
+                        "title": self.sweep_title}
                 raise wt.GhError("fake gh: unhandled %s" % (args,))
 
         def nc(cid, pr, login, body, day="2026-12-16"):
@@ -2601,11 +2638,12 @@ def selftest():
               rc == 0 and "4 unswept PRs, 7 nits, 1 tracking lines" in o.getvalue() and "## PR #10: PR 10" in md
               and "No `## Non-blocking` heading" in md and "- [ ] one" in md, (rc, o.getvalue(), e.getvalue()))
         # nits mark
-        def mark(lines, sweep=99, state="MERGED", dry=False):
+        def mark(lines, sweep=99, state="MERGED", dry=False, title="Nit sweep: 12/16"):
             f = os.path.join(T, "disp.txt")
             with open(f, "w") as fh:
                 fh.write(lines)
             g = FakeGh(cs, [mpr(n) for n in range(10, 19)], sweep_state=state)
+            g.sweep_title = title
             o, e = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(o), contextlib.redirect_stderr(e):
                 try:
@@ -2617,6 +2655,21 @@ def selftest():
             return rc, o.getvalue(), e.getvalue(), g
         rc, o, e, g = mark("10 N1 fixed\n10 N2 dropped stale: file deleted\n16 all fixed\n", state="OPEN")
         check("nits mark: refuses an unmerged sweep PR", rc == 1 and "not merged" in e and not g.posted, (rc, e))
+        rc, o, e, g = mark("10 N1 fixed\n10 N2 dropped r\n", title="Fix the widget")
+        check("nits mark: refuses a merged PR with another title", rc == 1 and "Nit sweep" in e
+              and not g.posted, (rc, e))
+        rc, o, e, g = mark("11 N1 fixed\n")
+        check("nits mark: unknown-PR refusal names --since", rc == 1 and "--since" in e, (rc, e))
+        fb = "\n## Non-blocking\n\nN1. quotes:\n```\n## Sweeping nits\n```\nN2. two\nN3. three\n\n## Other\nz\n"
+        sec = nit_section(fb)
+        check("nits: a fenced heading mid-section does not truncate",
+              nit_ids(sec) == ["N1", "N2", "N3"], (sec, nit_ids(sec)))
+        fb2 = "\n```\n## Non-blocking\nnone\n```\n\n## Non-blocking\n\nN1. real\n"
+        check("nits: a fenced earlier heading does not win",
+              nit_ids(nit_section(fb2)) == ["N1"] and not _is_none(nit_section(fb2)), nit_section(fb2))
+        fb3 = "## Non-blocking\n\nN1. a\n~~~~\nN9. quoted\n~~~\nstill fenced\n~~~~\nN2. b\n"
+        check("nits: a fenced N9 line is not an id", nit_ids(nit_section(fb3)) == ["N1", "N2"],
+              nit_ids(nit_section(fb3)))
         rc, o, e, g = mark("10 N1 fixed\n10 N2 fixed extra\n")
         check("nits mark: refuses a malformed line, posts nothing", rc == 1 and "takes none" in e and not g.posted, (rc, e))
         rc, o, e, g = mark("10 N1 fixed\nbogus line\n")
