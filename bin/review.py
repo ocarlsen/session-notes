@@ -22,6 +22,11 @@ here, never restated.
         model is not listed, the `reason:` line says so, and meta.json records `fallback_from`
         (the models skipped, else null). With no tier left it exits 1 and writes no prompt or
         meta.json (an older meta.json is left as it was).
+        When a local branch of the PR's head name exists and GitHub's head differs from its tip,
+        it waits (up to ~20 s) unless the local branch is behind GitHub (push lag, including a
+        force-push GitHub has not caught up with). It refuses at once, with nothing written, when
+        the local branch is behind GitHub or GitHub's head commit is not fetched locally, and after
+        the wait when they still differ. A head that moves while preparing is refused too.
     review.py post <PR> APPROVE|CHANGES --body-file FILE [--dry-run]
         Post the reviewer's reply as the verdict comment: first line
         `Review verdict: <V> <head sha>`, then the body. Refuses when the PR head moved since
@@ -162,34 +167,56 @@ def local_branch_tip(repo, branch):
     return out if rc == 0 and wt._SHA.match(out) else None
 
 
+def _have_commit(repo, sha):
+    """True when commit `sha` is in the local object store of `repo`."""
+    return _clean_git(repo, "cat-file", "-e", "%s^{commit}" % sha)[0] == 0
+
+
 def settle_head(gh, main, pr, view, owner_repo):
     """The PR view whose head agrees with the local tip of its branch.
 
     GitHub's API can still report the previous head right after a push. With a local copy of
-    the head branch, re-query with a short backoff until they agree; refuse if they never do.
+    the head branch, re-query with a short backoff until they agree, unless the local branch is
+    behind GitHub (ahead or diverged can be push lag, a force-push included). Behind or not
+    fetched: refuse at once.
     No local copy (or a fork PR): the API view is used as is.
     """
     branch = view.get("headRefName")
     tip = None if view.get("isCrossRepository") else local_branch_tip(main, branch)
     if not tip:
         return view
-    deadline = time.monotonic() + HEAD_WAIT_TOTAL
-    while view["headRefOid"] != tip and time.monotonic() < deadline:
-        time.sleep(HEAD_WAIT_STEP)
-        view = _pr_view(gh, main, pr, owner_repo)
     api = view["headRefOid"]
-    if api == tip:
-        return view
-    rc, _ = _clean_git(main, "merge-base", "--is-ancestor", api, tip)
-    if rc == 0:
-        why = "the local tip is ahead: it has not reached GitHub yet (push it, or wait and retry)"
+    waited = 0
+    if api != tip and not _have_commit(main, api):
+        why = "GitHub's head commit is not fetched locally (fetch, then retry)"
     else:
-        rc, _ = _clean_git(main, "merge-base", "--is-ancestor", tip, api)
-        why = ("the local branch is behind GitHub (pull it)" if rc == 0 else
-               "the local branch and GitHub have diverged")
-    raise wt.Die(1, "PR #%s: GitHub's head %s does not match the local tip %s of branch %s after "
-                    "waiting %ds; %s. Nothing was prepared."
-                 % (pr, api, tip, branch, int(HEAD_WAIT_TOTAL), why))
+        # Wait unless the local branch is plainly BEHIND GitHub. A local tip ahead is push lag;
+        # a "diverged" pair is often a force-push GitHub has not caught up with yet.
+        def behind(a):
+            return _clean_git(main, "merge-base", "--is-ancestor", tip, a)[0] == 0
+        deadline = time.monotonic() + HEAD_WAIT_TOTAL
+        while api != tip and not behind(api) and time.monotonic() < deadline:
+            time.sleep(HEAD_WAIT_STEP)
+            waited += HEAD_WAIT_STEP
+            view = _pr_view(gh, main, pr, owner_repo)
+            api = view["headRefOid"]
+        if api == tip:
+            return view
+        # The reason comes from the LAST head GitHub reported.
+        if not _have_commit(main, api):
+            why = "GitHub's head commit is not fetched locally (fetch, then retry)"
+        elif behind(api):
+            why = "the local branch is behind GitHub (pull it)"
+        elif _clean_git(main, "merge-base", "--is-ancestor", api, tip)[0] == 0:
+            why = ("the local tip is ahead: it has not reached GitHub yet (push it, or wait and "
+                   "retry)")
+        else:
+            why = ("the local branch and GitHub have diverged (if you just force-pushed, retry "
+                   "in a few seconds)")
+    raise wt.Die(1, "PR #%s: GitHub's head %s does not match the local tip %s of branch %s%s; %s. "
+                    "Nothing was prepared."
+                 % (pr, api, tip, branch,
+                    " after waiting %ds" % int(waited) if waited else "", why))
 
 
 def round_notice(changes):
@@ -622,8 +649,8 @@ def cmd_prepare(args, cfg):
         raise wt.Die(1, "gh failed: %s" % exc)
     if not login:
         raise wt.Die(1, "gh api user returned no login")
-    # The diff must be of the head recorded below: a head that moved while it was fetched
-    # means the diff and the sha could disagree, so refuse rather than guess.
+    # Checks only that the head did not move while the diff was fetched; it cannot tell whether
+    # the diff endpoint itself lagged behind a head both views report.
     again = _pr_view(gh, main, args.pr, orp)["headRefOid"]
     if again != sha:
         raise wt.Die(1, "PR #%s: the head changed from %s to %s while preparing; run prepare "
@@ -1985,68 +2012,111 @@ def selftest():
         old_tip = sg("rev-parse", "HEAD")
         sg("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "two")
         new_tip = sg("rev-parse", "HEAD")
+        real_view, real_sleep, real_mono = _pr_view, time.sleep, time.monotonic
+        real_git_env = {k: v for k, v in os.environ.items() if k.startswith("GIT_")}
         os.chdir(stale)
-        real_view, real_sleep = _pr_view, time.sleep
-        sleeps = []
+        try:
+            sleeps = []
 
-        def seq_view(heads, branch="feat-x"):
-            seq = list(heads)
+            def seq_view(heads, branch="feat-x"):
+                seq = list(heads)
 
-            def fake(gh_, main_, pr_, owner_repo=None):
-                h = seq.pop(0) if len(seq) > 1 else seq[0]
-                return {"number": 7, "headRefOid": h, "headRefName": branch, "state": "OPEN",
-                        "isCrossRepository": False, "title": "t", "body": "b",
-                        "url": "https://github.com/example/proj/pull/7", "files": []}
-            return fake
+                def fake(gh_, main_, pr_, owner_repo=None):
+                    h = seq.pop(0) if len(seq) > 1 else seq[0]
+                    return {"number": 7, "headRefOid": h, "headRefName": branch, "state": "OPEN",
+                            "isCrossRepository": False, "title": "t", "body": "b",
+                            "url": "https://github.com/example/proj/pull/7", "files": []}
+                return fake
 
-        globals()["_pr_view"] = seq_view([old_tip, old_tip, new_tip])
-        time.sleep = sleeps.append
-        shutil.rmtree(sdir, ignore_errors=True)
-        rc, out, err = run("prepare", "7")
-        meta = json.load(open(os.path.join(sdir, "meta.json"))) if rc == 0 else {}
-        pr_text = open(os.path.join(sdir, "prompt.md")).read() if rc == 0 else ""
-        check("stale head: API lags then catches up, prepare records the new head",
-              rc == 0 and meta.get("head_sha") == new_tip and sleeps, (rc, err, meta, sleeps))
-        check("stale head: the prompt shows the sha and asks the reviewer to state it",
-              "**%s**" % new_tip in pr_text and "Head sha read: %s" % new_tip in pr_text)
-        # GIT_DIR in the caller's env must not redirect the local-branch lookup
-        os.environ["GIT_DIR"] = os.path.join(T, "nowhere")
-        check("stale head: a caller GIT_DIR does not redirect the branch lookup",
-              local_branch_tip(stale, "feat-x") == new_tip)
-        del os.environ["GIT_DIR"]
+            globals()["_pr_view"] = seq_view([old_tip, old_tip, new_tip])
+            time.sleep = sleeps.append
+            shutil.rmtree(sdir, ignore_errors=True)
+            rc, out, err = run("prepare", "7")
+            meta = json.load(open(os.path.join(sdir, "meta.json"))) if rc == 0 else {}
+            pr_text = open(os.path.join(sdir, "prompt.md")).read() if rc == 0 else ""
+            check("stale head: API lags then catches up, prepare records the new head",
+                  rc == 0 and meta.get("head_sha") == new_tip and sleeps, (rc, err, meta, sleeps))
+            check("stale head: the prompt shows the sha and asks the reviewer to state it",
+                  "**%s**" % new_tip in pr_text and "Head sha read: %s" % new_tip in pr_text)
+            # GIT_DIR in the caller's env must not redirect the local-branch lookup
+            os.environ["GIT_DIR"] = os.path.join(T, "nowhere")
+            check("stale head: a caller GIT_DIR does not redirect the branch lookup",
+                  local_branch_tip(stale, "feat-x") == new_tip)
+            del os.environ["GIT_DIR"]
 
-        shutil.rmtree(sdir, ignore_errors=True)
-        clock = [0.0]
-        globals()["_pr_view"] = seq_view([old_tip])
-        real_mono = time.monotonic
-        time.monotonic = lambda: clock[0]
-        time.sleep = lambda n: clock.__setitem__(0, clock[0] + n)
-        rc, out, err = run("prepare", "7")
-        check("stale head: API never catches up is refused naming both shas, nothing written",
-              rc == 1 and old_tip in err and new_tip in err and "not reached GitHub" in err
-              and not os.path.exists(sdir), (rc, err))
-        globals()["_pr_view"] = seq_view([new_tip])
-        sg("update-ref", "refs/heads/feat-x", old_tip)
-        clock[0] = 0.0
-        rc, out, err = run("prepare", "7")
-        check("stale head: a local branch behind GitHub is refused as behind",
-              rc == 1 and "behind GitHub" in err and not os.path.exists(sdir), (rc, err))
-        sg("update-ref", "refs/heads/feat-x", new_tip)
-        # no local branch of that name: old behavior, the API head is taken as is
-        globals()["_pr_view"] = seq_view([old_tip], branch="no-such-branch")
-        rc, out, err = run("prepare", "7")
-        meta = json.load(open(os.path.join(sdir, "meta.json"))) if rc == 0 else {}
-        check("stale head: no local branch keeps today's behavior",
-              rc == 0 and meta.get("head_sha") == old_tip, (rc, err))
-        # the head moving between the view and the diff is refused
-        shutil.rmtree(sdir, ignore_errors=True)
-        globals()["_pr_view"] = seq_view([old_tip, new_tip], branch="no-such-branch")
-        rc, out, err = run("prepare", "7")
-        check("stale head: a head that moves while preparing is refused, nothing written",
-              rc == 1 and "changed from" in err and not os.path.exists(sdir), (rc, err))
-        globals()["_pr_view"] = real_view
-        time.sleep, time.monotonic = real_sleep, real_mono
-        os.chdir(repo)
+            shutil.rmtree(sdir, ignore_errors=True)
+            clock = [0.0]
+            globals()["_pr_view"] = seq_view([old_tip])
+            time.monotonic = lambda: clock[0]
+            time.sleep = lambda n: clock.__setitem__(0, clock[0] + n)
+            rc, out, err = run("prepare", "7")
+            check("stale head: API never catches up is refused naming both shas, nothing written",
+                  rc == 1 and old_tip in err and new_tip in err and "not reached GitHub" in err
+                  and not os.path.exists(sdir), (rc, err))
+            globals()["_pr_view"] = seq_view([new_tip])
+            sg("update-ref", "refs/heads/feat-x", old_tip)
+            clock[0] = 0.0
+            rc, out, err = run("prepare", "7")
+            check("stale head: a local branch behind GitHub is refused as behind",
+                  rc == 1 and "behind GitHub" in err and not os.path.exists(sdir), (rc, err))
+            sg("update-ref", "refs/heads/feat-x", new_tip)
+            # not fetched: GitHub's head is absent from the local object store
+            sleeps.clear()
+            time.sleep = sleeps.append
+            globals()["_pr_view"] = seq_view(["f" * 40])
+            rc, out, err = run("prepare", "7")
+            check("stale head: a GitHub head not in the local store says not fetched, no sleep",
+                  rc == 1 and "not fetched" in err and "diverged" not in err and not sleeps
+                  and not os.path.exists(sdir), (rc, err, sleeps))
+            # behind and diverged refuse at once: zero sleep calls
+            sg("update-ref", "refs/heads/feat-x", old_tip)
+            globals()["_pr_view"] = seq_view([new_tip])
+            rc, out, err = run("prepare", "7")
+            check("stale head: behind GitHub makes zero sleep calls", rc == 1 and not sleeps,
+                  (rc, err, sleeps))
+            sg("checkout", "-q", "-b", "side", old_tip)
+            sg("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty",
+               "-m", "side")
+            side_tip = sg("rev-parse", "HEAD")
+            sg("update-ref", "refs/heads/feat-x", side_tip)
+            sleeps.clear()
+            clock[0] = 0.0
+            time.sleep = lambda n: (sleeps.append(n), clock.__setitem__(0, clock[0] + n))
+            rc, out, err = run("prepare", "7")
+            check("stale head: diverged waits, then is refused with the force-push hint",
+                  rc == 1 and "diverged" in err and "force-pushed" in err and sleeps
+                  and not os.path.exists(sdir), (rc, err, sleeps))
+            # a force-push GitHub has not caught up with: the old head, then the new local tip
+            sleeps.clear()
+            clock[0] = 0.0
+            globals()["_pr_view"] = seq_view([new_tip, new_tip, side_tip])
+            rc, out, err = run("prepare", "7")
+            meta = json.load(open(os.path.join(sdir, "meta.json"))) if rc == 0 else {}
+            check("stale head: force-push lag waits and records the new head",
+                  rc == 0 and meta.get("head_sha") == side_tip and sleeps, (rc, err, sleeps))
+            shutil.rmtree(sdir, ignore_errors=True)
+            sg("checkout", "-q", "feat-x")
+            sg("update-ref", "refs/heads/feat-x", new_tip)
+            time.sleep = lambda n: clock.__setitem__(0, clock[0] + n)
+            # no local branch of that name: old behavior, the API head is taken as is
+            globals()["_pr_view"] = seq_view([old_tip], branch="no-such-branch")
+            rc, out, err = run("prepare", "7")
+            meta = json.load(open(os.path.join(sdir, "meta.json"))) if rc == 0 else {}
+            check("stale head: no local branch keeps today's behavior",
+                  rc == 0 and meta.get("head_sha") == old_tip, (rc, err))
+            # the head moving between the view and the diff is refused
+            shutil.rmtree(sdir, ignore_errors=True)
+            globals()["_pr_view"] = seq_view([old_tip, new_tip], branch="no-such-branch")
+            rc, out, err = run("prepare", "7")
+            check("stale head: a head that moves while preparing is refused, nothing written",
+                  rc == 1 and "changed from" in err and not os.path.exists(sdir), (rc, err))
+        finally:
+            globals()["_pr_view"] = real_view
+            time.sleep, time.monotonic = real_sleep, real_mono
+            for k in [k for k in os.environ if k.startswith("GIT_")]:
+                del os.environ[k]
+            os.environ.update(real_git_env)
+            os.chdir(repo)
 
     BINDIR = saved_bindir
     os.chdir(saved_cwd)
