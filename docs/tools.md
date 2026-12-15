@@ -681,10 +681,18 @@ judges the simulated result of an Edit, Write or MultiEdit on a configured store
 shared or not, and refuses outright any Bash command that writes one (redirect, `tee`, `sed -i`,
 `cp`/`mv`/`rm`, `dd of=`, found with `checkout_guard`'s parser), because a shell write cannot be
 simulated. A RESUME.md target with a config that does not load is refused, never waved through.
-The command is parsed before the config is loaded, so a broken config refuses only a command that
-writes a RESUME.md, never `cat`, `grep` or `git log` on one. Known limits: a program that writes on
-its own (`python3 script.py`), and a path built from `$VAR` or `"$HOME/..."` (not expanded), are
-not seen. Also not caught: `rsync`, `git checkout --`, `patch`, `sort -o`, `sponge`, `ed` and
+The hook also refuses a shell segment whose command is an interpreter (python, perl, ruby, node; inside
+`bash -c` and `eval` too) when its arguments, here-strings or heredoc bodies name a RESUME.md. There is
+no flag parsing: the text after the interpreter's name is judged, and an argument that is exactly a
+RESUME.md path is skipped, so `python3 script.py <R>` and `python3 -m json.tool <R>` pass. Accepted false
+positives: a heredoc or argument naming the file fed to a script (`tool.py note - <<EOF`), an interpreter
+that only reads it, and a python heredoc after an unrelated heredoc that names it. The refusal says to
+use Edit or Write, or Read, `cat` or `wc -m` to read it. The command is parsed before the config is
+loaded, so a broken config refuses only a command that writes a RESUME.md or whose interpreter segment
+mentions one, never `cat`, `grep` or `git log` on one. Known limits: a script file that writes on its
+own (`python3 script.py`), piped programs (`echo ... | python3`), `/usr/bin/env python3`, `uv run python`,
+names built from pieces, `Path.home()/'...'`, and a path built from `$VAR` or `"$HOME/..."` (not
+expanded), are not seen. Also not caught: `rsync`, `git checkout --`, `patch`, `sort -o`, `sponge`, `ed` and
 `find -delete`. The hook is a net for the common slip, not a wall.
 
 ## State home: where the runtime state lives
