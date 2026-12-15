@@ -117,6 +117,7 @@ your own words reach a session. The skills run in any Claude Code session; the s
 | `/find-session` | you, or the session when you ask where something was discussed | Finds which session discussed something: live tmux sessions first, then transcripts on disk. |
 | `/deeper` | you | Read-only: confirms a subject's job with you, then writes the prompt for a deeper (not bigger) version of it. |
 | `/walkthrough` | you | Walks any list (a file, a report, a ledger, a PR's findings) one item at a time as ONE numbered checklist, re-rendered in full with closed items struck through; hands a row to its own child session when it needs work, not a decision. Reads your own sources and rules from `<skills.local_dir>/walkthrough.md`. |
+| `/detached` | you | Lists the tmux sessions with no client attached, with a `tmux attach -t <name>` line each; `session_peers.py --detached --names` is the form for scripts. |
 | `/review` | you, or the session under the workflow pack | Runs a fresh-context reviewer on a PR and posts its verdict as the PR comment `wt merge` reads. |
 | `handoff_session` | the session, when you ask for a child session | Starts a new, named session in tmux and records which session launched it. `--prompt` starts it working; `--spec` parks the task until you type in the new pane. |
 | `session_peers` | the session | Lists the live sessions, working or idle. `--tree` shows who launched whom; `--peek` shows one session's screen. |
@@ -160,7 +161,7 @@ answer means no). `--claude` names the agent (a plain `sh install.sh` means the 
 `.bak-session-notes` copy (the standing-rules step keeps timestamped `.bak-session-notes-YYYYmmdd-HHMMSS` copies instead, and prunes them to three). A second run adds nothing twice. Outside
 a terminal it makes the links and prints the edits for you to paste.
 
-1. **Skills.** Links every skill in `skills/` (`/reflect`, `/refresh`, `/rnr`, `/find-session`, `/review` and the rest) into `~/.claude/skills`.
+1. **Skills.** Links every skill in `skills/` (`/reflect`, `/refresh`, `/rnr`, `/find-session`, `/review`, `/detached` and the rest) into `~/.claude/skills`.
 2. **Commands** (only with `--bin-dir`). Links every command (`handoff_session`, `session_peers`, `bcast`, `wt`, `session_bus`, `bus_nudge` and the rest) into that directory. It never overwrites a real file.
 3. **Hooks and settings.** Adds hooks to `~/.claude/settings.json` and two `env` entries: `SESSION_NOTES` (the skills use it to find the tools) and `CLAUDE_CODE_SUBAGENT_EFFORT=medium`, unless the effort already has a value. Four of the hooks only record or deliver: the session registry (which session launched which, working or idle), bus mail and parked specs, the live-context load, and `merge_consent`, which records your "yes" to one merge. Two **refuse actions**, and a third thing audits `wt merge`:
    - `checkout_guard` blocks edits to tracked files in a repo's main checkout while it is on the default branch, any raw `gh pr merge`, and destructive `git` (`checkout -f`, `restore`, `reset --hard`, `clean -fd`) on a dirty tree. It also refuses the agent's edits to the session-notes config and to the merge-consent grant store, and running `hooks/merge_consent.py`. Under `[checkout_guard]` in `~/.config/session-notes/config.toml`, `exempt_repos` lifts the first three for a repo, and `exempt_paths` lifts only the edit refusal, for files matching its globs. Neither lifts those protections, so you have to type the `exempt_repos` line yourself.
@@ -190,7 +191,7 @@ PRs gets a long-lived `feat/<name>` branch (`wt feature`, `wt new --base`, `wt f
 ## Works with Codex
 
 The memory loop also runs in OpenAI Codex, in the CLI and the desktop app.
-`sh install.sh --codex` links `$refresh`, `$reflect`, `$rnr`, `$review`, `$deeper` and `$walkthrough` into
+`sh install.sh --codex` links `$refresh`, `$reflect`, `$rnr`, `$review`, `$deeper`, `$walkthrough` and `$detached` into
 `~/.codex/skills`, registers the hooks listed below and asks you to trust them once in `/hooks`.
 Codex keeps its own store under `~/.codex/session-notes`, separate from Claude's, unless you
 turn on the shared store (below), and the tools refuse a Codex path under `~/.claude`. The
@@ -199,7 +200,7 @@ too: under `codex --no-daemon` bus mail arrives on the next prompt like it does 
 otherwise `bus_nudge` asks the idle pane to pull its inbox.
 
 No Claude Code on the machine? `sh install.sh --codex --bin-dir ~/.local/bin` is the whole install:
-the six Codex skills, the commands (`wt`, `handoff_session`, `session_peers`, `bcast`, `session_bus`,
+the seven Codex skills, the commands (`wt`, `handoff_session`, `session_peers`, `bcast`, `session_bus`,
 `bus_nudge`, ...) linked into `--bin-dir` (put it on your `PATH`), the hooks and the standing rules.
 It asks `[y/N]` before each edit, as above, and never creates `~/.claude`. Beyond the skills and commands:
 
