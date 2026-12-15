@@ -54,14 +54,16 @@ def main():
                              capture_output=True, text=True)
         after = (git(sentinel, "rev-parse", "HEAD"), git(sentinel, "config", "--get", "core.bare"),
                  git(sentinel, "ls-files"))
+    # `make test` runs the suite only through here, so its PASS/FAIL lines are this run's output.
+    sys.stdout.write(run.stdout)
+    sys.stdout.write(run.stderr)
     if before != after:
         print("FAIL self-tests run from a git hook changed the repo they were run in:")
         print("  before (HEAD, core.bare, files): %r" % (before,))
         print("  after:                           %r" % (after,))
         return 1
     if run.returncode != 0:
-        print("FAIL the self-test suite itself failed with GIT_DIR set:")
-        print("\n".join(run.stdout.splitlines()[-15:]))
+        print("FAIL the self-test suite itself failed with GIT_DIR set (its FAIL lines are above)")
         return 1
     print("PASS self-tests leave the hook's repo untouched (GIT_DIR set)")
     return 0

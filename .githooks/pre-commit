@@ -4,4 +4,12 @@
 ROOT=$(git rev-parse --show-toplevel)
 python3 "$ROOT/tests/leak_scan.py" --staged || exit 1
 python3 "$ROOT/tests/leak_scan.py" || exit 1
-make -s -C "$ROOT" test >/dev/null 2>&1 || { echo "pre-commit: make test failed; run it to see why"; exit 1; }
+LOG=$(mktemp)
+trap 'command rm -f "$LOG"' EXIT
+if ! make -s -C "$ROOT" test >"$LOG" 2>&1; then
+  echo "pre-commit: make test failed:"
+  # each FAIL line and its indented detail, so the cause shows without a second run
+  awk '/^FAIL/ {p = 1; print; next} p && /^    / {print; next} {p = 0}' "$LOG" | head -80
+  grep -q '^FAIL' "$LOG" || tail -20 "$LOG"
+  exit 1
+fi
