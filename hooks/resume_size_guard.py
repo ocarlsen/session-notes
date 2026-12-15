@@ -33,9 +33,13 @@ argument that is exactly a known RESUME.md path is skipped, so `python3 script.p
 `python3 -m json.tool <R>` pass. Accepted false positives: a heredoc or argument naming <R> fed to a
 script (`tool.py note - <<EOF`) from a store-related context, an interpreter that only reads it
 (`python3 -c "print(len(open('<R>').read()))"`), and a python heredoc after an unrelated heredoc
-that names <R>. Accepted miss: `python3 -c "open(sys.argv[1],'w')" <R>`.
+that names <R>, and a stray unterminated `<<word` earlier in the command (`echo $((1<<n))`,
+`git commit -m 'fix 1 <<n bug'`), which makes everything after it count as a heredoc body, so a
+later `cat <R>` in a command that also has an interpreter heredoc is refused. Accepted miss: `python3 -c "open(sys.argv[1],'w')" <R>`.
 Known limits, as with checkout_guard: a program that writes on its own (`python3 script.py`), piped
-programs (`echo ... | python3`), `/usr/bin/env python3`, `uv run python`, `$(...)` inside double
+programs (`echo ... | python3`), `bash -c 'python3 -' <<EOF ... EOF` (the heredoc feeds the
+enclosing shell's stdin and python reads it through that), `/usr/bin/env python3` (bare `env
+python3` IS caught), `uv run python`, `$(...)` inside double
 quotes, names built from pieces, home-relative literals (`Path.home()/'...RESUME.md'`), a quoted
 `<<WORD` colliding with the real terminator, and a path (`$VAR` or `"$HOME/..."`) not expanded are
 not seen. Also not caught, because
@@ -165,15 +169,25 @@ def _heredoc_bodies(cmd):
     return bodies
 
 
-def interpreter_segments(cmd, cwd, depth=0, outer=()):
+_RECURSION_BUDGET = 60  # total nested parses interpreter_segments may spend on one command
+
+
+def interpreter_segments(cmd, cwd, depth=0, outer=(), budget=None):
     """[(argv after the interpreter name, extra texts, cwd)] for every shell segment whose command
     is an interpreter, also inside bash -c / eval. Extra texts are the segment's here-strings and,
     when it has any `<<`, every heredoc body of cmd and of the commands enclosing it (no operator/
     body alignment: strip_heredocs removes a body that sits inside a quoted `bash -c` script
     before that script is read, so the outer bodies are handed down)."""
     import checkout_guard as cg
+    if budget is None:
+        budget = [_RECURSION_BUDGET]
+    if budget[0] <= 0:
+        # Work budget spent (repeated unterminated heredocs make the bodies overlap): fail safe,
+        # judge the unparsed text as an interpreter program so a write hidden here is still seen.
+        return [([cmd], [], cwd)]
+    budget[0] -= 1
     out = []
-    bodies = _heredoc_bodies(cmd) + list(outer)
+    bodies = list(dict.fromkeys(_heredoc_bodies(cmd) + list(outer)))  # dedupe by text, keep order
     ins = []
     segs = cg.split_segments(cg.strip_heredocs(cmd), stdin=ins)
     for (seg, _writes, _sub), sin in zip(segs, ins):
@@ -195,11 +209,11 @@ def interpreter_segments(cmd, cwd, depth=0, outer=()):
         elif name in cg.SHELLS and depth < 3:
             script = cg._script_of(argv)
             if script:
-                out += interpreter_segments(script, cwd, depth + 1, bodies)
+                out += interpreter_segments(script, cwd, depth + 1, bodies, budget)
             for b in extra:
-                out += interpreter_segments(b, cwd, depth + 1, bodies)
+                out += interpreter_segments(b, cwd, depth + 1, bodies, budget)
         elif name == "eval" and depth < 3 and len(argv) > 1:
-            out += interpreter_segments(" ".join(argv[1:]), cwd, depth + 1, bodies)
+            out += interpreter_segments(" ".join(argv[1:]), cwd, depth + 1, bodies, budget)
     return out
 
 
@@ -542,6 +556,27 @@ def selftest():
         for name, cmd, cwd_ in passes:
             rc, err = bash(cmd, cwd=cwd_)
             check("interpreter anti-population passes: %s" % name, rc == 0 and err == "", (rc, err))
+        # #304 follow-up: repeated unterminated heredocs must parse fast and still fail safe
+        import time
+        many = "bash <<X\n" * 12
+        for name, term in (("unterminated", ""), ("trailing-space terminator", "X \n")):
+            hidden = many + "python3 - <<P\nopen('%s','w')\nP\n" % R + term
+            t0 = time.monotonic()
+            rc, err = bash(hidden)
+            dt = time.monotonic() - t0
+            check("12 nested unterminated heredocs then a python write: refused (%s)" % name,
+                  rc == 2 and "inline interpreter program" in err, (rc, err))
+            check("12 nested unterminated heredocs parse in under 2 s (%s)" % name, dt < 2.0, dt)
+        t0 = time.monotonic()
+        rc, err = bash(many + "echo hi")
+        check("12 nested unterminated heredocs with no RESUME.md mention pass fast",
+              rc == 0 and err == "" and time.monotonic() - t0 < 2.0, (rc, err))
+        # widened no-alignment false positive (accepted, pinned): a stray << swallows a later cat
+        rc, err = bash("echo $((1<<n)); python3 - <<EOF\nprint(1)\nEOF\ncat %s" % R)
+        check("pinned accepted false positive: stray << then python heredoc then cat R", rc == 2, (rc, err))
+        # known limit, pinned: python reads the heredoc through the enclosing shell's stdin
+        rc, err = bash("bash -c 'python3 -' <<EOF\n%s\nEOF" % py_w)
+        check("known limit: bash -c 'python3 -' fed by a heredoc is not seen", rc == 0 and err == "", (rc, err))
         rc, err = bash('python3 bin/live.py note "see RESUME.md"', bad)
         check("broken config: an interpreter segment mentioning RESUME.md is refused loudly",
               rc == 2 and "missing.toml" in err, (rc, err))
