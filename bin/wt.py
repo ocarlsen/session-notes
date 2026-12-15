@@ -81,6 +81,9 @@ CHANGES = "CHANGES"
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 _VERDICT_RE = re.compile(r"^%s(%s|%s) ([0-9a-f]{40})$" % (
     re.escape(VERDICT_PREFIX), APPROVE, CHANGES))
+# A nit-sweep marker comment (review.py nits mark). Never a verdict: the gate ignores it.
+NITS_MARKER_PREFIX = "Review nits: swept in #"
+NITS_SWEEP_LINE = "Review nits: not carried (sweep PR)"
 HOOK_MARKER = "# session-notes pre-commit shim"
 EXCLUDE_LINE = "/.worktrees/"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -105,6 +108,17 @@ def parse_verdict(body):
     first = body.split("\n", 1)[0].rstrip("\r")
     m = _VERDICT_RE.match(first)
     return (m.group(1), m.group(2)) if m else None
+
+
+def parse_nits_marker(body):
+    """("swept", sweepPR) or ("sweep", None) if the comment's FIRST line is a nit marker, else None."""
+    if not isinstance(body, str) or not body:
+        return None
+    first = body.split("\n", 1)[0].rstrip("\r")
+    if first == NITS_SWEEP_LINE:
+        return "sweep", None
+    m = re.match(r"^%s(\d+)$" % re.escape(NITS_MARKER_PREFIX), first)
+    return ("swept", int(m.group(1))) if m else None
 
 
 def verdict_line(verdict, sha):

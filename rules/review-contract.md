@@ -41,8 +41,9 @@ them.
 - CHANGES goes back to the builder with the quoted findings. At most 2 fix rounds.
 - If a round finds defects in the previous round's fix, stop and report to the user instead of
   starting a third round: the scope is growing, not converging.
-- Small non-blocking nits on the session's own change get a follow-up PR in the same session,
-  not a note in a ledger.
+- Non-blocking nits stay in the verdict comment, under `## Non-blocking`. They get an issue or a
+  follow-up PR only when the user asks. A nit sweep (`review.py nits list`, one PR titled `Nit
+  sweep`, then `review.py nits mark`) fixes or drops them in a batch; see the review skill.
 
 ## The final feature PR
 A feature branch `feat/<name>` collects PRs that were each reviewed and approved. The final PR

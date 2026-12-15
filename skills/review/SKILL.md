@@ -92,3 +92,24 @@ yes is on you. End your reply with a final sentence that is the ask, naming exac
 `merge #N in owner/repo?` (always name the repo), then wait: the user
 answers yes (or types `merge #N in owner/repo`) and only then do you run `wt merge`. Never run it on the
 strength of the APPROVE alone, and never post or edit the grant yourself (the file is protected).
+
+## Sweeping nits
+
+Non-blocking findings stay in the verdict comment under `## Non-blocking` (numbered N1, N2, ...). A
+nit sweep fixes or drops them in one batch, when the user asks for one:
+
+1. `python3 $SESSION_NOTES/bin/review.py nits list` writes a markdown file (it prints the path and a
+   count line): one section per merged PR whose newest own APPROVE has no nit marker after it, the
+   nits verbatim, a stale hint per touched file, and the unticked lines of the open `Leftover review
+   nits` issue. `--since YYYY-MM-DD` reads older verdicts (default: the rule-change date).
+2. `/walkthrough <file>`. Its Step 1b checks that each quoted line still exists; a nit whose code is
+   gone is dropped with the reason.
+3. One worktree and one PR titled `Nit sweep`. Its body lists every nit verbatim with its
+   disposition (`fixed` or `dropped <reason>`): the body is the reviewer's spec.
+4. The normal review (Steps 1 to 6). Blocking findings on the sweep PR get the usual 2 fix rounds.
+5. After the user's yes and `wt merge`, write the dispositions file (one line per nit: `<PR> N<k>
+   fixed` or `<PR> N<k> dropped <reason>`; `<PR> all fixed|dropped <reason>` for a verdict with no
+   numbered nits) and run `review.py nits mark <sweepPR> --dispositions FILE` (`--dry-run` first
+   shows the comments). It refuses unless the sweep PR is merged and every nit of every listed PR
+   is disposed, then posts one marker comment per source PR and one on the sweep PR. The merge gate
+   ignores these comments.

@@ -267,9 +267,9 @@ PR" gets a big model writing code by hand):
 So the handoff PROMPT must say so, and let the session use its judgment on genuinely small edits
 rather than delegating a one-liner. It must also carry:
 
-- the fix-your-own-nits sentence: small non-blocking review findings on the child's own change get
-  a follow-up PR in that session, not a ledger annotation, and a round that finds defects in the
-  previous round's fix stops there;
+- the nits sentence: non-blocking review findings stay in the verdict comment for a later nit sweep
+  unless the user asks for a follow-up, and a round that finds defects in the previous round's fix
+  stops there;
 - the tests-are-read-only sentence, which the session passes on verbatim in its builder
   sub-agent's prompt: "Existing tests, fixtures, canaries and guard files (e.g. leak-term lists)
   are read-only for the builder. If one blocks you, report it to the orchestrator; never change it

@@ -35,6 +35,21 @@ here, never restated.
         `VERDICT: CHANGES`, or when that line disagrees with <V>. A CHANGES that brings the
         account's CHANGES verdicts past the fix-round limit prints a stop-and-report line.
         --dry-run prints the comment and posts nothing.
+    review.py nits list [--since YYYY-MM-DD] [--out FILE]
+        The nit sweep's first step. Reads, in one comments call and one merged-PR call, the
+        verdict comments by the configured account since --since (default NITS_SINCE) and writes
+        a markdown file (default under the state dir; the path is printed): one section per merged
+        PR whose newest own APPROVE has no own `Review nits:` marker comment after it, with the
+        verdict URL, its `## Non-blocking` section verbatim (no heading: the whole APPROVE body;
+        `none`: skipped and counted), a stale hint per touched file (gone on origin/main, or
+        changed since the merge commit), and the unticked lines of the open `Leftover review
+        nits` issue. Last line: `N unswept PRs, M nits, K tracking lines`.
+    review.py nits mark <sweepPR> --dispositions FILE [--since YYYY-MM-DD] [--dry-run]
+        After the sweep PR merged (refuses otherwise): FILE has one line per nit, `<PR> N<k>
+        fixed` or `<PR> N<k> dropped <reason>` (`<PR> all fixed|dropped <reason>` for a verdict
+        with no numbered nits). Refuses the whole file on a malformed line, an unknown PR or
+        undisposed nit; else posts one marker comment per source PR and `not carried (sweep PR)`
+        on the sweep PR. The merge gate ignores markers. --dry-run prints them instead.
     review.py --selftest
 
 TIERS. The tier is computed from the PR's FILE LIST (`gh pr view --json files`), never from
@@ -113,6 +128,10 @@ VERDICT: APPROVE
 VERDICT: CHANGES
 
 APPROVE means nothing blocks the merge. CHANGES means at least one blocking finding.
+
+List every non-blocking finding under the exact heading `## Non-blocking`, numbered N1, N2, ...
+(each still quotes its code like any finding). Write `none` under that heading when there are
+none. On a fix round, repeat any nit from the earlier verdict that is still open, with its number.
 """
 
 
@@ -839,6 +858,342 @@ def cmd_post(args, cfg):
     return 0
 
 
+# ------------------------------------------------------------------ nits
+# Non-blocking findings stay in the verdict comment under `## Non-blocking`. `nits list` finds the
+# merged PRs whose newest own APPROVE has no own marker comment after it; `nits mark` posts those
+# markers once a sweep PR has merged. No state file: the PR comments are the record.
+NITS_SINCE = "2026-12-15"            # the rule-change date: older verdicts are not parsed, by design
+TRACKING_TITLE = "Leftover review nits"
+_NB_HEADING = re.compile(r"^## Non-blocking[ \t]*$", re.M)
+_NIT_ID = re.compile(r"^[ \t]*(?:[-*][ \t]+)?\**(N\d+)\b", re.M)
+_UNTICKED = re.compile(r"^[ \t]*[-*] \[ \] .*$", re.M)
+_DISPOSITION = re.compile(r"^#?(\d+) (N\d+|all) (fixed|dropped)(?: (.+))?$")
+
+
+def nit_section(body):
+    """The text under `## Non-blocking` (to the next `## ` heading), or None without the heading."""
+    m = _NB_HEADING.search(body or "")
+    if not m:
+        return None
+    rest = body[m.end():]
+    nxt = re.search(r"^## ", rest, re.M)
+    return (rest[:nxt.start()] if nxt else rest).strip()
+
+
+def nit_ids(section):
+    seen = []
+    for i in _NIT_ID.findall(section or ""):
+        if i not in seen:
+            seen.append(i)
+    return seen
+
+
+def _is_none(section):
+    return re.sub(r"[^a-z]", "", (section or "").lower()) == "none"
+
+
+def _ckey(c):
+    return (c.get("created_at") or "", c.get("id") or 0)
+
+
+def _issue_num(c):
+    m = re.search(r"/issues/(\d+)$", c.get("issue_url") or "")
+    return int(m.group(1)) if m else None
+
+
+def find_unswept(comments, login, merged, since):
+    """(items, none_count, notes) for the merged PRs whose newest own APPROVE verdict has no own
+    nit marker after it. Only comments by `login` count (anyone can comment on a public repo); a
+    PR with an edited own verdict is skipped with a note (the gate's trust rule). A PR carrying
+    the sweep marker is never listed. none_count is PRs whose Non-blocking section is `none`."""
+    by = {}
+    for c in comments:
+        if ((c.get("user") or {}).get("login") or "").lower() != login.lower():
+            continue
+        n = _issue_num(c)
+        if n is not None:
+            by.setdefault(n, []).append(c)
+    items, none_count, notes = [], 0, []
+    for pr in sorted(merged, key=lambda p: p.get("number") or 0):
+        num = pr.get("number")
+        verdict, swept, sweep_pr, edited = None, [], False, None
+        for c in sorted(by.get(num, []), key=_ckey):
+            v = wt.parse_verdict(c.get("body"))
+            if v:
+                if wt.comment_edited(c):
+                    edited = c.get("id") or "?"
+                elif v[0] == wt.APPROVE and (c.get("created_at") or "")[:10] >= since:
+                    verdict = c
+                continue
+            mk = wt.parse_nits_marker(c.get("body"))
+            if mk and mk[0] == "sweep":
+                sweep_pr = True
+            elif mk:
+                swept.append(c)
+        if edited is not None:
+            notes.append("PR #%s skipped: verdict comment %s was edited after it was posted" % (num, edited))
+            continue
+        if verdict is None or sweep_pr or any(_ckey(m) > _ckey(verdict) for m in swept):
+            continue
+        section = nit_section(verdict.get("body"))
+        if section is not None and _is_none(section):
+            none_count += 1
+            continue
+        ids = nit_ids(section) if section is not None else []
+        oid = (pr.get("mergeCommit") or {}).get("oid") if isinstance(pr.get("mergeCommit"), dict) else None
+        items.append({"number": num, "title": pr.get("title") or "", "url": verdict.get("html_url") or "",
+                      "section": section, "ids": ids, "merge": oid,
+                      "files": [f.get("path") for f in (pr.get("files") or [])
+                                if isinstance(f, dict) and f.get("path")],
+                      "body": verdict.get("body") or ""})
+    return items, none_count, notes
+
+
+def stale_hints(item, git):
+    """[(path, hint)] for the files the PR touched. `git(*args)` is `_git` bound to the checkout.
+    Unchanged files are left out."""
+    rc, _ = git("rev-parse", "--verify", "-q", "origin/main")
+    if rc != 0:
+        return [("(all)", "origin/main is not available here: check each quoted line yourself")]
+    out = []
+    for path in item["files"]:
+        rc, _ = git("cat-file", "-e", "origin/main:%s" % path)
+        if rc != 0:
+            out.append((path, 'gone on origin/main: pre-marked "dropped, stale"'))
+            continue
+        if not item["merge"]:
+            out.append((path, "merge commit unknown: check"))
+            continue
+        rc, log = git("log", "--format=%h", "%s..origin/main" % item["merge"], "--", path)
+        if rc != 0:
+            out.append((path, "merge commit not in this checkout: check"))
+        elif log.strip():
+            out.append((path, "changed since merge: check"))
+    return out
+
+
+def tracking_lines(issues, login):
+    """[(issue number, [unticked lines])] for the open tracking issue(s) by `login`."""
+    out = []
+    for i in issues if isinstance(issues, list) else []:
+        if not isinstance(i, dict) or i.get("pull_request"):
+            continue
+        if ((i.get("user") or {}).get("login") or "").lower() != login.lower():
+            continue
+        if not (i.get("title") or "").startswith(TRACKING_TITLE):
+            continue
+        out.append((i.get("number"), _UNTICKED.findall(i.get("body") or "")))
+    return out
+
+
+def render_nits(orp, since, items, none_count, tracking, hints, notes):
+    """(markdown, nit count, tracking line count)."""
+    lines = ["# Nit sweep list: %s, verdicts since %s" % (orp, since), ""]
+    nits = 0
+    for it in items:
+        lines.append("## PR #%s: %s" % (it["number"], it["title"]))
+        lines.append("")
+        lines.append("Verdict comment: %s" % it["url"])
+        lines.append("")
+        if it["section"] is not None:
+            nits += max(1, len(it["ids"]))
+            lines.append("Nits %s (dispose with `%s N<k> fixed|dropped <reason>`):" % (
+                ", ".join(it["ids"]) or "(unnumbered)", it["number"]))
+            lines += ["", it["section"], ""]
+        else:
+            nits += 1
+            lines.append("No `## Non-blocking` heading: the whole APPROVE body, as posted (dispose "
+                         "with `%s all fixed|dropped <reason>`):" % it["number"])
+            lines += ["", it["body"].strip(), ""]
+        h = hints.get(it["number"]) or []
+        if h:
+            lines.append("Files touched by this PR:")
+            lines += ["- `%s`: %s" % (p, t) for p, t in h]
+            lines.append("")
+    if none_count:
+        lines += ["%d unswept PR(s) skipped: their Non-blocking section is `none`." % none_count, ""]
+    tl = 0
+    for num, ls in tracking:
+        lines.append("## Tracking issue #%s: unticked lines" % num)
+        lines.append("")
+        lines += ls or ["(none)"]
+        lines.append("")
+        tl += len(ls)
+    for n in notes:
+        lines.append("Note: %s" % n)
+    return "\n".join(lines).rstrip() + "\n", nits, tl
+
+
+def _nits_gather(gh, main, since):
+    """(orp, login, items, none_count, notes, merged) from one comments call and one PR call."""
+    try:
+        orp = gh.run(["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"], main).strip()
+        login = gh.run(["api", "user", "--jq", ".login"], main).strip()
+        comments = gh.json(["api", "--paginate", "repos/%s/issues/comments?since=%sT00:00:00Z&per_page=100"
+                            % (orp, since)], main)
+        merged = gh.json(["pr", "list", "-R", orp, "--state", "merged", "--limit", "500", "--json",
+                          "number,title,mergedAt,mergeCommit,files"], main)
+    except wt.GhError as exc:
+        raise wt.Die(1, "gh failed: %s" % exc)
+    if not orp or not login:
+        raise wt.Die(1, "could not read the repo name or the GitHub login from gh")
+    items, none_count, notes = find_unswept(comments if isinstance(comments, list) else [], login,
+                                            merged if isinstance(merged, list) else [], since)
+    return orp, login, items, none_count, notes
+
+
+def _check_since(since):
+    since = since or NITS_SINCE
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", since):
+        raise wt.Die(1, "--since must be YYYY-MM-DD, got %r" % since)
+    return since
+
+
+def cmd_nits_list(args, cfg, gh=None, git=None):
+    main, _ = wt.repo_main()
+    gh = gh or wt.Gh(cfg)
+    git = git or (lambda *a: _git(main, *a))
+    since = _check_since(args.since)
+    orp, login, items, none_count, notes = _nits_gather(gh, main, since)
+    try:
+        issues = gh.json(["api", "--paginate", "repos/%s/issues?state=open&creator=%s&per_page=100"
+                          % (orp, login)], main)
+    except wt.GhError as exc:
+        raise wt.Die(1, "gh failed: %s" % exc)
+    tracking = tracking_lines(issues, login)
+    hints = {it["number"]: stale_hints(it, git) for it in items}
+    text, nits, tl = render_nits(orp, since, items, none_count, tracking, hints, notes)
+    out = args.out or notes_config.state_path("nits", "%s-%s.md" % (orp.replace("/", "-"), since), cfg=cfg)
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+        with open(out, "w", encoding="utf-8") as fh:
+            fh.write(text)
+    except OSError as exc:
+        raise wt.Die(1, "cannot write %s: %s" % (out, exc))
+    for n in notes:
+        print("note: %s" % n, file=sys.stderr)
+    print("wrote %s" % out)
+    print("%d unswept PRs, %d nits, %d tracking lines" % (len(items), nits, tl))
+    return 0
+
+
+def parse_dispositions(text):
+    """{pr: {"all": (status, reason) or None, "nits": {id: (status, reason)}}}. Refuses (Die) the
+    whole file on any malformed line or a conflicting repeat."""
+    out = {}
+    for n, raw in enumerate(text.splitlines(), 1):
+        if not raw.strip():
+            continue
+        m = _DISPOSITION.match(raw.strip())
+        if not m:
+            raise wt.Die(1, "dispositions line %d is malformed: %r (want `<PR> N<k> fixed` or "
+                            "`<PR> N<k> dropped <reason>`, or `all` for N<k>)" % (n, raw))
+        pr, which, status, reason = int(m.group(1)), m.group(2), m.group(3), m.group(4)
+        if (status == "dropped") != bool(reason):
+            raise wt.Die(1, "dispositions line %d: `dropped` needs a reason and `fixed` takes none: %r"
+                            % (n, raw))
+        e = out.setdefault(pr, {"all": None, "nits": {}})
+        if which == "all":
+            if e["all"] or e["nits"]:
+                raise wt.Die(1, "dispositions line %d: PR %s is listed twice or mixes `all` with "
+                                "numbered nits" % (n, pr))
+            e["all"] = (status, reason)
+        else:
+            if e["all"] or which in e["nits"]:
+                raise wt.Die(1, "dispositions line %d: PR %s %s is listed twice or mixes `all` with "
+                                "numbered nits" % (n, pr, which))
+            e["nits"][which] = (status, reason)
+    if not out:
+        raise wt.Die(1, "the dispositions file has no lines")
+    return out
+
+
+def plan_marks(disp, items, sweep):
+    """{pr: marker comment body}. Refuses unless every PR is in the unswept list and every one of
+    its nits is disposed (a sweep disposes of a whole verdict)."""
+    by = {it["number"]: it for it in items}
+    plan = {}
+    for pr, e in sorted(disp.items()):
+        if pr == sweep:
+            raise wt.Die(1, "PR %s is the sweep PR itself; it is marked `not carried` automatically" % pr)
+        it = by.get(pr)
+        if it is None:
+            raise wt.Die(1, "PR %s is not in the unswept list (already swept, nothing to sweep, or "
+                            "not merged): run `nits list`" % pr)
+        ids = it["ids"]
+        if e["all"]:
+            per = {i: e["all"] for i in ids} if ids else {"all": e["all"]}
+        else:
+            bad = [i for i in e["nits"] if i not in ids]
+            if bad or not ids:
+                raise wt.Die(1, "PR %s has no nit %s (its nits: %s)" % (
+                    pr, " ".join(bad) or "N<k>", " ".join(ids) or "none numbered, use `all`"))
+            miss = [i for i in ids if i not in e["nits"]]
+            if miss:
+                raise wt.Die(1, "PR %s: nits not all disposed, missing %s" % (pr, " ".join(miss)))
+            per = e["nits"]
+        fixed = [i for i, (s, _) in per.items() if s == "fixed"]
+        parts = (["fixed %s" % " ".join(fixed)] if fixed else []) + [
+            "dropped %s (%s)" % (i, r) for i, (s, r) in per.items() if s == "dropped"]
+        plan[pr] = "%s%d\n%s\n" % (wt.NITS_MARKER_PREFIX, sweep, "; ".join(parts))
+    return plan
+
+
+def _post_comment(gh, main, orp, num, body):
+    fd, tmp = tempfile.mkstemp(prefix="nits-", suffix=".md")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(body)
+        gh.run(["pr", "comment", str(num), "-R", orp, "--body-file", tmp], main)
+    except wt.GhError as exc:
+        raise wt.Die(1, "gh pr comment failed on #%s: %s" % (num, exc))
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def cmd_nits_mark(args, cfg, gh=None):
+    main, _ = wt.repo_main()
+    gh = gh or wt.Gh(cfg)
+    sweep = args.sweep_pr
+    try:
+        with open(args.dispositions, encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError as exc:
+        raise wt.Die(1, "cannot read --dispositions %s: %s" % (args.dispositions, exc))
+    disp = parse_dispositions(text)
+    try:
+        orp = gh.run(["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"], main).strip()
+        view = gh.json(["pr", "view", str(sweep), "-R", orp, "--json", "number,state"], main)
+    except wt.GhError as exc:
+        raise wt.Die(1, "gh pr view failed: %s" % exc)
+    if not isinstance(view, dict) or view.get("state") != "MERGED":
+        raise wt.Die(1, "sweep PR #%s is not merged (state %s); merge it, then run `nits mark`"
+                        % (sweep, view.get("state") if isinstance(view, dict) else "unknown"))
+    _, _, items, _, _ = _nits_gather(gh, main, _check_since(args.since))
+    plan = plan_marks(disp, items, sweep)
+    plan[sweep] = wt.NITS_SWEEP_LINE + "\n"
+    for num, body in plan.items():
+        if args.dry_run:
+            print("dry run, would comment on %s#%s:" % (orp, num))
+            print(body, end="")
+        else:
+            _post_comment(gh, main, orp, num, body)
+            print("marked %s#%s" % (orp, num))
+    return 0
+
+
+def cmd_nits(args, cfg):
+    if args.nits_cmd == "list":
+        return cmd_nits_list(args, cfg)
+    if args.nits_cmd == "mark":
+        return cmd_nits_mark(args, cfg)
+    print("usage: review.py nits list|mark", file=sys.stderr)
+    return 1
+
+
 # ------------------------------------------------------------------ cli
 def build_parser():
     ap = argparse.ArgumentParser(prog="review.py", description=__doc__.split("\n")[0])
@@ -852,10 +1207,20 @@ def build_parser():
     q.add_argument("verdict", choices=(wt.APPROVE, wt.CHANGES))
     q.add_argument("--body-file", required=True)
     q.add_argument("--dry-run", action="store_true")
+    n = sub.add_parser("nits", help="list and mark non-blocking review nits (the nit sweep)")
+    ns = n.add_subparsers(dest="nits_cmd")
+    nl = ns.add_parser("list", help="write a markdown list of the unswept nits")
+    nl.add_argument("--since", metavar="YYYY-MM-DD", help="oldest verdict to read (default %s)" % NITS_SINCE)
+    nl.add_argument("--out", metavar="FILE")
+    nm = ns.add_parser("mark", help="post the nit markers once the sweep PR has merged")
+    nm.add_argument("sweep_pr", type=int)
+    nm.add_argument("--dispositions", required=True, metavar="FILE")
+    nm.add_argument("--since", metavar="YYYY-MM-DD", help="as for list (default %s)" % NITS_SINCE)
+    nm.add_argument("--dry-run", action="store_true")
     return ap
 
 
-COMMANDS = {"prepare": cmd_prepare, "post": cmd_post}
+COMMANDS = {"prepare": cmd_prepare, "post": cmd_post, "nits": cmd_nits}
 
 
 def main(argv=None):
@@ -2123,6 +2488,155 @@ def selftest():
                 del os.environ[k]
             os.environ.update(real_git_env)
             os.chdir(repo)
+
+        # ---- nits (every gh and git call is faked)
+        class FakeGh:
+            def __init__(self, comments, merged, issues=(), sweep_state="MERGED"):
+                self.comments, self.merged, self.issues = comments, merged, list(issues)
+                self.sweep_state, self.posted = sweep_state, []
+
+            def run(self, args, cwd):
+                if args[:2] == ["repo", "view"]:
+                    return "example/proj\n"
+                if args[:2] == ["api", "user"]:
+                    return "reviewer-bot\n"
+                if args[:2] == ["pr", "comment"]:
+                    self.posted.append((int(args[2]), open(args[args.index("--body-file") + 1]).read()))
+                    return ""
+                raise wt.GhError("fake gh: unhandled %s" % (args,))
+
+            def json(self, args, cwd):
+                if args[:2] == ["api", "--paginate"] and "/issues/comments" in args[2]:
+                    return self.comments
+                if args[:2] == ["api", "--paginate"] and "/issues?" in args[2]:
+                    return self.issues
+                if args[:2] == ["pr", "list"]:
+                    return self.merged
+                if args[:2] == ["pr", "view"]:
+                    return {"number": int(args[2]), "state": self.sweep_state}
+                raise wt.GhError("fake gh: unhandled %s" % (args,))
+
+        def nc(cid, pr, login, body, day="2026-12-16"):
+            ts = "%sT%02d:00:00Z" % (day, cid % 24)
+            return {"id": cid, "created_at": ts, "updated_at": ts, "user": {"login": login},
+                    "issue_url": "https://api.github.com/repos/example/proj/issues/%d" % pr,
+                    "html_url": "https://github.com/example/proj/pull/%d#issuecomment-%d" % (pr, cid),
+                    "body": body}
+
+        def ap(cid, pr, nb, login="reviewer-bot", day="2026-12-16"):
+            return nc(cid, pr, login, wt.verdict_line(wt.APPROVE, "c" * 40) + "\n\nfindings\n" + nb, day)
+
+        def mk(cid, pr, sweep, login="reviewer-bot", day="2026-12-16"):
+            return nc(cid, pr, login, "%s%d\nfixed N1\n" % (wt.NITS_MARKER_PREFIX, sweep), day)
+
+        def mpr(n, files=("bin/a.py",)):
+            return {"number": n, "title": "PR %d" % n, "mergedAt": "2026-12-16T00:00:00Z",
+                    "mergeCommit": {"oid": "m%d" % n}, "files": [{"path": f} for f in files]}
+
+        nb2 = "\n## Non-blocking\n\nN1. `x = 1` in bin/a.py is dead.\nN2. a typo.\n\n## Other\nz\n"
+        cs = [ap(1, 10, nb2), ap(2, 11, nb2), mk(3, 11, 99), ap(4, 12, nb2), mk(5, 12, 99),
+              ap(6, 12, nb2, day="2026-12-17"), ap(7, 13, nb2, login="someone-else"),
+              mk(8, 14, 98, login="someone-else"), ap(9, 14, nb2),
+              ap(10, 15, "\n## Non-blocking\n\nnone\n"), ap(11, 16, "\nplain finding\n"),
+              nc(12, 17, "reviewer-bot", wt.NITS_SWEEP_LINE + "\n"), ap(13, 17, nb2),
+              ap(14, 18, nb2, day="2026-12-01")]
+        items, nonec, notes = find_unswept(cs, "reviewer-bot", [mpr(n) for n in range(10, 19)], NITS_SINCE)
+        got = [i["number"] for i in items]
+        check("nits: unmarked APPROVE listed", 10 in got, got)
+        check("nits: a newer own marker unlists it", 11 not in got, got)
+        check("nits: a marker OLDER than a later APPROVE lists it again", 12 in got, got)
+        check("nits: another login's verdict and marker are ignored", 13 not in got and 14 in got, got)
+        check("nits: `none` is skipped and counted", 15 not in got and nonec == 1, (got, nonec))
+        check("nits: a missing heading falls back to the whole body",
+              [i for i in items if i["number"] == 16][0]["section"] is None, items)
+        check("nits: a sweep PR is never listed", 17 not in got, got)
+        check("nits: a verdict older than --since is not read", 18 not in got, got)
+        it10 = [i for i in items if i["number"] == 10][0]
+        check("nits: the section is verbatim and numbered",
+              it10["ids"] == ["N1", "N2"] and "typo" in it10["section"] and "## Other" not in it10["section"],
+              it10)
+        ed = ap(20, 10, nb2)
+        ed["updated_at"] = "2026-12-18T00:00:00Z"
+        _, _, notes = find_unswept([ed], "reviewer-bot", [mpr(10)], NITS_SINCE)
+        check("nits: an edited verdict is skipped with a note", len(notes) == 1 and "edited" in notes[0], notes)
+        # the gate and the round counter never see a marker
+        base = [ap(1, 7, "")]
+        base[0]["body"] = wt.verdict_line(wt.APPROVE, "d" * 40) + "\n\nok"
+        withm = base + [mk(2, 7, 99), nc(3, 7, "reviewer-bot", wt.NITS_SWEEP_LINE + "\n")]
+        check("nits: markers change neither check_gate nor count_rounds",
+              wt.check_gate(base, "reviewer-bot", "d" * 40) == wt.check_gate(withm, "reviewer-bot", "d" * 40)
+              and count_rounds(base, "reviewer-bot") == count_rounds(withm, "reviewer-bot")
+              and wt.parse_verdict(withm[1]["body"]) is None and last_review_point(
+                  withm, "reviewer-bot", "e" * 40) == last_review_point(base, "reviewer-bot", "e" * 40))
+        # stale hints
+        def fgit(*a):
+            if a[:2] == ("rev-parse", "--verify"):
+                return 0, "x\n"
+            if a[0] == "cat-file":
+                return (1, "") if a[2].endswith("gone.py") else (0, "")
+            if a[0] == "log":
+                return 0, ("abc\n" if a[-1].endswith("moved.py") else "")
+            return 1, ""
+        hi = {"files": ["gone.py", "moved.py", "same.py"], "merge": "m1"}
+        h = dict(stale_hints(hi, fgit))
+        check("nits: stale hints (gone / changed / unchanged left out)",
+              "dropped, stale" in h.get("gone.py", "") and "changed since merge" in h.get("moved.py", "")
+              and "same.py" not in h, h)
+        check("nits: no origin/main says so", "origin/main" in stale_hints(hi, lambda *a: (1, ""))[0][1])
+        tr = tracking_lines([
+            {"number": 5, "title": TRACKING_TITLE + " (2)", "user": {"login": "reviewer-bot"},
+             "body": "- [ ] open one\n- [x] done\n* [ ] open two\n"},
+            {"number": 6, "title": TRACKING_TITLE, "user": {"login": "someone-else"}, "body": "- [ ] x"},
+            {"number": 7, "title": "other", "user": {"login": "reviewer-bot"}, "body": "- [ ] x"}], "reviewer-bot")
+        check("nits: tracking issue unticked lines only", len(tr) == 1 and len(tr[0][1]) == 2, tr)
+        # nits list end to end
+        fgh = FakeGh(cs, [mpr(n) for n in range(10, 19)], issues=[
+            {"number": 5, "title": TRACKING_TITLE, "user": {"login": "reviewer-bot"}, "body": "- [ ] one\n"}])
+        outf = os.path.join(T, "nits.md")
+        o, e = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(o), contextlib.redirect_stderr(e):
+            rc = cmd_nits_list(argparse.Namespace(since=None, out=outf), wt.load_cfg(), gh=fgh, git=fgit)
+        md = open(outf).read() if os.path.exists(outf) else ""
+        check("nits list: writes the file and the final count line",
+              rc == 0 and "4 unswept PRs, 7 nits, 1 tracking lines" in o.getvalue() and "## PR #10: PR 10" in md
+              and "No `## Non-blocking` heading" in md and "- [ ] one" in md, (rc, o.getvalue(), e.getvalue()))
+        # nits mark
+        def mark(lines, sweep=99, state="MERGED", dry=False):
+            f = os.path.join(T, "disp.txt")
+            with open(f, "w") as fh:
+                fh.write(lines)
+            g = FakeGh(cs, [mpr(n) for n in range(10, 19)], sweep_state=state)
+            o, e = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(o), contextlib.redirect_stderr(e):
+                try:
+                    rc = cmd_nits_mark(argparse.Namespace(sweep_pr=sweep, dispositions=f, since=None,
+                                                          dry_run=dry), wt.load_cfg(), gh=g)
+                except wt.Die as exc:
+                    rc = exc.code
+                    e.write(exc.msg)
+            return rc, o.getvalue(), e.getvalue(), g
+        rc, o, e, g = mark("10 N1 fixed\n10 N2 dropped stale: file deleted\n16 all fixed\n", state="OPEN")
+        check("nits mark: refuses an unmerged sweep PR", rc == 1 and "not merged" in e and not g.posted, (rc, e))
+        rc, o, e, g = mark("10 N1 fixed\n10 N2 fixed extra\n")
+        check("nits mark: refuses a malformed line, posts nothing", rc == 1 and "takes none" in e and not g.posted, (rc, e))
+        rc, o, e, g = mark("10 N1 fixed\nbogus line\n")
+        check("nits mark: refuses a malformed line", rc == 1 and "malformed" in e and not g.posted, (rc, e))
+        rc, o, e, g = mark("10 N1 fixed\n")
+        check("nits mark: refuses an undisposed nit", rc == 1 and "N2" in e and not g.posted, (rc, e))
+        rc, o, e, g = mark("10 all fixed\n10 N1 fixed\n")
+        check("nits mark: refuses `all` mixed with numbered lines", rc == 1 and not g.posted, (rc, e))
+        rc, o, e, g = mark("11 N1 fixed\n")
+        check("nits mark: refuses a PR that is not unswept", rc == 1 and "not in the unswept" in e, (rc, e))
+        rc, o, e, g = mark("10 N1 fixed\n10 N2 dropped stale: file deleted\n16 all fixed\n", dry=True)
+        check("nits mark: dry run prints the markers and posts nothing",
+              rc == 0 and not g.posted and "Review nits: swept in #99" in o and "fixed N1; dropped N2 (stale: file deleted)" in o
+              and wt.NITS_SWEEP_LINE in o and "fixed all" in o, (rc, o, e))
+        rc, o, e, g = mark("10 N1 fixed\n10 N2 dropped stale: file deleted\n16 all fixed\n")
+        posted = dict(g.posted)
+        check("nits mark: posts one marker per source PR plus the sweep PR",
+              rc == 0 and sorted(posted) == [10, 16, 99]
+              and posted[10].splitlines()[0] == "Review nits: swept in #99"
+              and posted[99].strip() == wt.NITS_SWEEP_LINE, (rc, g.posted, e))
 
     BINDIR = saved_bindir
     os.chdir(saved_cwd)
