@@ -20,6 +20,10 @@ This skill is source-AGNOSTIC: it never hardcodes a user's sources, ledgers or s
 own addendum (named sources, ledgers, private rules), and it wins on conflict. Never hardcode a
 user's source here; a new named source goes in the addendum.
 
+**Say what was read.** Above the first rendered checklist, one line: `addendum: <path>` (or
+`addendum: none`, or `addendum: <path> (missing)` when `skills.local_dir` is set but the file is
+absent), so a skipped read is never silent.
+
 ## Step 1: Resolve and load the source
 
 The argument names WHAT to walk. Resolve it before rendering; don't walk a stale or guessed list:
