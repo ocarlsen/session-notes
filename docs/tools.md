@@ -687,11 +687,11 @@ The hook also refuses a shell segment whose command is an interpreter (python, p
 no flag parsing: the text after the interpreter's name is judged, and an argument that is exactly a
 RESUME.md path is skipped, so `python3 script.py <R>` and `python3 -m json.tool <R>` pass. Accepted false
 positives: a heredoc or argument naming the file fed to a script (`tool.py note - <<EOF`), an interpreter
-that only reads it, and a python heredoc after an unrelated heredoc that names it. The refusal says to
+that only reads it, a python heredoc after an unrelated heredoc that names it, and a stray unterminated `<<word` earlier in the command (`echo $((1<<n))`, `git commit -m 'fix 1 <<n bug'`), which makes everything after it count as a heredoc body, so a later `cat <R>` in a command that also has an interpreter heredoc is refused. Repeated unterminated heredocs are parsed under a fixed work budget; past it the unparsed text is judged as an interpreter program, so a write hidden there is still refused. The budget is shared by every nested parse, so a command with many heredocs or `bash -c`/`eval` segments can also see a harmless read of a RESUME.md (`cat`, or a script given its path) refused as an interpreter program; this fails in the safe direction. The refusal says to
 use Edit or Write, or Read, `cat` or `wc -m` to read it. The command is parsed before the config is
 loaded, so a broken config refuses only a command that writes a RESUME.md or whose interpreter segment
 mentions one, never `cat`, `grep` or `git log` on one. Known limits: a script file that writes on its
-own (`python3 script.py`), piped programs (`echo ... | python3`), `/usr/bin/env python3`, `uv run python`,
+own (`python3 script.py`), piped programs (`echo ... | python3`), `bash -c 'python3 -' <<EOF ... EOF` (the heredoc feeds the enclosing shell's stdin and python reads it through that), `/usr/bin/env python3` (bare `env python3` is caught), `uv run python`,
 names built from pieces, `Path.home()/'...'`, and a path built from `$VAR` or `"$HOME/..."` (not
 expanded), are not seen. Also not caught: `rsync`, `git checkout --`, `patch`, `sort -o`, `sponge`, `ed` and
 `find -delete`. The hook is a net for the common slip, not a wall.
