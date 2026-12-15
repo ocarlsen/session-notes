@@ -9,6 +9,8 @@ The home is ~/.local/state/session-notes (notes_config.STATE_HOME, a fixed path)
     claude/   reflect.lock, review/, time-sense/, errors/ for Claude.
     codex/    the same four for Codex. A Codex writable root.
     live/     live-context.md. A Codex writable root.
+    audit/    merges.jsonl, the append-only record of every `wt merge` (#318). NOT a Codex
+              writable root: a sandboxed command must not be able to rewrite the record.
 
 Removing either agent then cannot take shared state with it. Memory stores are not state and do
 not move here.

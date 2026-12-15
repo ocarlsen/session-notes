@@ -963,7 +963,7 @@ def cmd_merge(args, cfg):
     except GhError as exc:
         raise Die(1, merge_failed_refusal(view["number"], orp, exc))
     # Written right after the merge, before any cleanup that can raise: the audit line must survive it.
-    _merge_live_line(main, view, branch, cfg, grant)
+    _merge_live_line(main, view, branch, cfg, grant, head)
     now = git(path, "rev-parse", "HEAD", check=False).stdout.strip() if path else head
     if not path:
         print("merged PR #%s (%s into %s)" % (view["number"], branch, base))
@@ -984,12 +984,29 @@ def cmd_merge(args, cfg):
     return 0
 
 
-def _merge_live_line(main, view, branch, cfg, grant):
-    """Write the merge line to the live log: the audit trail of a no-yes merge (#240)."""
+def audit_file_path():
+    """The durable merge record: append-only, never rewritten or trimmed (#318)."""
+    return os.path.join(notes_config.state_home(), "audit", "merges.jsonl")
+
+
+def append_audit_row(row, path=None):
+    """Append ONE JSON line with a single O_APPEND write: concurrent merges cannot interleave and the
+    file is never read back or rewritten."""
+    path = path or audit_file_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    data = (json.dumps(row) + "\n").encode("utf-8")
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    try:
+        os.write(fd, data)
+    finally:
+        os.close(fd)
+
+
+def _merge_live_line(main, view, branch, cfg, grant, head=None):
+    """Record the merge: the audit file row (the record, #318), then the live log line (the notice, #240)."""
     num = "merged PR #%s%s" % (view["number"], "" if grant else " without a recorded yes")
     text = num
     try:
-        import live
         title = " ".join(str(view.get("title") or branch).split())
         tail = " (%s)" % view.get("url")
         limit = cfg["live"]["max_chars"]
@@ -1002,6 +1019,11 @@ def _merge_live_line(main, view, branch, cfg, grant):
             text = num + tail
             if len(text) > limit:
                 text = num
+    except Exception:
+        pass  # the live line falls back to the bare `merged PR #N` text
+    _audit_file_row(view, branch, grant, head, text)
+    try:
+        import live
         written = live.add(main, text, cfg)
         if written is None and not grant:
             audit_loud(text, "this scope keeps no live log")
@@ -1010,6 +1032,33 @@ def _merge_live_line(main, view, branch, cfg, grant):
             print("warning: live context not updated (%s)" % exc, file=sys.stderr)
         else:
             audit_loud(text, exc)
+
+
+def _audit_file_row(view, branch, grant, head, text):
+    """Append the merge to the audit file, independent of the live log. Failure never changes the exit code."""
+    import time
+    path = None
+    try:
+        path = audit_file_path()
+        url = str(view.get("url") or "")
+        m = re.match(r"https?://[^/]+/([^/]+/[^/]+)/pull/", url)
+        row = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "repo": m.group(1) if m else "",
+            "pr": view.get("number"),
+            "title": " ".join(str(view.get("title") or branch).split()),
+            "url": url,
+        }
+        if head:
+            row["head"] = head
+        row["recorded_yes"] = bool(grant)
+        row["line"] = text
+        append_audit_row(row, path)
+    except Exception as exc:
+        if grant:
+            print("warning: audit file not updated (%s)" % exc, file=sys.stderr)
+        else:
+            print("wt: LOUD: audit line NOT recorded in %s: %s (%s)" % (path, text, exc), file=sys.stderr)
 
 
 def cmd_sync(args, cfg):
@@ -2147,6 +2196,58 @@ def selftest():
               rc == 0 and len(merges()) == 1
               and "wt: LOUD: audit line NOT recorded in the live log: merged PR #12 without a recorded yes" in err
               and "this scope keeps no live log" in err, (rc, out, err))
+
+        # #318: every merge appends a row to the append-only audit file, independent of the live log
+        af = os.path.join(env["HOME"], ".local", "state", "session-notes", "audit", "merges.jsonl")
+        check("audit file (#318): the audit file lives under the sandbox HOME", af.startswith(env["HOME"] + os.sep), af)
+
+        def audit_rows(title):
+            if not os.path.exists(af):
+                return []
+            return [r for r in (json.loads(l) for l in open(af).read().splitlines()) if r["title"] == title]
+
+        rc, out, err, before, after = audit_merge("auditfile")
+        rows = audit_rows("auditfile")
+        check("audit file (#318): a no-grant merge appends a row with recorded_yes false, the repo, pr, url, head "
+              "and the exact live line",
+              rc == 0 and len(rows) == 1 and rows[0]["recorded_yes"] is False and rows[0]["repo"] == "example/proj"
+              and rows[0]["pr"] == 12 and rows[0]["url"].endswith("/pull/12") and len(rows[0].get("head", "")) == 40
+              and rows[0]["line"] == live_line("auditfile") and rows[0]["ts"], (rc, out, err, rows))
+        # 35 more live entries rotate the live line out (max_lines 30); the file row stays
+        rc_f, out_f, err_f = sh([sys.executable, "-c",
+                                 "import os, sys; sys.path.insert(0, %r); import live, notes_config; "
+                                 "cfg = notes_config.load(); "
+                                 "[live.add(os.getcwd(), 'filler %%d' %% i, cfg) for i in range(35)]" % os.path.dirname(here)], cw)
+        check("audit file (#318): 35 later live entries rotate the live line out; the audit row is still there",
+              rc_f == 0 and live_line("auditfile") not in lv_text() and len(audit_rows("auditfile")) == 1,
+              (rc_f, err_f))
+        rc, out, err, before, after = audit_merge("auditfilegrant", seed=lambda: grant(12))
+        rows = audit_rows("auditfilegrant")
+        check("audit file (#318): a granted merge writes recorded_yes true",
+              rc == 0 and len(rows) == 1 and rows[0]["recorded_yes"] is True
+              and rows[0]["line"].startswith("merged PR #12: auditfilegrant"), (rc, out, err, rows))
+        rc, out, err, before, after = audit_merge_patched("auditfilenolive", "import live; live.add = lambda *a, **k: None")
+        check("audit file (#318): a live-log failure still leaves the audit row",
+              rc == 0 and len(audit_rows("auditfilenolive")) == 1, (rc, out, err))
+        saved = open(af).read()
+        os.remove(af)
+        os.mkdir(af)  # the audit file path is now a directory: the append must fail
+        rc, out, err, before, after = audit_merge("auditfilebad")
+        os.rmdir(af)
+        with open(af, "w") as fh:
+            fh.write(saved)
+        check("audit file (#318): an unwritable audit file prints the separate LOUD line naming the path, exit 0",
+              rc == 0 and len(merges()) == 1
+              and "wt: LOUD: audit line NOT recorded in %s: merged PR #12 without a recorded yes" % af in err
+              and live_line("auditfilebad") in lv_text(), (rc, out, err))
+        os.remove(af)
+        os.mkdir(af)
+        rc, out, err, before, after = audit_merge("auditfilebadgrant", seed=lambda: grant(12))
+        os.rmdir(af)
+        check("audit file (#318): an unwritable audit file on a granted merge is a plain warning",
+              rc == 0 and "warning: audit file not updated" in err and "LOUD" not in err, (rc, out, err))
+        with open(af, "w") as fh:
+            fh.write(saved)
 
         # back to PR #12's own worktree for the CI and grant checks below
         setup_gate(capprove, v=cview, consent=False)

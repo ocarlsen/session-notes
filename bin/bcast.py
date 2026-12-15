@@ -25,7 +25,8 @@ from one the user typed there themselves:
      and is not a line typed at that keyboard. A slash command CANNOT be
      prefixed (Claude Code parses "/foo" only at the start of the input), so
      those go verbatim and rely on 2 and 3.
-  2. AUDIT. Every invocation appends to <state_dir>/bcast.jsonl: timestamp,
+  2. AUDIT. Every invocation appends to <shared_state_dir>/bcast.jsonl (append-only,
+     uncapped, never read back or rewritten): timestamp,
      sender, exact text, and the panes it hit. A delivered line is always
      traceable to a bcast.
   3. THE USER'S HANDS. Nothing here fires on a schedule or from a model turn.
@@ -98,7 +99,6 @@ if BIN not in sys.path:
 import notes_config  # noqa: E402
 import session_peers   # noqa: E402  (owns the Claude-pane detection rule)
 
-LOG_MAX = 500
 # Pause between the literal text and the Enter that submits it. Claude Code's
 # input box can drop a Return that arrives in the same event burst as the text.
 ENTER_DELAY = 0.15
@@ -425,13 +425,14 @@ def log(payload, sent, sender, path=None, note=None):
         row["note"] = note
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        lines = []
-        if os.path.exists(path):
-            with open(path) as fh:
-                lines = fh.read().splitlines()
-        lines.append(json.dumps(row))
-        with open(path, "w") as fh:
-            fh.write("\n".join(lines[-LOG_MAX:]) + "\n")
+        # One O_APPEND write of one whole line: concurrent senders cannot interleave or lose
+        # rows, and a kill can never truncate earlier rows (the file is never rewritten).
+        data = (json.dumps(row) + "\n").encode("utf-8")
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, data)
+        finally:
+            os.close(fd)
     except OSError as exc:
         print("bcast: WARNING could not write audit log (%s)" % exc, file=sys.stderr)
 
@@ -494,6 +495,60 @@ def describe(p, marker="->"):
         _pad(title, NAME_WIDTH),
         session_peers.short_path(p["cwd"]),
     )
+
+
+def _audit_log_checks(tmp):
+    """#318: the audit log is append-only, uncapped, and survives concurrent and killed writers."""
+    import signal
+    import subprocess
+    d = os.path.join(tmp, "audit318")
+    assert os.path.realpath(d).startswith(os.path.realpath(tmp) + os.sep), d
+    os.makedirs(d)
+    pane = [{"pane_id": "%1", "tmux_session": "s", "name": "n"}]
+
+    def rows(path):
+        with open(path) as fh:
+            return [json.loads(ln) for ln in fh.read().splitlines()]
+
+    # 1,000 calls keep all 1,000 rows, in order
+    p1 = os.path.join(d, "many.jsonl")
+    for i in range(1000):
+        log("m%d" % i, pane, "%0", path=p1)
+    got = rows(p1)
+    assert [r["payload"] for r in got] == ["m%d" % i for i in range(1000)], len(got)
+    # a pre-existing 500-row file is kept and grows to 501, not trimmed
+    p2 = os.path.join(d, "old.jsonl")
+    with open(p2, "w") as fh:
+        for i in range(500):
+            fh.write(json.dumps({"payload": "old%d" % i}) + "\n")
+    log("new", pane, "%0", path=p2)
+    got = rows(p2)
+    assert len(got) == 501 and got[0]["payload"] == "old0" and got[-1]["payload"] == "new", len(got)
+    # concurrent writers lose nothing
+    p3 = os.path.join(d, "conc.jsonl")
+    child = ("import sys; sys.path.insert(0, %r); import bcast; "
+             "[bcast.log('c%%s-%%d' %% (sys.argv[2], i), [], 'x', path=sys.argv[1]) for i in range(200)]"
+             % BIN)
+    procs = [subprocess.Popen([sys.executable, "-c", child, p3, str(k)]) for k in range(6)]
+    for pr in procs:
+        assert pr.wait() == 0
+    got = rows(p3)
+    assert len(got) == 1200 and len({r["payload"] for r in got}) == 1200, len(got)
+    # SIGKILL mid-run: no truncation, every line intact JSON
+    p4 = os.path.join(d, "kill.jsonl")
+    loop = ("import sys; sys.path.insert(0, %r); import bcast\n"
+            "i = 0\nwhile True:\n    bcast.log('k%%d' %% i, [], 'x', path=sys.argv[1]); i += 1" % BIN)
+    pr = subprocess.Popen([sys.executable, "-c", loop, p4])
+    deadline = time.time() + 20
+    while time.time() < deadline and (not os.path.exists(p4) or len(rows(p4)) < 50):
+        time.sleep(0.02)
+    before = len(rows(p4))
+    time.sleep(0.05)
+    pr.send_signal(signal.SIGKILL)
+    pr.wait()
+    got = rows(p4)
+    assert before >= 50 and len(got) >= before, (before, len(got))
+    assert [r["payload"] for r in got] == ["k%d" % i for i in range(len(got))]
 
 
 def selftest():
@@ -588,6 +643,7 @@ def selftest():
         with open(log_path(cfg)) as fh:
             row = json.loads(fh.read().splitlines()[-1])
         assert row["payload"] == "x" and row["targets"][0]["pane_id"] == "%11", row
+        _audit_log_checks(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

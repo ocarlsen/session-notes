@@ -264,7 +264,13 @@ new review, then a new ask). With one it spends the grant (recording the head sh
 none it does NOT refuse (audit mode, #240): it posts nothing, spends nothing, prints
 `no recorded yes for PR #N in owner/repo (<why>): merging anyway`, merges, and writes
 `merged PR #N without a recorded yes: <title> (<url>)` to the live log instead of the normal `merged PR #N`
-line. If that live write fails, a `wt: LOUD:` line goes to stderr and the exit stays 0. Exit 7 is
+line. If that live write fails, a `wt: LOUD:` line goes to stderr and the exit stays 0.
+Every merge, granted or not, also appends one JSON row (`ts`, `repo`, `pr`, `title`, `url`, `head`,
+`recorded_yes`, `line`) to `~/.local/state/session-notes/audit/merges.jsonl`, written before the live line.
+The file is append-only and never rewritten or trimmed: the live line is the notice (it rotates out after
+`[live] max_lines` newer entries), the file is the record. If that append fails, a separate
+`wt: LOUD: audit line NOT recorded in <path>` goes to stderr for a no-yes merge (a plain `warning:` for a
+granted one) and the exit stays 0. Exit 7 is
 no longer returned by `merge`. `checkout_guard` refuses the ordinary ways an agent
 could write the grant directory (an edit, a redirect or `tee` naming the path, moving a parent
 directory, a hard link) and refuses the common spellings that run or import the hook (named, `-m`, `-c`/`-e`, a heredoc or herestring, the installed launcher; see the limits below) and a direct call of the merge API
@@ -855,6 +861,9 @@ python3 bin/session_peers.py --detached     # tmux sessions with no client attac
 python3 bin/handoff_session.py --name worker --spec "add range parsing to parser.py"
 python3 bin/bcast.py -n "check the bus"      # dry run: targets and exact keystrokes
 ```
+
+Every `bcast` send is logged to `<shared_state_dir>/bcast.jsonl`: one JSON row per send, append-only and
+uncapped (never read back, rewritten or trimmed, so concurrent senders and a killed process lose nothing).
 
 `handoff_session.py` starts `worker` idle with the spec parked on the bus;
 it shows up in `worker`'s context when someone types there. `--cli codex` launches
