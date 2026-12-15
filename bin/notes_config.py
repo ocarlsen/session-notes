@@ -146,7 +146,7 @@ DEFAULTS = {
         "local": "~/.config/session-notes/rules.local.md",
     },
     "skills": {
-        # A folder of per-skill addenda: <local_dir>/<skill>.md (reflect.md, refresh.md). The
+        # A folder of per-skill addenda: <local_dir>/<skill>.md (reflect.md, refresh.md, walkthrough.md, ...). The
         # skill reads it after its own conventions, and it wins on conflict. A missing folder
         # is reported by nightly_check, never a crash. Empty = off.
         "local_dir": "",
