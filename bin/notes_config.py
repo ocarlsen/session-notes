@@ -863,10 +863,10 @@ def load(path=None, env=None, *, text=None):
 
 
 # Variables that point git at a repository other than the one a folder belongs to. A git hook
-# exports them; every git call that asks about a GIVEN folder drops them (GIT_CEILING_DIRECTORIES,
-# GIT_CONFIG_* and the rest still apply).
+# exports them (GIT_CEILING_DIRECTORIES can hide the folder's own repo); every git call that asks
+# about a GIVEN folder drops them (GIT_CONFIG_* and the rest still apply).
 _REPO_GIT_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_PREFIX",
-                  "GIT_OBJECT_DIRECTORY", "GIT_NAMESPACE")
+                  "GIT_OBJECT_DIRECTORY", "GIT_NAMESPACE", "GIT_CEILING_DIRECTORIES")
 
 
 def git_env(base=None, **extra):
@@ -917,8 +917,10 @@ def _links_back(common, top):
     try:
         for n in os.listdir(os.path.join(common, "worktrees")):
             try:
-                with open(os.path.join(common, "worktrees", n, "gitdir")) as fh:
-                    if os.path.realpath(fh.read().strip()) == want:
+                rec = os.path.join(common, "worktrees", n)
+                with open(os.path.join(rec, "gitdir")) as fh:
+                    # git >= 2.48 may write a path relative to the record's own directory
+                    if os.path.realpath(os.path.join(rec, fh.read().strip())) == want:
                         return True
             except OSError:
                 continue
@@ -933,7 +935,8 @@ def git_facts(cwd):
     hung, a bare repo, dubious ownership, output that is not two absolute paths).
     main != toplevel only for a LINKED worktree whose link is verified both ways (the
     worktree's .git names the main repo, and the main repo's worktrees/*/gitdir names it back);
-    an unverified link is reported as a plain checkout (main == toplevel)."""
+    a folder whose .git FILE names a main repo that does not name it back (stale, moved or
+    forged link) raises SubprocessError: the caller decides whether to fail closed."""
     import subprocess
     out = subprocess.run(["git", "-C", cwd, "rev-parse", "--path-format=absolute",
                           "--git-common-dir", "--show-toplevel"],
@@ -950,18 +953,21 @@ def git_facts(cwd):
     if os.path.basename(common) != ".git" or os.path.dirname(common) == top:
         return top, top
     if not _links_back(common, top):
-        return top, top
+        raise subprocess.SubprocessError("%s: .git names %s, which does not name it back"
+                                         % (top, os.path.dirname(common)))
     return os.path.dirname(common), top
 
 
 def scope_from_facts(cwd, facts, cfg):
     """THE scope rule. A LINKED worktree belongs to its MAIN checkout's scope (the same spot
     in the main checkout), wherever it lives, even under another scope's root; any other folder
-    is matched by its own path. Deepest root wins. facts is git_facts' (main, top), or None
+    is matched by its own path (also when the main checkout is in no scope). Deepest root wins. facts is git_facts' (main, top), or None
     when git could not answer (plain path match)."""
     main, top = facts if facts else (None, None)
     if main and main != top:
-        return _deepest_scope(os.path.normpath(os.path.join(main, os.path.relpath(cwd, top))), cfg)
+        hit = _deepest_scope(os.path.normpath(os.path.join(main, os.path.relpath(cwd, top))), cfg)
+        if hit:
+            return hit
     return _deepest_scope(cwd, cfg)
 
 
@@ -1380,8 +1386,12 @@ store = "/tmp/beta-store"
         with open(os.path.join(forged, ".git"), "w") as fh:
             fh.write("gitdir: %s\n" % admin)
         check("scope_for: a forged .git file resolves to None", scope_for(forged, scfg) is None)
-        check("git_facts: a forged .git file is not a linked worktree",
-              git_facts(forged)[0] == git_facts(forged)[1])
+        try:
+            git_facts(forged)
+            got = "answered"
+        except subprocess.SubprocessError:
+            got = "raised"
+        check("git_facts: a forged .git file raises (unverified link)", got == "raised")
         check("git_facts: a real linked worktree reports its main checkout",
               git_facts(outside) == (main, os.path.realpath(outside)))
         # A worktree of scope A's repo placed under scope B's root belongs to A (its main checkout).
@@ -1395,6 +1405,26 @@ store = "/tmp/beta-store"
               (scope_for(under_b, bcfg) or {}).get("name") == "app")
         check("scope_for: a plain folder under B's root resolves to B",
               (scope_for(os.path.join(broot), bcfg) or {}).get("name") == "bee")
+        # A worktree of an UNSCOPED repo under B's root keeps matching by its own path (B).
+        cp = subprocess.run(["git", "--version"], capture_output=True, text=True, env=nogit).stdout
+        un = os.path.join(sw, "unscoped-repo")
+        os.makedirs(un)
+        git("init", "-q", cwd=un)
+        git("commit", "-q", "--allow-empty", "-m", "i", cwd=un)
+        un_wt = os.path.join(broot, "wt-of-unscoped")
+        git("worktree", "add", "-q", "-b", "b4", un_wt, cwd=un)
+        check("scope_for: a worktree of an unscoped repo under B's root resolves to B",
+              (scope_for(un_wt, bcfg) or {}).get("name") == "bee")
+        # git >= 2.48: --relative-paths writes a relative gitdir record; it must still verify.
+        ver = tuple(int(x) for x in re.findall(r"\d+", cp)[:2]) if re.search(r"\d", cp) else (0, 0)
+        if ver >= (2, 48):
+            rel = os.path.join(sw, "wts", "rel")
+            git("worktree", "add", "-q", "--relative-paths", "-b", "b5", rel)
+            check("scope_for: a relative-paths worktree outside the root resolves",
+                  (scope_for(rel, scfg) or {}).get("name") == "app"
+                  and git_facts(rel) == (main, os.path.realpath(rel)))
+        else:
+            print("skip scope_for: relative-paths worktree (git %s is older than 2.48)" % cp.strip())
         # An inherited repo-pointing GIT_* must not answer for the folder asked about, nor be touched.
         thr = os.path.join(sw, "throwaway")
         os.makedirs(thr)

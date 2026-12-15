@@ -459,16 +459,15 @@ def selftest():
             check("worktree %s: note exits 3, shared file byte-identical" % label,
                   rc == 3 and open(shared).read() == snap, (rc, err))
 
-        # a forged .git file (naming another repo's worktree record) is a plain folder, not a worktree
+        # a forged .git file (naming another repo's worktree record) is not trusted
         forged = os.path.join(d, "plain", "forged")
         os.makedirs(forged)
         admin = os.path.join(d, "work", "client", ".git", "worktrees",
                              os.listdir(os.path.join(d, "work", "client", ".git", "worktrees"))[0])
         with open(os.path.join(forged, ".git"), "w") as fh:
             fh.write("gitdir: %s\n" % admin)
-        check("forged .git file is not a linked worktree: unscoped, not the client scope",
-              scope_for(forged, cfg)[0] != "inner-none" and scope_for(forged, cfg)[1] == "shared",
-              scope_for(forged, cfg))
+        check("forged .git file (names a repo that does not name it back): fails closed, UNDETERMINED",
+              scope_for(forged, cfg) == (UNDETERMINED, "none", None), scope_for(forged, cfg))
         # a worktree of scope A's repo placed under scope B's root takes A's scope (same rule as notes_config)
         under = os.path.join(d, "recipes", "wt-of-fin")
         subprocess.run(gitc + ["-C", os.path.join(d, "fin"), "worktree", "add", "-q", "-b", "wfin", under],
@@ -476,6 +475,22 @@ def selftest():
         check("worktree of fin under recipes' root resolves to finance (live and notes_config)",
               scope_for(under, cfg) == ("finance", "own", own)
               and notes_config.scope_for(under, cfg)["name"] == "finance", scope_for(under, cfg))
+
+        # git >= 2.48 --relative-paths: a none-scope repo's worktree outside the root still verifies
+        gv = subprocess.run(["git", "--version"], capture_output=True, text=True, env=genv).stdout
+        m = re.search(r"(\d+)\.(\d+)", gv)
+        if m and (int(m.group(1)), int(m.group(2))) >= (2, 48):
+            relw = os.path.join(d, "relwt", "rel")
+            subprocess.run(gitc + ["-C", os.path.join(d, "work", "client"), "worktree", "add", "-q",
+                                   "--relative-paths", "-b", "relb", relw], check=True, env=genv)
+            snap = open(shared).read()
+            check("relative-paths worktree outside the root resolves to the none scope",
+                  scope_for(relw, cfg) == ("inner-none", "none", None), scope_for(relw, cfg))
+            rc, out, err = run("note", "-", "--cwd", relw, stdin="leak")
+            check("relative-paths worktree: note exits 3, shared file unchanged",
+                  rc == 3 and open(shared).read() == snap, (rc, err))
+        else:
+            print("skip relative-paths worktree (git %s is older than 2.48)" % gv.strip())
 
         # fail closed when git cannot answer, and ignore an inherited GIT_DIR
         empty = os.path.join(d, "emptybin")
