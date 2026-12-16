@@ -407,10 +407,11 @@ if [ "$CODEX" = 1 ]; then
   # (bin/created_record.py). A file that is already there is never recorded.
   [ "$DRY" = 1 ] || python3 "$REPO/bin/created_record.py" mark --dir "$CODEX_DIR" \
     config.toml hooks.json AGENTS.md rules/default.rules || true
-  echo "Codex skills to link into $(tilde "$CODEX_DIR/skills"): \$reflect \$refresh \$rnr \$review \$deeper \$walkthrough \$detached"
-  if [ "$ASK" = 0 ] || ask "Link these 7 skills?"; then
+  CODEX_SKILLS="reflect refresh rnr review deeper walkthrough detached nit-sweep"
+  echo "Codex skills to link into $(tilde "$CODEX_DIR/skills"): $(echo $CODEX_SKILLS | sed 's/[^ ][^ ]*/$&/g')"
+  if [ "$ASK" = 0 ] || ask "Link these $(count "$CODEX_SKILLS") skills?"; then
     run mkdir -p "$CODEX_DIR/skills"
-    for name in reflect refresh rnr review deeper walkthrough detached; do
+    for name in $CODEX_SKILLS; do
       link "$REPO/skills/codex/$name" "$CODEX_DIR/skills/$name"
     done
   else
