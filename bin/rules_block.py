@@ -730,9 +730,27 @@ _ANY_HEADER = re.compile(r"^\s*\[")
 _FEATURES_KEY_LINE = re.compile(r"^\s*%s\s*=" % FEATURES_KEY)
 
 
+_FEATURES_ODD_HEADER = re.compile(r"""^\s*\[\[?\s*["']?features["']?\s*[\].]""")
+_FEATURES_ODD_KEY = re.compile(r"""^\s*["']?features["']?\s*[.=]""")
+
+
+def refuse_unusual_features(old):
+    """Raise unless `features` is spelled only as the plain [features] header (or not at all):
+    a dotted key, inline table, spaced or quoted header or [features.x] sub-table would make a
+    second [features] table invalid TOML, and without tomllib the scan cannot be sure what it is
+    looking at. Refusing writes nothing."""
+    for ln in split_lines(old or ""):
+        if ln.lstrip().startswith("#") or _FEATURES_HEADER.match(ln):
+            continue
+        if _FEATURES_ODD_HEADER.match(ln) or _FEATURES_ODD_KEY.match(ln):
+            raise RulesError("config.toml spells `features` in a form I do not edit (%r); set it by hand: "
+                             "codex features disable daemon_auto_start" % ln.strip())
+
+
 def features_state(old):
     """'false' / 'true' / 'other' when [features] daemon_auto_start is set, 'absent' when not.
     Reads the text (tomllib when available, else the line scan)."""
+    refuse_unusual_features(old)
     try:
         import tomllib
     except ImportError:
@@ -1324,6 +1342,16 @@ def _selftest():
               open(fcfg).read() == '[features]\nother = 1\n%s\n%s = false\n' % (FEATURES_COMMENT, FEATURES_KEY))
         rc, out = quiet(lambda: cmd_codex_features(fcfg, False, status=True))
         check("features: --status prints false", out.strip() == "false")
+        for spelling in ('features.web_search = true\n', 'features.daemon_auto_start = true\n',
+                         'features = { web_search = true }\n', '[ features ]\nx = 1\n',
+                         '["features"]\nx = 1\n', "['features']\nx = 1\n", '[features.x]\ny = 1\n',
+                         'a = 1\n\n[features.x]\ny = 1\n'):
+            open(fcfg, "w").write(spelling)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = main(["codex-features", "--config", fcfg])
+            check("features: refuses %r (rc nonzero, file untouched, says how to set it)" % spelling,
+                  rc != 0 and open(fcfg).read() == spelling and "codex features disable daemon_auto_start" in err.getvalue())
 
         # F1: defaults never land inside environment_render's block (it is rewritten on apply)
         import environment_render as er
