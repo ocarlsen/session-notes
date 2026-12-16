@@ -475,6 +475,29 @@ def strip_config(text, repo, codex_dir, left):
         else:
             left("%s: the session-notes environment block" % where, "its markers are damaged",
                  "delete the lines between the '>>> session-notes environment' and '<<< session-notes environment' markers")
+    # 2b. [features] daemon_auto_start = false, only with our marker comment right above it
+    bare = [ln.rstrip("\r\n") for ln in lines]
+    if rules_block.FEATURES_COMMENT in bare:
+        c = bare.index(rules_block.FEATURES_COMMENT)
+        if c + 1 < len(bare) and re.match(r"^daemon_auto_start\s*=\s*false\s*(#.*)?$", bare[c + 1]):
+            head = max((i for i in range(c) if rules_block._FEATURES_HEADER.match(lines[i])), default=None)
+            between = [] if head is None else [i for i in range(head + 1, c) if rules_block._ANY_HEADER.match(lines[i])]
+            if head is None or between:
+                left("%s: %s" % (where, bare[c + 1]), "it is not under [features] any more (moved?)", "delete the line")
+            else:
+                del lines[c:c + 2]
+                j = head + 1
+                while j < len(lines) and not HEADER.match(lines[j]):
+                    j += 1
+                if not any(ln.strip() for ln in lines[head + 1:j]):   # the table is now empty
+                    cut(lines, head, head + 1)
+                removed.append("the [features] daemon_auto_start line")
+        else:
+            left("%s: %s" % (where, rules_block.FEATURES_COMMENT), "the line below it is not the daemon_auto_start = false that install.sh "
+                 "wrote (you changed it)", "delete the comment, and the line if you do not want it")
+    elif any(re.match(r"^daemon_auto_start\s*=", ln) for ln in bare):
+        left("%s: daemon_auto_start" % where, "there is no session-notes marker above it, so it is yours (or Codex's own)",
+             "to undo it: codex features enable daemon_auto_start")
     # 3. the appended tables
     bare = [ln.rstrip("\r\n") for ln in lines]
     spans = []

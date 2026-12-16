@@ -18,6 +18,7 @@ import lines already in the file alone (it says so on stderr).
     rules_block.py claude-apply --file PATH [--dry-run]
     rules_block.py global-import --file PATH [--dry-run]   @import the global store (marked block)
     rules_block.py codex-defaults --config PATH [--dry-run]   set model + effort if unset
+    rules_block.py codex-features --config PATH [--dry-run|--status]   set [features] daemon_auto_start = false if unset
     rules_block.py profiles --dir CODEX_DIR [--dry-run]       create build/review profiles
     rules_block.py --selftest
 
@@ -721,6 +722,109 @@ def cmd_codex_defaults(path, dry, models=None):
     return finish(path, old, new if new is not None else old, dry, "set defaults in")
 
 
+FEATURES_TABLE = "[features]"
+FEATURES_KEY = "daemon_auto_start"
+FEATURES_COMMENT = "# session-notes: run Codex hooks in each pane so the session bus works (uninstall removes this line)"
+_FEATURES_HEADER = re.compile(r"^\s*\[features\]\s*(#.*)?$")
+_ANY_HEADER = re.compile(r"^\s*\[")
+_FEATURES_KEY_LINE = re.compile(r"^\s*%s\s*=" % FEATURES_KEY)
+
+
+_FEATURES_ODD_HEADER = re.compile(r"""^\s*\[\[?\s*["']?features["']?\s*[\].]""")
+_FEATURES_ODD_KEY = re.compile(r"""^\s*["']?features["']?\s*[.=]""")
+
+
+def refuse_unusual_features(old):
+    """Raise unless `features` is spelled only as the plain [features] header (or not at all):
+    a dotted key, inline table, spaced or quoted header or [features.x] sub-table would make a
+    second [features] table invalid TOML, and without tomllib the scan cannot be sure what it is
+    looking at. Refusing writes nothing."""
+    for ln in split_lines(old or ""):
+        if ln.lstrip().startswith("#") or _FEATURES_HEADER.match(ln):
+            continue
+        if _FEATURES_ODD_HEADER.match(ln) or _FEATURES_ODD_KEY.match(ln):
+            raise RulesError("config.toml spells `features` in a form I do not edit (%r); set it by hand: "
+                             "codex features disable daemon_auto_start" % ln.strip())
+
+
+def features_state(old):
+    """'false' / 'true' / 'other' when [features] daemon_auto_start is set, 'absent' when not.
+    Reads the text (tomllib when available, else the line scan)."""
+    refuse_unusual_features(old)
+    try:
+        import tomllib
+    except ImportError:
+        tomllib = None
+    if tomllib is not None:
+        try:
+            data = tomllib.loads(old or "")
+        except Exception as exc:
+            raise RulesError("config.toml does not parse (%s); fix it by hand" % exc)
+        feats = data.get("features")
+        if isinstance(feats, dict) and FEATURES_KEY in feats:
+            v = feats[FEATURES_KEY]
+            return "true" if v is True else "false" if v is False else "other"
+        return "absent"
+    inside = False
+    for ln in split_lines(old or ""):
+        if _ANY_HEADER.match(ln):
+            inside = bool(_FEATURES_HEADER.match(ln))
+        elif inside and _FEATURES_KEY_LINE.match(ln):
+            val = ln.split("=", 1)[1].split("#", 1)[0].strip()
+            return val if val in ("true", "false") else "other"
+    return "absent"
+
+
+def codex_features(old):
+    """config.toml text with [features] daemon_auto_start = false added, marker comment above the
+    key. A key already set (to anything) is left alone: the text is returned unchanged."""
+    if features_state(old) != "absent":
+        return old
+    lines = split_lines(old or "")
+    add = [FEATURES_COMMENT + "\n", "%s = false\n" % FEATURES_KEY]
+    for i, ln in enumerate(lines):
+        if _FEATURES_HEADER.match(ln):
+            j = i + 1
+            while j < len(lines) and not _ANY_HEADER.match(lines[j]):
+                j += 1
+            end = i + 1   # just past the table's last key line (a trailing comment block stays below)
+            for k in range(i + 1, j):
+                if lines[k].strip() and not lines[k].lstrip().startswith("#"):
+                    end = k + 1
+            if end and not lines[end - 1].endswith("\n"):
+                lines[end - 1] += "\n"
+            return "".join(lines[:end] + add + lines[end:])
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
+    if lines and lines[-1].strip():
+        lines.append("\n")
+    return "".join(lines + [FEATURES_TABLE + "\n"] + add)
+
+
+def cmd_codex_features(path, dry, status=False):
+    old = load_existing(path)
+    if status:
+        print(features_state(old))
+        return 0
+    new = codex_features(old)
+    if new == old:
+        print("unchanged: %s (%s is already set; left as it is)" % (tilde(path), FEATURES_KEY))
+        return 0
+    try:
+        import tomllib
+    except ImportError:
+        tomllib = None
+    if tomllib is not None:
+        try:
+            ok = tomllib.loads(new).get("features", {}).get(FEATURES_KEY) is False
+        except Exception as exc:
+            raise RulesError("the edited config.toml would not parse (%s); nothing written" % exc)
+        if not ok:
+            raise RulesError("the edited config.toml would not have [features] %s = false; nothing "
+                             "written" % FEATURES_KEY)
+    return finish(path, old, new, dry, "set %s in" % FEATURES_KEY)
+
+
 def profile_text(name, models=None):
     model, effort, why = _profiles(codex_models(models))[name]
     return '# Codex profile: %s\nmodel = "%s"\nmodel_reasoning_effort = "%s"\n' % (why, model, effort)
@@ -1197,6 +1301,57 @@ def _selftest():
         none = os.path.join(tmp, "sub", "config.toml")
         quiet(lambda: cmd_codex_defaults(none, False))
         check("defaults create a missing config", 'model = "%s"' % DEFAULT_MODEL in open(none).read())
+
+        # codex-features
+        try:
+            import tomllib as _tl
+        except ImportError:
+            _tl = None
+        fcfg = os.path.join(tmp, "features", "config.toml")
+        quiet(lambda: cmd_codex_features(fcfg, False))
+        ft = open(fcfg).read()
+        check("features: a missing config gets the table, the marker above the key",
+              ft == "[features]\n%s\n%s = false\n" % (FEATURES_COMMENT, FEATURES_KEY))
+        rc, out = quiet(lambda: cmd_codex_features(fcfg, False))
+        check("features: a second run is a no-op (already set)", "already set" in out and open(fcfg).read() == ft)
+        open(fcfg, "w").write('model = "m"\n\n[tui]\nx = 1\n')
+        quiet(lambda: cmd_codex_features(fcfg, True))
+        check("features: dry run writes nothing", open(fcfg).read() == 'model = "m"\n\n[tui]\nx = 1\n' and not baks(fcfg))
+        quiet(lambda: cmd_codex_features(fcfg, False))
+        ft = open(fcfg).read()
+        check("features: appended table after existing ones, one blank line between, backup kept",
+              ft == 'model = "m"\n\n[tui]\nx = 1\n\n[features]\n%s\n%s = false\n' % (FEATURES_COMMENT, FEATURES_KEY)
+              and len(baks(fcfg)) == 1)
+        open(fcfg, "w").write('[features]\nother = true\n# note\n\n[tui]\nx = 1\n')
+        quiet(lambda: cmd_codex_features(fcfg, False))
+        ft = open(fcfg).read()
+        check("features: an existing [features] table gets the key after its last key",
+              ft == '[features]\nother = true\n%s\n%s = false\n# note\n\n[tui]\nx = 1\n' % (FEATURES_COMMENT, FEATURES_KEY))
+        if _tl:
+            d = _tl.loads(ft)
+            check("features: result parses with both keys", d["features"] == {"other": True, FEATURES_KEY: False}
+                  and d["tui"] == {"x": 1})
+        for val in ("true", "false"):
+            orig = '[features]\n%s = %s\n' % (FEATURES_KEY, val)
+            open(fcfg, "w").write(orig)
+            rc, out = quiet(lambda: cmd_codex_features(fcfg, False))
+            check("features: an explicit %s is left untouched" % val, "already set" in out and open(fcfg).read() == orig)
+        open(fcfg, "w").write('[features]\nother = 1')
+        quiet(lambda: cmd_codex_features(fcfg, False))
+        check("features: a table with no final newline still gets a clean edit",
+              open(fcfg).read() == '[features]\nother = 1\n%s\n%s = false\n' % (FEATURES_COMMENT, FEATURES_KEY))
+        rc, out = quiet(lambda: cmd_codex_features(fcfg, False, status=True))
+        check("features: --status prints false", out.strip() == "false")
+        for spelling in ('features.web_search = true\n', 'features.daemon_auto_start = true\n',
+                         'features = { web_search = true }\n', '[ features ]\nx = 1\n',
+                         '["features"]\nx = 1\n', "['features']\nx = 1\n", '[features.x]\ny = 1\n',
+                         'a = 1\n\n[features.x]\ny = 1\n'):
+            open(fcfg, "w").write(spelling)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = main(["codex-features", "--config", fcfg])
+            check("features: refuses %r (rc nonzero, file untouched, says how to set it)" % spelling,
+                  rc != 0 and open(fcfg).read() == spelling and "codex features disable daemon_auto_start" in err.getvalue())
 
         # F1: defaults never land inside environment_render's block (it is rewritten on apply)
         import environment_render as er
@@ -1691,6 +1846,11 @@ def main(argv=None):
     p.add_argument("--config", required=True)
     p.add_argument("--dry-run", "-n", action="store_true")
     p.add_argument("--yes", "-y", action="store_true")
+    p = sub.add_parser("codex-features")
+    p.add_argument("--config", required=True)
+    p.add_argument("--dry-run", "-n", action="store_true")
+    p.add_argument("--status", action="store_true", help="print false, true, other or absent; change nothing")
+    p.add_argument("--yes", "-y", action="store_true")
     p = sub.add_parser("profiles")
     p.add_argument("--dir", required=True)
     p.add_argument("--dry-run", "-n", action="store_true")
@@ -1719,6 +1879,8 @@ def main(argv=None):
             return cmd_global_import(args.file, args.dry_run)
         if args.cmd == "codex-defaults":
             return cmd_codex_defaults(args.config, args.dry_run)
+        if args.cmd == "codex-features":
+            return cmd_codex_features(args.config, args.dry_run, args.status)
         if args.cmd == "profiles":
             return cmd_profiles(args.dir, args.dry_run)
     except RulesError as exc:

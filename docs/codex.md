@@ -261,10 +261,18 @@ goes to Claude panes only: Codex rejects one it does not know and leaves it type
 Sending FROM Codex works when Codex is started with `codex --no-daemon`, and each send is
 approved to run outside the sandbox. `send` names the sender by asking tmux about its own
 pane, so it needs both:
-- **`--no-daemon`:** by default every Codex session runs its commands in one shared
-  background process (`codex app-server`) that may have started outside tmux, so a command
-  has no `TMUX_PANE` and cannot say which session is sending. With `--no-daemon`, commands
-  run from the pane and keep it.
+- **`--no-daemon`, or `daemon_auto_start = false`:** by default every Codex session runs its
+  commands in one shared background process (`codex app-server`) that may have started outside
+  tmux, so a command has no `TMUX_PANE` and cannot say which session is sending. With
+  `--no-daemon`, commands run from the pane and keep it. The setting that makes a plain `codex`
+  do the same is `daemon_auto_start = false` under `[features]` in `~/.codex/config.toml`:
+  `install.sh --codex` offers it (`[Y/n]`, default yes; `--yes` sets it) and writes the key
+  directly, never by running `codex`. `codex features disable daemon_auto_start` is the one-time
+  per-machine form of the same setting, and `uninstall` removes the line when its session-notes
+  marker comment is still above it. A daemon that is already running is still joined by a new
+  `codex`, so stop it once (`pkill -f "codex app-server"`); the install's closing "Left for you"
+  block says so when it sees one. The first nudge to a freshly launched Codex pane uses the pull
+  form until the pane registry has seen its hooks run (by design); later nudges are inline.
 - **Approval outside the sandbox:** the sandbox refuses the tmux socket, so the lookup fails
   inside it. Approve the send when Codex asks, or let `environment_render.py apply --target
   codex` add the allow rule for `<bin>/session_bus.py send` (see Auto-review below). That rule
@@ -446,8 +454,8 @@ frontmatter, and on an `--index-line` marks the hook `[harness]`.
   the hooks must be trusted. There is no `$handoff` skill: Claude Code has none either, the
   command is the interface.
 - Bus mail rides the prompt hook only when the hook runs inside the pane (`codex --no-daemon`,
-  or `codex features disable daemon_auto_start`, which sets it under `[features]` in
-  `config.toml`); otherwise it is pulled.
+  or `daemon_auto_start = false` under `[features]` in `config.toml`, which `install.sh --codex`
+  offers and `codex features disable daemon_auto_start` also sets); otherwise it is pulled.
   The desktop app has no pane, so it receives no bus mail.
 - An untrusted hook does not run and says nothing. If time stamps or bus mail never appear,
   check `/hooks` first.
