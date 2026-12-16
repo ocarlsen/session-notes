@@ -28,6 +28,10 @@
 #     of the checkout without .git
 #   - with --codex, also sets Codex's default model and reasoning effort when unset, and
 #     offers build and review profiles (codex -p build, codex -p review)
+#   - with --codex, asks [Y/n] (default yes; --yes sets it) to set [features] daemon_auto_start = false
+#     in ~/.codex/config.toml, so Codex runs hooks inside each pane and the session bus works
+#     (written directly, never by running codex; uninstall removes the marked line)
+#   - ends with a "Left for you:" block listing anything left undone, each with its command
 #   - offers a blank copy of the environment file (templates/environment.md) that describes your
 #     setup to both agents' auto-approval reviewers; it never applies it, `bin/environment_render.py
 #     apply` does, after showing a diff
@@ -136,14 +140,27 @@ SKIPPED=""
 note_skip() { SKIPPED="$SKIPPED$(tilde "$1")
 "; }
 
-print_skipped() {
-  [ -n "$SKIPPED" ] || return 0
-  echo
-  echo "Not linked (a real file or a foreign symlink is in the way):"
-  printf '%s' "$SKIPPED" | sed 's/^/  /'
-  echo "To install these, move each aside (or remove the foreign symlink) and run install.sh again."
+# Everything else a run left undone: one "title" line, then its command indented under it.
+LEFT=""
+note_left() {  # note_left TITLE COMMAND
+  LEFT="$LEFT- $1
+    $2
+"
 }
-trap 'rc=$?; print_skipped; exit $rc' EXIT
+
+# The end-of-run "Left for you:" block (from the EXIT trap): every link skipped and every offer
+# declined or not applied, each with the command that finishes it. Silent when nothing is left.
+print_left() {
+  [ -n "$SKIPPED$LEFT" ] || return 0
+  echo
+  echo "Left for you:"
+  if [ -n "$SKIPPED" ]; then
+    echo "- Not linked (a real file or a foreign symlink is in the way); move each aside (or remove the foreign symlink) and run install.sh again:"
+    printf '%s' "$SKIPPED" | sed 's/^/    /'
+  fi
+  printf '%s' "$LEFT"
+}
+trap 'rc=$?; print_left; exit $rc' EXIT
 
 link() {  # link SRC DEST: create or refresh a symlink, never clobber a real file
   src=$1 dest=$2
@@ -182,6 +199,13 @@ ask() {  # ask QUESTION: 0 on a yes. --yes answers yes; no answer means no.
   printf '%s [y/N] ' "$1"
   read -r answer || answer=""
   case "$answer" in y|Y|yes|YES|Yes) return 0 ;; *) return 1 ;; esac
+}
+
+ask_yes() {  # ask_yes QUESTION: like ask, but the default is yes ([Y/n]; Enter = yes); no answer at all (EOF) means no.
+  if [ "$YES" = 1 ]; then echo "$1 [Y/n] y"; return 0; fi
+  printf '%s [Y/n] ' "$1"
+  read -r answer || answer="n"
+  case "$answer" in ""|y|Y|yes|YES|Yes) return 0 ;; *) return 1 ;; esac
 }
 
 count() { set -- $1; echo $#; }
@@ -225,6 +249,46 @@ offer() {
     cmd="python3 $(shq "$REPO/bin/rules_block.py")"
     for a in "$@"; do cmd="$cmd $(shq "$a")"; done
     echo "To apply: $cmd"
+  fi
+}
+
+# --codex: run Codex hooks in each pane. Without [features] daemon_auto_start = false a plain `codex`
+# runs every pane's commands in one shared background app-server, so a send from Codex has no
+# TMUX_PANE and a staged handoff's in-pane prompt hook never runs. Written straight into
+# config.toml (bin/rules_block.py codex-features); the codex binary is never run. Default yes.
+daemon_running() {  # a managed Codex app-server is up (never runs codex itself)
+  if command -v pgrep >/dev/null 2>&1; then pgrep -f "codex app-server" >/dev/null 2>&1; return $?; fi
+  ps -axo command 2>/dev/null | grep '[c]odex app-server' >/dev/null 2>&1
+}
+
+DAEMON_CMD="codex features disable daemon_auto_start"
+offer_daemon() {
+  echo
+  echo "Run Codex's hooks inside each pane ([features] daemon_auto_start = false in $(tilde "$CT")):"
+  echo "  Codex then runs each pane's commands in that pane, not in one shared background app-server."
+  echo "  The session bus needs that: a send from Codex needs its pane, and a staged handoff needs the prompt hook."
+  echo "  Undo: \`codex features enable daemon_auto_start\`; uninstall removes the marked line."
+  if ! out=$(python3 "$REPO/bin/rules_block.py" codex-features --config "$CT" --dry-run); then
+    echo "$out"; echo "Skipped (see above)."
+    [ "$DRY" = 1 ] || note_left "Codex still runs hooks in the shared daemon (the config could not be edited, see above); to set it by hand:" "$DAEMON_CMD"
+    return 0
+  fi
+  echo "$out"
+  if printf '%s\n' "$out" | grep -q '^unchanged:'; then :
+  elif [ "$ASK" = 1 ]; then
+    if ask_yes "Set it (keeping a timestamped backup)?"; then
+      python3 "$REPO/bin/rules_block.py" codex-features --config "$CT" || {
+        echo "Failed (see above)."; note_left "Codex still runs hooks in the shared daemon (the edit failed); to set it by hand:" "$DAEMON_CMD"; }
+    else
+      echo "Skipped."; note_left "Codex runs hooks in the shared daemon, so the bus cannot reach its panes; to run them in each pane:" "$DAEMON_CMD"
+    fi
+  else
+    echo "To apply: python3 $(shq "$REPO/bin/rules_block.py") codex-features --config $(shq "$CT")"
+    [ "$DRY" = 1 ] || note_left "Codex runs hooks in the shared daemon, so the bus cannot reach its panes; to run them in each pane:" "$DAEMON_CMD"
+  fi
+  if [ "$DRY" = 0 ] && [ "$(python3 "$REPO/bin/rules_block.py" codex-features --config "$CT" --status 2>/dev/null)" = false ] && daemon_running; then
+    echo "A Codex app-server is already running; a new codex still joins it until it is stopped."
+    note_left "A running Codex app-server is still joined by every new codex; stop it once:" 'pkill -f "codex app-server"'
   fi
 }
 
@@ -579,6 +643,7 @@ RULE
   echo
   echo "Default model and effort for $(tilde "$CT"), only where unset:"
   offer "Set them (keeping a timestamped backup)?" codex-defaults --config "$CT"
+  offer_daemon
   echo
   echo "Profiles for sub-agent roles in $(tilde "$CODEX_DIR") (codex -p build, codex -p review; never overwritten):"
   offer "Create the missing ones?" profiles --dir "$CODEX_DIR"
@@ -587,9 +652,11 @@ RULE
 Trust new or changed hooks: /hooks in the Codex CLI, or Settings > Hooks in the desktop app.
 Codex trusts the exact hook definition, so any change to an entry (even its timeout) may need
 trusting again; an untrusted hook silently does not run.
-Bus mail rides the next prompt when the hook runs inside the pane (`codex --no-daemon`, or
-`codex features disable daemon_auto_start`, which sets it under [features] in config.toml);
-otherwise bus_nudge falls back to the pull line.
+Bus mail rides the next prompt when the hook runs inside the pane: `daemon_auto_start = false`
+under [features] in config.toml (set above, or by `codex features disable daemon_auto_start`) or
+`codex --no-daemon` for one launch; otherwise bus_nudge falls back to the pull line. A daemon
+that is already running is still joined: stop it once. The first nudge to a freshly launched
+Codex pane uses the pull line until its hooks have run once (by design).
 Details: docs/codex.md
 TXT
   offer_environment

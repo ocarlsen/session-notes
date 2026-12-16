@@ -74,6 +74,7 @@ full|tests/test_snippets.py||
 full|tests/test_codex_bus_text.py||
 nook|tests/test_hooks.py||
 nook|tests/test_install_codex.py||
+nook|tests/test_codex_features.py||
 nook|tests/test_install_agents.py||
 nook|tests/test_install_checks.py||
 nook|tests/test_uninstall.py||
