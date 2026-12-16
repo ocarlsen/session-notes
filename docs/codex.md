@@ -266,7 +266,7 @@ pane, so it needs both:
   tmux, so a command has no `TMUX_PANE` and cannot say which session is sending. With
   `--no-daemon`, commands run from the pane and keep it. The setting that makes a plain `codex`
   do the same is `daemon_auto_start = false` under `[features]` in `~/.codex/config.toml`:
-  `install.sh --codex` offers it (`[Y/n]`, default yes; `--yes` sets it) and writes the key
+  `install.sh --codex` offers it (`[y/N]` like the other edits; `--yes` sets it, and if declined the closing "Left for you" block gives the one-time command) and writes the key
   directly, never by running `codex`. `codex features disable daemon_auto_start` is the one-time
   per-machine form of the same setting, and `uninstall` removes the line when its session-notes
   marker comment is still above it. A daemon that is already running is still joined by a new

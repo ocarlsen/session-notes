@@ -28,7 +28,7 @@
 #     of the checkout without .git
 #   - with --codex, also sets Codex's default model and reasoning effort when unset, and
 #     offers build and review profiles (codex -p build, codex -p review)
-#   - with --codex, asks [Y/n] (default yes; --yes sets it) to set [features] daemon_auto_start = false
+#   - with --codex, asks [y/N] like the other edits (--yes sets it) to set [features] daemon_auto_start = false
 #     in ~/.codex/config.toml, so Codex runs hooks inside each pane and the session bus works
 #     (written directly, never by running codex; uninstall removes the marked line)
 #   - ends with a "Left for you:" block listing anything left undone, each with its command
@@ -201,13 +201,6 @@ ask() {  # ask QUESTION: 0 on a yes. --yes answers yes; no answer means no.
   case "$answer" in y|Y|yes|YES|Yes) return 0 ;; *) return 1 ;; esac
 }
 
-ask_yes() {  # ask_yes QUESTION: like ask, but the default is yes ([Y/n]; Enter = yes); no answer at all (EOF) means no.
-  if [ "$YES" = 1 ]; then echo "$1 [Y/n] y"; return 0; fi
-  printf '%s [Y/n] ' "$1"
-  read -r answer || answer="n"
-  case "$answer" in ""|y|Y|yes|YES|Yes) return 0 ;; *) return 1 ;; esac
-}
-
 count() { set -- $1; echo $#; }
 
 # link_commands: symlink each command in $TOOLS into $BIN_DIR (one step, one question), then say
@@ -276,7 +269,7 @@ offer_daemon() {
   echo "$out"
   if printf '%s\n' "$out" | grep -q '^unchanged:'; then :
   elif [ "$ASK" = 1 ]; then
-    if ask_yes "Set it (keeping a timestamped backup)?"; then
+    if ask "Set it (keeping a timestamped backup)?"; then
       python3 "$REPO/bin/rules_block.py" codex-features --config "$CT" || {
         echo "Failed (see above)."; note_left "Codex still runs hooks in the shared daemon (the edit failed); to set it by hand:" "$DAEMON_CMD"; }
     else

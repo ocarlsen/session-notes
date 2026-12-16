@@ -198,7 +198,7 @@ Codex keeps its own store under `~/.codex/session-notes`, separate from Claude's
 turn on the shared store (below), and the tools refuse a Codex path under `~/.claude`. The
 three `tmux` commands are Claude Code only for now, but `bcast` and the bus reach Codex panes
 too: with `daemon_auto_start = false` under `[features]` in `~/.codex/config.toml` (the install offers
-it, default yes; `codex features disable daemon_auto_start` is the one-time per-machine form) or `codex --no-daemon`, bus mail arrives on the next
+it, asked `[y/N]` like the other edits, `--yes` sets it; `codex features disable daemon_auto_start` is the one-time per-machine form) or `codex --no-daemon`, bus mail arrives on the next
 prompt like it does in Claude Code; otherwise `bus_nudge` asks the idle pane to pull its inbox. A Codex
 app-server that is already running is still joined by a new `codex`, so stop it once. The first nudge to a freshly
 launched Codex pane uses the pull form until the pane registry has seen its hooks run (by design).
@@ -210,7 +210,7 @@ It asks `[y/N]` before each edit, as above, and never creates `~/.claude`. Beyon
 
 - `~/.codex/hooks.json` gets the boot load and the pane registry (SessionStart), `time_sense`, bus mail and `merge_consent` (UserPromptSubmit, with bus mail also on Stop), `checkout_guard` (PreToolUse) and the em-dash guard (PostToolUse). On Claude, `sh install.sh --claude` registers them too.
 - One marked block in `~/.codex/AGENTS.md` holds the session-notes lines and the same standing rules. They come in together, so there is no way to take one without the other.
-- `~/.codex/config.toml` gets `model` and `model_reasoning_effort` (`gpt-6.2-astra`, `medium`) where unset, `[features] daemon_auto_start = false` (asked `[Y/n]`, default yes, so hooks run in each pane and the bus works; written directly, with a marker comment that uninstall looks for), a `[shell_environment_policy]` entry, and the `[sandbox_workspace_write]` `writable_roots`. It also creates `build` and `review` profiles in `~/.codex` where missing.
+- `~/.codex/config.toml` gets `model` and `model_reasoning_effort` (`gpt-6.2-astra`, `medium`) where unset, `[features] daemon_auto_start = false` (asked `[y/N]` like the other edits, `--yes` sets it; if declined, the closing "Left for you" block gives the one-time command; written directly, with a marker comment that uninstall looks for), a `[shell_environment_policy]` entry, and the `[sandbox_workspace_write]` `writable_roots`. It also creates `build` and `review` profiles in `~/.codex` where missing.
 - `~/.codex/rules/default.rules` gets an allow rule for `python3 <repo>/bin/codex_save.py commit` (a prefix rule, so it also allows that command with more arguments), so the app stops asking on each memory save.
 - A launcher script, `~/.local/bin/session-notes`, which every hook runs through.
 - The same state-home and environment-file questions as above, and the two macOS job questions (the nightly memory checks and the `bus_nudge` loop).

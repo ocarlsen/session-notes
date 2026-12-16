@@ -263,10 +263,8 @@ def main():
                 if not chunk:
                     break
                 seen += chunk
-            # the driver answers every question, default-yes ones included (#331)
-            nq = seen.count(b"[y/N]") + seen.count(b"[Y/n]")
-            if nq > last:     # answer each question with a bare Enter
-                last = nq
+            if seen.count(b"[y/N]") > last:     # answer each question with a bare Enter
+                last = seen.count(b"[y/N]")
                 os.write(mfd, b"\n")
         if proc.poll() is None:
             proc.kill()

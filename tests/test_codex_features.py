@@ -165,12 +165,12 @@ def main():
               r.stdout.count("Not linked") == 1 and "    %s/bin/wt\n" % "~" in lb.replace(home, "~")
               and "run install.sh again" in lb, lb)
 
-        # 5. a real terminal (pty): Enter to every question, or "n" at the daemon question only
+        # 5. a real terminal (pty): Enter to every question, or "y" at the daemon question only
         import pty
         import select
         import time
 
-        def pty_install(home, no_at_daemon):
+        def pty_install(home, yes_at_daemon):
             os.makedirs(os.path.join(home, ".codex"))
             stub("pgrep", "exit 1")
             cfg = os.path.join(tmp, "sn-config-pty.toml")
@@ -193,35 +193,36 @@ def main():
                     if not chunk:
                         break
                     seen += chunk
-                nq = seen.count(b"[y/N]") + seen.count(b"[Y/n]")
+                nq = seen.count(b"[y/N]")
                 if nq > last:   # a question was just printed: answer it
                     last = nq
-                    asking_daemon = seen.rstrip().endswith(b"Set it (keeping a timestamped backup)? [Y/n]")
-                    os.write(mfd, b"n\n" if (no_at_daemon and asking_daemon) else b"\n")
+                    asking_daemon = seen.rstrip().endswith(b"Set it (keeping a timestamped backup)? [y/N]")
+                    os.write(mfd, b"y\n" if (yes_at_daemon and asking_daemon) else b"\n")
             if proc.poll() is None:
                 proc.kill()
             proc.wait()
             os.close(mfd)
             return proc.returncode, seen.decode("utf-8", "replace")
 
-        for label, no in (("bare Enter", False), ('"n" + Enter', True)):
-            home = os.path.join(tmp, "home-pty-" + ("n" if no else "enter"))
-            rc, text = pty_install(home, no)
+        for label, yes in (("bare Enter", False), ('"y" + Enter', True)):
+            home = os.path.join(tmp, "home-pty-" + ("y" if yes else "enter"))
+            rc, text = pty_install(home, yes)
             ctp = os.path.join(home, ".codex", "config.toml")
             cfgtxt = open(ctp).read() if os.path.exists(ctp) else ""
             lb = left_block(text)
-            check("a real terminal, %s at the daemon question: asked as [Y/n]" % label,
-                  rc == 0 and "Set it (keeping a timestamped backup)? [Y/n]" in text, text[-500:])
-            if no:
-                check("a real terminal, \"n\": config.toml has no daemon_auto_start",
-                      "daemon_auto_start" not in cfgtxt, cfgtxt)
-                check("a real terminal, \"n\": Left for you shows the codex features command",
-                      "codex features disable daemon_auto_start" in lb, text[-500:])
-            else:
-                check("a real terminal, bare Enter: the marked key is set",
+            check("a real terminal, %s at the daemon question: asked as [y/N]" % label,
+                  rc == 0 and "Set it (keeping a timestamped backup)? [y/N]" in text, text[-500:])
+            check("a real terminal, %s: [Y/n] appears nowhere in the output" % label, "[Y/n]" not in text, text[-500:])
+            if yes:
+                check("a real terminal, \"y\": the marked key is set",
                       rules_block.FEATURES_COMMENT + "\n" + KEY in cfgtxt, cfgtxt)
-                check("a real terminal, bare Enter: Left for you has no daemon-command item",
+                check("a real terminal, \"y\": Left for you has no daemon-command item",
                       "disable daemon_auto_start" not in lb and "pkill" not in text, lb)
+            else:
+                check("a real terminal, bare Enter: config.toml has no daemon_auto_start",
+                      "daemon_auto_start" not in cfgtxt, cfgtxt)
+                check("a real terminal, bare Enter: Left for you shows the codex features command",
+                      "codex features disable daemon_auto_start" in lb, text[-500:])
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print("\n%s" % ("all passed" if not FAILS else "FAILED: %d: %s" % (len(FAILS), "; ".join(FAILS))))
