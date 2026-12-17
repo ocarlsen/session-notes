@@ -1463,18 +1463,21 @@ def cmd_decline(args, undo):
     return 0
 
 
-def _fits_codex_pack(cfg, scope, over=None):
-    """True when the scope's merged store, as it would be after `migrate`, loads into Codex's boot
-    pack without a dropped or truncated file. Writes only a temp dir (removed here)."""
+def _pack_status(cfg, scope, over=None):
+    """How the scope's merged store, as it would be after `migrate`, fares: ("ok", None) when it loads
+    into Codex's boot pack without a dropped or truncated file, ("problems", [str]) when `build`
+    reports problems (a stray non-.md file in an old store, say), ("too_big", (cap, [file names])) when
+    the pack would drop or cut those files, or ("unknown", None) when the trial could not be set up.
+    Writes only a temp dir (removed here)."""
     stores = legacy_stores(cfg, scope, over)
     if not any(has_memory_files(scope, stores[a]) for a in HARNESSES):
-        return True     # nothing to merge: the pack only gains an empty store
+        return "ok", None     # nothing to merge: the pack only gains an empty store
     outputs, _report, problems = build(cfg, scope, over=over)
     # an agent that never ran here has no store folder: that is an empty side, not a refusal
     gone = [missing_store_problem(a, stores[a]) for a in HARNESSES if not os.path.isdir(stores[a])]
     problems = [p for p in problems if p not in gone]
     if problems:
-        return False
+        return "problems", problems
     here = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
     saved = os.environ.get("SESSION_NOTES_AGENT")
     sys.path.insert(0, os.path.join(here, "hooks"))
@@ -1495,24 +1498,41 @@ def _fits_codex_pack(cfg, scope, over=None):
         trial = copy.deepcopy(ccfg)
         mine = next((s for s in trial["scopes"] if s["name"] == scope["name"]), None)
         if mine is None:
-            return False
+            return "unknown", None
         # NOTE: the real shared store path differs from this temp path in length, and plan_context
         # prints the store path into its headers, so a store within a few dozen characters of the cap
         # can be judged either way
         mine["shared_store"], mine["store"] = True, tmp
         _text, entries = css.plan_context(scope["root"], trial)
         real = os.path.realpath(tmp)
-        return not any(e["status"] in ("dropped", "truncated")
-                       for e in entries if os.path.realpath(e["path"]).startswith(real + os.sep))
+        cut = [os.path.basename(e["path"]) for e in entries
+               if e["status"] in ("dropped", "truncated") and os.path.realpath(e["path"]).startswith(real + os.sep)]
+        return ("too_big", (trial["agent"]["codex_boot_bytes"], cut)) if cut else ("ok", None)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+HOWTO = "docs/tools.md#turn-on-the-shared-store-for-a-project"
+
+
+def _offer_pair(user, me, n, cmds):
+    """(user text, model text) for the offer. The user text is plain words and goes to the user. The
+    model text is the same text plus the exact commands and the how-to pointer, because only the model
+    runs them (and only when the user asks)."""
+    model = (user + "\nFor the model, not the user: run nothing until the user asks. " + "".join(c + " " for c in cmds)
+             + "Not now: python3 %s decline --scope %s (undo: undecline). How-to: %s in the session-notes repo."
+             % (me, n, HOWTO))
+    return user, model
+
+
 def offer_line(cfg, cwd):
-    """The ONE line offering the shared store to a session started in `cwd`, else None. THE
-    eligibility rule: both agents are installed (not single_agent), cwd is in a configured scope that
-    does not use the shared store, is not isolated, has not set shared_store_offer = false, was not
-    declined, and its merged store would load whole into Codex's boot pack. A scope with a custom
+    """The shared-store offer for a session started in `cwd`, as a (user text, model text) pair, else
+    None. The user text is plain words (what to ask the model for); the model text adds the exact
+    commands and the how-to pointer. THE eligibility rule: both agents are installed (not
+    single_agent), cwd is in a configured scope that does not use the shared store, is not isolated,
+    has not set shared_store_offer = false, and was not declined. An eligible scope is NEVER silent:
+    when `build` reports problems, or the merged store would not load whole into Codex's boot pack, the
+    line says what blocks it and to ask the model to fix that and migrate. A scope with a custom
     Claude `store` is judged on that store, and the plan command pre-fills it. An unreadable
     custom-store ledger (and no migration record) gets a line naming the ledger instead.
     Never raises: any error means no offer."""
@@ -1527,14 +1547,16 @@ def offer_line(cfg, cwd):
             return None
         me = shlex.quote(os.path.realpath(__file__))
         n = shlex.quote(scope["name"])
-        decline = "Not now: python3 %s decline --scope %s." % (me, n)
+        skip = "Not now: ask me to skip it."
         found = _old_store_findings(cfg, scope)
         if found["ledger_error"] and _read_migration_manifest(scope["store"]) is None:
             # the plan would refuse on the ledger, so say so here rather than go silent
-            return ("This scope (%s) does not use the shared store, and the custom-store ledger %s is "
-                    "unreadable (%s), so an old custom `store` cannot be ruled out. Fix or delete that file (it "
-                    "only remembers which custom `store` paths a scope used). %s"
-                    % (scope["name"], ledger_path(cfg), found["ledger_error"], decline))
+            return _offer_pair(
+                "This project (%s) does not use the shared store, and the custom-store ledger %s is "
+                "unreadable (%s), so an old custom `store` cannot be ruled out. Fix or delete that file (it "
+                "only remembers which custom `store` paths a scope used): ask me to do it, then ask me to "
+                "migrate %s. %s" % (scope["name"], ledger_path(cfg), found["ledger_error"], scope["name"], skip),
+                me, n, [])
         custom = scope.get("custom_claude_store") or ""
         over = {"claude": custom} if custom else None
         if not custom:
@@ -1544,21 +1566,48 @@ def offer_line(cfg, cwd):
                 over = {"claude": found["recorded"][0]}
         if recorded_conflict(cfg, scope, over, quiet=True):
             return None     # another old Claude store has content: the plan would refuse, and "empty" would be false
-        if not _fits_codex_pack(cfg, scope, over):
+        status, detail = _pack_status(cfg, scope, over)
+        if status == "unknown":
             return None
-        drop = " (opting in means dropping its `store` key; the plan command already names the old store)" if custom else ""
-        stores = legacy_stores(cfg, scope, over)
-        if not any(has_memory_files(scope, stores[a]) for a in HARNESSES):
-            return ("This scope (%s) keeps separate Claude and Codex memory; both stores are empty, so there is "
-                    "nothing to copy. To share one store from the start, set `shared_store = true` in the scope's "
-                    "[[scopes]] entry%s, then run: python3 %s settings-line --scope %s. %s"
-                    % (scope["name"], " and drop its `store` key" if custom else "", me, n, decline))
         # the same pasteable builder the unmigrated refusal uses (it adds --<agent>-store "$(mktemp -d)"
         # for an agent that never had a store folder, and --claude-store "<custom>" for a custom store);
         # plan takes those flags too
-        plan = migrate_command(scope["name"], cfg, scope, over=over).replace(" migrate --scope ", " plan --scope ", 1)
-        return ("This scope (%s) keeps separate Claude and Codex memory; one shared store would fit the "
-                "Codex pack%s. Preview: %s. %s" % (scope["name"], drop, plan, decline))
+        migrate = migrate_command(scope["name"], cfg, scope, over=over)
+        plan = migrate.replace(" migrate --scope ", " plan --scope ", 1)
+        stores = legacy_stores(cfg, scope, over)
+        empty = status == "ok" and not any(has_memory_files(scope, stores[a]) for a in HARNESSES)
+        drop = " (Opting in means dropping its custom `store` key; the plan command already names the old store.)" if custom else ""
+        optin = ("Migrating needs `shared_store = true` in the scope's [[scopes]] entry first (the user edits "
+                 "the config; `settings-line` prints the Claude settings after).")
+        if status == "problems":
+            first = detail[0]
+            return _offer_pair(
+                "This project (%s) keeps separate Claude and Codex memory, but sharing is blocked: %d problem%s "
+                "in the old stores, the first is: %s. Ask me to fix that and migrate %s. %s"
+                % (scope["name"], len(detail), "" if len(detail) == 1 else "s", first, scope["name"], skip),
+                me, n, ["Check with: %s. Fix every problem it lists, then migrate: %s." % (plan, migrate), optin + drop])
+        if status == "too_big":
+            cap, cut = detail
+            return _offer_pair(
+                "This project (%s) keeps separate Claude and Codex memory, but sharing is blocked: the merged "
+                "memory is too big for Codex's boot pack (limit %d bytes; %s would be cut). Ask me to trim that "
+                "and migrate %s. %s" % (scope["name"], cap, ", ".join(sorted(set(cut))), scope["name"], skip),
+                me, n, ["Check with: %s (a dry run). Trim the named file(s), then migrate: %s." % (plan, migrate),
+                        optin + drop])
+        if empty:
+            return _offer_pair(
+                "This project (%s) keeps separate Claude and Codex memory; both are empty, so there is nothing "
+                "to copy. To share one memory from the start, just ask me to turn on the shared store for %s. %s"
+                % (scope["name"], scope["name"], skip),
+                me, n, ["Nothing to copy, so there is no preview or migration step: set `shared_store = true` in the scope's "
+                        "[[scopes]] entry%s, then run: python3 %s settings-line --scope %s."
+                        % (" and drop its `store` key" if custom else "", me, n)])
+        return _offer_pair(
+            "This project (%s) keeps separate Claude and Codex memory. To share one memory between them, just "
+            "ask me to migrate %s to the shared store.%s %s"
+            % (scope["name"], scope["name"],
+               " (Its custom `store` setting would be dropped.)" if custom else "", skip),
+            me, n, ["Preview: %s." % plan, "Migrate after the user's yes: %s." % migrate, optin + drop])
     except Exception:
         return None
 
