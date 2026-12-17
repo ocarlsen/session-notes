@@ -473,9 +473,12 @@ holds RESUME.md, MEMORY.md and the memory files. It is data, not state: outside 
 home, and outside the state dir, which holds no memory.
 
 - **Opt-in, per scope.** Sharing sends Claude-side memory to a second vendor at every Codex boot.
-  The default is off and a non-opted scope is byte-for-byte what it was. An isolated scope
-  (`live` other than `shared`) with `shared_store = true`, or one that also sets `store`, is a
-  config error at load, never a silent downgrade.
+  The default is off and a non-opted scope is byte-for-byte what it was. A scope with
+  `live = "none"` and `shared_store = true`, or any scope that also sets `store`, is a config
+  error at load, never a silent downgrade. A scope with `live = "own"` may opt in: `live` controls
+  the live-context feed, store sharing between your own agents is a separate axis, so the scope keeps
+  its own live file and still shares its memory between Claude Code and Codex. Sharing a scope's
+  store means the other agent reads that memory.
 - **One resolver.** `notes_config.store_for(scope, agent, cfg)` returns the shared path for an
   opted-in scope for both agents and today's per-agent store otherwise. The resolved scope's
   `store` is its result, so every reader and writer (`codex_save`, the Codex SessionStart hook,
@@ -498,7 +501,7 @@ home, and outside the state dir, which holds no memory.
   the model the same words plus the exact `plan`, `migrate`, `decline` and `settings-line` commands
   and a pointer to [Turn on the shared store for a project](#turn-on-the-shared-store-for-a-project)
   as `additionalContext`; Codex has only `additionalContext`, so it gets the model text. Offered only
-  when the scope is not `shared_store = true`, not isolated (`live` is `shared`), does not set
+  when the scope is not `shared_store = true`, does not have `live = "none"`, does not set
   `shared_store_offer = false`, and has not been declined (`shared_store.py decline --scope NAME`;
   `undecline` brings the offer back; the decline lives in `<shared state dir>/shared-store-declines.json`,
   never in a memory store, and an unreadable file reads as declined). An eligible scope is never
@@ -602,8 +605,8 @@ anything written to the shared store since is not copied back.
 `[global] shared = true` in the config makes the GLOBAL store one store shared by your installed agents, at
 `<paths.shared_stores_dir>/<slug of ~>`. It holds everything (MEMORY.md, REFERENCE.md, RESUME.md,
 the memory files), both agents read all of it, and `harness:` frontmatter stays optional. It is
-shared in EVERY folder, isolated scopes (`live` other than `shared`) included; an isolated scope
-still never shares its SCOPE store. `notes_config` resolves the one path for both agents
+shared in EVERY folder, isolated scopes (`live` other than `shared`) included; a `live = "none"`
+scope still never shares its SCOPE store. `notes_config` resolves the one path for both agents
 (`paths.global_store` then names only the old Claude store, the migration source; a
 `[[budget_file]]` entry on an old global store follows the file).
 

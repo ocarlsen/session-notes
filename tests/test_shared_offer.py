@@ -116,7 +116,8 @@ def test_offer_silent_cases(tmp):
     iso = scope_box(tmp, "isolated", scope_extra='live = "none"\n')
     check("silent for an isolated scope (live = none)", all(silent(iso, a) for a in AGENTS))
     own = scope_box(tmp, "own", scope_extra='live = "own"\nlive_file = "%s"\n' % "live.md")
-    check("silent for an isolated scope (live = own)", all(silent(own, a) for a in AGENTS))
+    check("offered to a live = own scope (its feed is its own, its store may still be shared)",
+          all(shown(own, a) for a in AGENTS))
     off = scope_box(tmp, "off", scope_extra="shared_store_offer = false\n")
     check("silent with shared_store_offer = false", all(silent(off, a) for a in AGENTS))
     on_t = scope_box(tmp, "offtrue", scope_extra="shared_store_offer = true\n")
