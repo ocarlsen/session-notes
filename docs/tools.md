@@ -470,7 +470,7 @@ by default. What it does and why is in the reference section below this one.
 - Both Claude Code and Codex are installed with session-notes. With one agent there is nothing to
   share, so a single-agent install never gets the offer.
 - The project is a `[[scopes]]` entry in your session-notes config, with a `name` and a `root`.
-  The scope must not be isolated (its `live` is `shared`, which is the default).
+  Its `live` must not be `"none"` (`shared`, the default, and `own` both work).
 
 **How it starts.** Any one of these:
 
