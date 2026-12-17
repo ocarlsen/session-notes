@@ -28,7 +28,7 @@ GLOBAL STORE (session-notes #118, global store). The same merge serves the one g
   shared_store.py global-plan [--claude-store P] [--codex-store P]
       Dry run, writes nothing: what would merge into <shared_stores_dir>/<slug of ~>, what the
       switch changes (the global store becomes shared in EVERY folder, isolated scopes too;
-      an isolated scope never shares its SCOPE store), and which CLAUDE.md lines still point at
+      a live = "none" scope never shares its SCOPE store), and which CLAUDE.md lines still point at
       the old store.
   shared_store.py enable-global [--claude-store P] [--codex-store P]
       Copies (never moves) the old global stores into the shared one, verifies every original
@@ -1511,7 +1511,7 @@ def _fits_codex_pack(cfg, scope, over=None):
 def offer_line(cfg, cwd):
     """The ONE line offering the shared store to a session started in `cwd`, else None. THE
     eligibility rule: both agents are installed (not single_agent), cwd is in a configured scope that
-    does not use the shared store, is not isolated, has not set shared_store_offer = false, was not
+    does not use the shared store, does not have live = "none", has not set shared_store_offer = false, was not
     declined, and its merged store would load whole into Codex's boot pack. A scope with a custom
     Claude `store` is judged on that store, and the plan command pre-fills it. An unreadable
     custom-store ledger (and no migration record) gets a line naming the ledger instead.
@@ -1521,7 +1521,7 @@ def offer_line(cfg, cwd):
             return None
         name = notes_config.stores_for(cwd, cfg).get("scope")
         scope = next((s for s in cfg["scopes"] if s["name"] == name), None) if name else None
-        if not scope or scope.get("shared_store") or scope.get("live") != "shared":
+        if not scope or scope.get("shared_store") or scope.get("live") == "none":
             return None
         if scope.get("shared_store_offer") is False or is_declined(cfg, scope):
             return None
@@ -1802,7 +1802,7 @@ def cmd_global_plan(args):
     print("What the switch does:")
     print("  - the global store becomes SHARED IN EVERY FOLDER, isolated scopes included: Claude and "
           "Codex both read and write %s." % scope["store"])
-    print("  - an isolated scope still never shares its SCOPE store across agents.")
+    print("  - a scope with live = \"none\" still never shares its SCOPE store across agents.")
     print("  - the old global stores are copied, never moved, changed or deleted; they stay as a fallback.")
     if st != "unmigrated":
         print("  - adds a marked [global] shared = true block to %s (a backup copy is kept)." % path)
@@ -2045,7 +2045,6 @@ def selftest():
         own = 'live_file = "%s/x-live.md"' % d
         refusals = (
             ("live = none", ['shared_store = true', 'live = "none"'], "isolated scope"),
-            ("live = own", ['shared_store = true', 'live = "own"', own], "isolated scope"),
             ("store set", ['shared_store = true', 'store = "%s/s"' % d], "exclusive"),
             ("a string", ['shared_store = "yes"'], "must be true or false"),
             ("an int", ['shared_store = 1'], "must be true or false"))
@@ -2053,6 +2052,7 @@ def selftest():
             ("false with live = none", ['shared_store = false', 'live = "none"']),
             ("false with a store", ['shared_store = false', 'store = "%s/s"' % d]),
             ("true on a shared scope", ['shared_store = true']),
+            ("true with live = own", ['shared_store = true', 'live = "own"', own]),
             ("false", ['shared_store = false']))
         for tag, lines, want in refusals:
             bad = os.path.join(d, "bad.toml")

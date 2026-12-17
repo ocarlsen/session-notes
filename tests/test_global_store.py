@@ -131,7 +131,7 @@ def test_switch(tmp):
     check("global-plan: dry run, exit 0, writes nothing", rc == 0 and snap(b.home) == before, err)
     check("global-plan: says shared in EVERY folder, isolated scopes included",
           "SHARED IN EVERY FOLDER" in out and "isolated scopes included" in out
-          and "isolated scope still never shares its SCOPE store" in out, out)
+          and 'a scope with live = "none" still never shares its SCOPE store' in out, out)
     check("global-plan: names the old @import line to remove and the old stores' fate",
           "REMOVE `@%s/MEMORY.md`" % b.old_claude in out and "copied, never moved" in out, out)
 
