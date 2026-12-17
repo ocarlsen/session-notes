@@ -460,6 +460,73 @@ be followed says so; give an absolute path or run the `cd` as its own tool call.
 (`tests/fixtures/codex_pretooluse_*.json`; see `docs/codex.md`). Codex honours exit 2 and
 refuses the tool call. The other names in `SHELL_TOOLS` are kept for other Codex builds.
 
+## Turn on the shared store for a project
+
+Do this when you want Claude Code and Codex to read and write one memory for a project. It is off
+by default. What it does and why is in the reference section below this one.
+
+**Before you start**
+
+- Both Claude Code and Codex are installed with session-notes. With one agent there is nothing to
+  share, so a single-agent install never gets the offer.
+- The project is a `[[scopes]]` entry in your session-notes config, with a `name` and a `root`.
+  The scope must not be isolated (its `live` is `shared`, which is the default).
+
+**How it starts.** Any one of these:
+
+- A session started in the project prints a one-line offer with the preview command in it.
+- Ask the session to migrate the project to the shared store, and it follows these steps.
+- Run the steps yourself. `NAME` below is the scope's `name`.
+
+**Steps**
+
+1. Preview. Nothing is written.
+
+       python3 bin/shared_store.py plan --scope NAME
+
+   It lists each old store with its file count, then what it would merge or copy. If an agent has
+   never had a store for this project, point that agent at an empty folder:
+   `--codex-store "$(mktemp -d)"` (or `--claude-store`). If the scope sets `store` in its
+   `[[scopes]]` entry, pass that folder as `--claude-store PATH`, and remove the `store` key from
+   the config in step 3: `store` and `shared_store = true` together are a config error.
+2. Fix every `PROBLEM` line, then run the plan again until it ends with `plan only: nothing was
+   written.` A `RED:` line and exit 1 mean something is left to fix. A common one is a stray file
+   in an old store, such as `RESUME.md.bak-1`: only top-level `.md` files are merged, so move
+   the stray file out of the store folder.
+3. Opt in. In the project's `[[scopes]]` entry, add `shared_store = true`. Without it, `migrate`
+   stops with `scope NAME is not opted in`.
+4. Merge the two stores into the shared one. Pass the same flags you used for the plan.
+
+       python3 bin/shared_store.py migrate --scope NAME
+
+   It ends with `migrated N files into ...; every original entry landed exactly once.` It
+   copies and never moves: the old stores are left as they were.
+5. Set up Claude Code.
+
+       python3 bin/shared_store.py settings-line --scope NAME
+
+   It prints two things to do. First, add the `"autoMemoryDirectory"` line it shows to
+   `.claude/settings.local.json` in the project root (not `settings.json`: Claude Code ignores
+   the key there). Second, in the `CLAUDE.md` that imports the project's RESUME.md, replace the
+   old `@import` line with the one it prints.
+6. Check any other file that imports the old store, such as the project's `AGENTS.md`, and
+   point those lines at the shared store too. Codex finds the shared store from the config, so
+   it needs no setting of its own.
+7. Check. In a new Claude Code session in the project run `/refresh`, and in a new Codex session
+   run `$refresh`. Both should report the same memory. You can also run
+   `python3 bin/boot_budget.py check`, which reports a `SHARED STORE` finding while the settings
+   line or the `@import` is still wrong.
+
+**The old stores.** They stay where they were, and nothing reads them. Delete them later, once
+you trust the shared one. If something still writes to an old store, `boot_budget.py check`
+says so.
+
+**Changing your mind**
+
+- Not now, and stop asking: `python3 bin/shared_store.py decline --scope NAME`. Bring the offer
+  back with `undecline --scope NAME`.
+- Never offer for this project: set `shared_store_offer = false` in its `[[scopes]]` entry.
+
 ## Shared store: one memory per scope, for both agents
 
 Opt-in. The default is two separate stores.
