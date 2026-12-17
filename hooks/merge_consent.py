@@ -42,7 +42,7 @@ Grant rules:
     backticks ok; N and the repo token end at a boundary) grants #N, even with no prior question. Text
     after that is handled like the text after a leading yes: stored in the reply (500-character cap), and the
     hook prints the same additionalContext. Text that names another PR number (`merge #140 and #141`), or a
-    repo token that is not a clean `owner/repo` (`in a`, `in a/b/c`, a second repo after it), grants nothing. A typed repo is the grant's repo and beats the cwd, unless the
+    repo token that is not a clean `owner/repo` (`in a`, `in a/b/c`, a second repo after it, or any repo or PR URL named in the rest when the head has none), grants\n    nothing. A typed merge that is a question (`merge #12?`) grants nothing. A typed repo is the grant's repo and beats the cwd, unless the
     reply's ask or a final-paragraph PR URL names another repo, or the ask names another N with a repo.
     The reply's last paragraph still gates it: a PR URL, or (from a scope root) an owner/repo
     token, naming a repo other than the grant's refuses it (see resolve_repo).
@@ -92,7 +92,7 @@ _EXPLICIT = re.compile(r"^merge\s+#(\d+)(?:\s+in\s+([\w.-]+/[\w.-]+))?$", re.I)
 # whitespace), then anything. The text after it is handled like the text after a leading affirmative.
 _EXPLICIT_HEAD = re.compile(r"^merge\s+#(\d+)(?![\w-])(?:\s+in\s+([\w.-]+/[\w.-]+?)(?=[.,;:!?]*(?:\s|$)))?", re.I)
 _IN_WORD = re.compile(r"in\s+\S", re.I)
-_REPO_LIKE = re.compile(r"(?<![\w./-])[\w.-]+/[\w.-]+")
+_IN_REPO = re.compile(r"\bin\s+[\w.-]+/[\w.-]+", re.I)
 # A reply is an affirmative when it STARTS with one (word boundary, case-insensitive); anything may
 # follow on the same line or later lines. `yesterday`, `y'all`, `yes-man` and `yes?` do not start one.
 _AFFIRM_RE = re.compile(r"^(?:%s)(?![\w'\u2019?-])" % "|".join(
@@ -537,7 +537,7 @@ def _last_para(text):
 # (`and/or`), a file path (`bin/wt.py`). `.js`, `.ts`, `.io`, `.dev` and the like are NOT here: a
 # real repo can end that way (next.js), and treating such a token as a repo fails safe (it refuses).
 _NOT_REPOS = {"and/or", "either/or", "yes/no", "on/off", "n/a", "w/o", "he/she", "s/he",
-              "client/server", "read/write", "ci/cd", "i/o", "a/b", "true/false", "input/output"}
+              "client/server", "read/write", "ci/cd", "i/o", "a/b", "true/false", "input/output", "tests/lint"}
 # git remote and branch prefixes: `origin/main`, `feat/x` are refs, not repos.
 _NOT_REPO_OWNERS = {"origin", "upstream", "feat"}
 _FILE_EXTS = {"py", "sh", "bash", "zsh", "md", "txt", "json", "toml", "yaml", "yml", "html", "htm",
@@ -719,16 +719,23 @@ def explicit_rest(prompt):
 
 
 def explicit_problem(prompt):
-    """The refusal code for a typed merge whose rest is ambiguous, else None: the rest names another PR
-    number; or it starts with `in <word>` that is not a clean owner/repo (a botched repo, not free text);
-    or, when the head named a repo, a second owner/repo-looking token follows."""
+    """The refusal code for a typed merge that is ambiguous, else None: it is a question (`?` glued to the
+    head, or the head's own sentence, up to the first `.`, `!` or newline, ends in `?`; a later separate
+    question is fine); the rest names another PR number; the rest names a repo (an `in <word>` that is
+    not a clean owner/repo, a second repo-like token, a github PR URL) beside a typed repo or when the
+    head named none (the grant would silently take the cwd's repo)."""
+    c = _explicit_clean(prompt)
+    m = _EXPLICIT_HEAD.match(c)
+    if not m:
+        return None
+    if re.split(r"[.!\n]", c[m.end():], 1)[0].rstrip().endswith("?"):
+        return "explicit_question"
     rest = explicit_rest(prompt)
     if not rest:
         return None
-    m = _EXPLICIT_HEAD.match(_explicit_clean(prompt))
     if any(int(x) != int(m.group(1)) for x in re.findall(r"#(\d+)", rest)):
         return "explicit_multi_pr"
-    if (not m.group(2) and _IN_WORD.match(rest)) or (m.group(2) and _REPO_LIKE.search(rest)):
+    if (not m.group(2) and (_IN_WORD.match(rest) or _IN_REPO.search(rest))) or _bare_repos(rest) or _PR_URL.search(rest):
         return "explicit_bad_repo"
     return None
 
@@ -796,6 +803,8 @@ REASON_TEXT = {
                      "or PR numbers",
     "explicit_multi_pr": "the typed merge was followed by text naming another PR, so it is ambiguous; "
                          "type one `merge #N in owner/repo`",
+    "explicit_question": "the typed merge was a question (it ends in `?`), not a go-ahead; type "
+                         "`merge #N in owner/repo` as a statement",
     "explicit_bad_repo": "the typed merge named a repo that is not a clean `owner/repo`, or a second repo "
                          "followed it, so it is ambiguous; type `merge #N in owner/repo`",
     "repo_unresolved": "no repo could be resolved (no checkout and the reply names none); name it: "
@@ -1696,6 +1705,22 @@ def selftest():
             g_, inf = reply(txt, "xp-%d" % i_)
             check("#240: %r grants nothing and records explicit_bad_repo" % txt,
                   g_ is None and (inf.get("refused") or {}).get("code") == "explicit_bad_repo", (g_, inf))
+        for i_, txt in enumerate(("merge #12?", "merge #12 in a/b?", "merge #12 in a/b is that one ready?")):
+            g_, inf = reply(txt, "xq-%d" % i_)
+            check("#240 review B1: %r is a question and grants nothing (explicit_question)" % txt,
+                  g_ is None and (inf.get("refused") or {}).get("code") == "explicit_question", (g_, inf))
+        g_, inf = reply("merge #140 in acme/gadgets.  when is the next /nit-sweep ?", "xq-ok")
+        check("#240 review B1: a later separate question sentence is only the rest and grants",
+              g_ and g_["pr"] == 140 and g_["repo"] == "acme/gadgets" and inf.get("more") is True, (g_, inf))
+        for i_, txt in enumerate(("merge #12 now in a/b", "merge #333 when green in acme/widgets",
+                                  "merge #12 and https://github.com/a/b/pull/13")):
+            g_, inf = reply(txt, "xn-%d" % i_)
+            check("#240 review B2: %r (head names no repo, rest names one) grants nothing" % txt,
+                  g_ is None and (inf.get("refused") or {}).get("code") == "explicit_bad_repo", (g_, inf))
+        for i_, txt in enumerate(("merge #12 in a/b when tests/lint pass", "merge #12 in a/b when CI/CD is green")):
+            g_, inf = reply(txt, "xo-%d" % i_)
+            check("#240 review N1: %r grants (a slash word that cannot be a repo is not a second repo)" % txt,
+                  g_ and g_["pr"] == 12 and g_["repo"] == "a/b", (g_, inf))
         check("#240: the same PR number repeated in the rest is not ambiguous",
               (reply("merge #12 once #12 is green", "xs1")[0] or {}).get("pr") == 12)
         check("#240: the retraction in the rest is left to the session, as after a yes (grants, flags)",
