@@ -595,11 +595,12 @@ def _resolve(cfg, base=None, env=None):
         if live != "own" and lf.strip():
             raise ConfigError("scopes[%d] (%s): live_file = %r is only allowed with live = \"own\""
                               " (live is %r)" % (i, s["name"], lf, live))
-        if shared and live != "shared":
+        if shared and live == "none":
             raise ConfigError("scopes[%d] (%s): shared_store = true is refused for an isolated "
-                              "scope (live = %r): an isolated scope never shares its SCOPE store across "
-                              "agents (the global store is shared in every folder, isolated "
-                              "scopes included, when [global] shared = true)"
+                              "scope (live = %r): a scope with live = \"none\" never shares its SCOPE "
+                              "store across agents (the global store is shared in every folder, "
+                              "isolated scopes included, when [global] shared = true; live = \"own\" "
+                              "may share its scope store)"
                               % (i, s["name"], live))
         # A relative manifest is relative to the scope ROOT, which both agents share.
         scopes.append({"name": s["name"], "root": root, "shared_store": shared,
@@ -1858,7 +1859,6 @@ store = "/tmp/beta-store"
         head = '[paths]\nshared_stores_dir = "%s/st"\n' % d
         for tag, body, want in (
                 ("live = none", 'shared_store = true\nlive = "none"\n', "isolated scope"),
-                ("live = own", 'shared_store = true\nlive = "own"\nlive_file = "%s/l.md"\n' % d, "isolated scope"),
                 ("store set", 'shared_store = true\nstore = "%s/s"\n' % d, "exclusive"),
                 ("a string", 'shared_store = "yes"\n', "must be true or false")):
             with open(f, "w") as fh:
@@ -1871,10 +1871,20 @@ store = "/tmp/beta-store"
             check("shared_store refused with %s" % tag, want in got and "shared_store" in got
                   and "cannot parse" not in got, got)
         for tag, body in (("false + live none", 'shared_store = false\nlive = "none"\n'),
+                          ("true + live own", 'shared_store = true\nlive = "own"\nlive_file = "%s/l.md"\n' % d),
                           ("false + store", 'shared_store = false\nstore = "%s/s"\n' % d)):
             with open(f, "w") as fh:
                 fh.write(head + '[[scopes]]\nname = "x"\nroot = "/r/x"\n' + body)
             check("control loads: shared_store %s" % tag, bool(load(f)["scopes"]))
+        # live = own + shared_store = true: accepted, shares its store, and its live feed stays its own file
+        with open(f, "w") as fh:
+            fh.write(head + '[[scopes]]\nname = "x"\nroot = "/r/x"\nshared_store = true\nlive = "own"\n'
+                     'live_file = "%s/l.md"\n' % d)
+        sx = load(f)["scopes"][0]
+        check("shared_store + live = own: accepted, store shared, live_file stays its own",
+              sx["shared_store"] is True and sx["live"] == "own"
+              and sx["live_file"] == os.path.join(d, "l.md")
+              and sx["store"] == store_for({"root": "/r/x", "shared_store": True}, "claude", load(f)))
     # Two store owners resolving to one store dir are refused at load, for EVERY agent.
     with tempfile.TemporaryDirectory() as d:
         d = os.path.realpath(d)
