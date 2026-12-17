@@ -223,8 +223,8 @@ rerun when CI finishes.
 authorize a merge. The session ends its reply with a final sentence that IS the ask:
 `merge #N in owner/repo?` (always name the repo; a bare `merge #N?` and a short lead-in ending in `:` are still read), with
 no other `#N` and no negation in it. The user answers with a reply that STARTS with a yes (yes, y, yep, yeah, ok, go, do
-it, merge it; word boundary, any case; `yes?` and `ok?` are refused, a glued `?` is a question, while `yes ?` grants) or types `merge #N` or `merge #N in owner/repo` (case-insensitive, backticks and trailing punctuation ok).
-Anything may follow the yes, on the same line or after it: it is an instruction the session follows before merging, and a
+it, merge it; word boundary, any case; `yes?` and `ok?` are refused, a glued `?` is a question, while `yes ?` grants) or types a prompt that STARTS with `merge #N` or `merge #N in owner/repo` (case-insensitive, backticks and trailing punctuation ok; N and the repo end at a word boundary).
+Anything may follow the yes (or the typed `merge #N [in owner/repo]`), on the same line or after it: it is an instruction the session follows before merging, and a
 retraction ("no wait", a different PR) cancels the merge. The grant stores the whole reply (capped at 500 characters,
 newlines kept), `wt merge` prints it when it spends the grant (the PR comment it posts holds only the leading yes, or the typed `merge #N` line, never the rest of the reply), and when the reply has text after the yes the hook adds one line of
 context telling the session to honor it first; a bare yes adds nothing (nor does a grant with no resolved repo, which `wt merge` does not accept). The `hooks/merge_consent.py` UserPromptSubmit hook (Claude Code
@@ -245,7 +245,7 @@ scope root. For a bare ask, when the cwd at the yes is no checkout, the repo of 
 session was in when it wrote the ask (the Claude transcript records it) comes right after the
 cwd's. Conflicts grant nothing: an ask naming one repo with a PR URL for another, a bare
 ask whose PR URL names a repo other than the cwd's, and a bare ask with no checkout at all whose
-last paragraph links PRs in two different repos. A typed `merge #N in owner/repo` names the repo itself and beats the cwd; it grants nothing when the ask or a PR URL
+last paragraph links PRs in two different repos. Text after a typed `merge #N [in owner/repo]` is stored and flagged like the text after a yes (the public PR comment carries only the `merge #N [in owner/repo]` head); a typed merge whose text names another PR number, or whose `in ...` is not a clean `owner/repo` (or is followed by a second owner/repo), grants nothing and records `explicit_multi_pr` or `explicit_bad_repo`. A typed `merge #N in owner/repo` names the repo itself and beats the cwd; it grants nothing when the ask or a PR URL
 in the reply's last paragraph names another repo, or the ask names another N together with a repo. A typed `merge #N` uses the reply's repo only
 when the reply asked about that same N; otherwise it takes the cwd's repo or scope child. With no
 repo at all, `merge` does not accept the grant. Every text that teaches the ask teaches the

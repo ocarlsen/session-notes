@@ -38,8 +38,11 @@ Grant rules:
     reply (capped at 500 characters, newlines kept) and `wt merge` prints it. When the reply has text
     after the yes, the hook prints one JSON line with additionalContext telling the session to do what
     it asks and honor any condition before merging; a bare yes prints nothing.
-  * Either harness: the prompt exactly `merge #N` or `merge #N in owner/repo` (one N, case-insensitive)
-    grants #N, even with no prior question. A typed repo is the grant's repo and beats the cwd, unless the
+  * Either harness: a prompt that STARTS with `merge #N` or `merge #N in owner/repo` (case-insensitive,
+    backticks ok; N and the repo token end at a boundary) grants #N, even with no prior question. Text
+    after that is handled like the text after a leading yes: stored in the reply (500-character cap), and the
+    hook prints the same additionalContext. Text that names another PR number (`merge #140 and #141`), or a
+    repo token that is not a clean `owner/repo` (`in a`, `in a/b/c`, a second repo after it), grants nothing. A typed repo is the grant's repo and beats the cwd, unless the
     reply's ask or a final-paragraph PR URL names another repo, or the ask names another N with a repo.
     The reply's last paragraph still gates it: a PR URL, or (from a scope root) an owner/repo
     token, naming a repo other than the grant's refuses it (see resolve_repo).
@@ -84,6 +87,12 @@ NUDGE_MARKER_FALLBACK = "[bus-nudge]"
 BCAST_PREFIX_FALLBACK = "[user via bcast]"
 AFFIRMATIVES = {"yes", "y", "yep", "yeah", "ok", "go", "do it", "merge it"}
 _EXPLICIT = re.compile(r"^merge\s+#(\d+)(?:\s+in\s+([\w.-]+/[\w.-]+))?$", re.I)
+# The typed form followed by more text: `merge #N` or `merge #N in owner/repo` at the START, then a boundary
+# (N must not run into a word character; the repo token ends before trailing `.`/`,`-style punctuation and
+# whitespace), then anything. The text after it is handled like the text after a leading affirmative.
+_EXPLICIT_HEAD = re.compile(r"^merge\s+#(\d+)(?![\w-])(?:\s+in\s+([\w.-]+/[\w.-]+?)(?=[.,;:!?]*(?:\s|$)))?", re.I)
+_IN_WORD = re.compile(r"in\s+\S", re.I)
+_REPO_LIKE = re.compile(r"(?<![\w./-])[\w.-]+/[\w.-]+")
 # A reply is an affirmative when it STARTS with one (word boundary, case-insensitive); anything may
 # follow on the same line or later lines. `yesterday`, `y'all`, `yes-man` and `yes?` do not start one.
 _AFFIRM_RE = re.compile(r"^(?:%s)(?![\w'\u2019?-])" % "|".join(
@@ -689,15 +698,51 @@ def public_reply(prompt):
     m = _AFFIRM_RE.match(p)
     if m:
         return m.group(0).strip()
-    return p[:REPLY_CAP] if classify(p)[0] == "explicit" else ""
+    if classify(p)[0] != "explicit":
+        return ""
+    if explicit_rest(p):
+        c = _explicit_clean(p)
+        return c[:_EXPLICIT_HEAD.match(c).end()]
+    return p[:REPLY_CAP]
+
+
+def _explicit_clean(prompt):
+    return _TAIL_PUNCT.sub("", (prompt or "").strip().replace("`", ""))
+
+
+def explicit_rest(prompt):
+    """The text after a typed `merge #N [in owner/repo]` head, with leading punctuation and blanks removed
+    ("" when there is none), or None when the prompt does not start with one."""
+    p = _explicit_clean(prompt)
+    m = _EXPLICIT_HEAD.match(p)
+    return p[m.end():].strip(" \t\r\n.!,;:") if m else None
+
+
+def explicit_problem(prompt):
+    """The refusal code for a typed merge whose rest is ambiguous, else None: the rest names another PR
+    number; or it starts with `in <word>` that is not a clean owner/repo (a botched repo, not free text);
+    or, when the head named a repo, a second owner/repo-looking token follows."""
+    rest = explicit_rest(prompt)
+    if not rest:
+        return None
+    m = _EXPLICIT_HEAD.match(_explicit_clean(prompt))
+    if any(int(x) != int(m.group(1)) for x in re.findall(r"#(\d+)", rest)):
+        return "explicit_multi_pr"
+    if (not m.group(2) and _IN_WORD.match(rest)) or (m.group(2) and _REPO_LIKE.search(rest)):
+        return "explicit_bad_repo"
+    return None
 
 
 def classify(prompt):
     """('affirm', None, None) | ('explicit', N, repo or None) | (None, None, None). An explicit
-    prompt is `merge #N` or `merge #N in owner/repo` (case-insensitive, backticks and trailing
-    punctuation ok); its repo is lowercase."""
-    p = _TAIL_PUNCT.sub("", (prompt or "").strip().replace("`", ""))
+    prompt STARTS with `merge #N` or `merge #N in owner/repo` (case-insensitive, backticks and trailing
+    punctuation ok), anything may follow (see explicit_rest); its repo is lowercase. decide() refuses an
+    explicit prompt whose rest is ambiguous (explicit_problem)."""
+    p = _explicit_clean(prompt)
     m = _EXPLICIT.match(p)
+    if m:
+        return "explicit", int(m.group(1)), (m.group(2).lower() if m.group(2) else None)
+    m = _EXPLICIT_HEAD.match(p)
     if m:
         return "explicit", int(m.group(1)), (m.group(2).lower() if m.group(2) else None)
     if affirm_rest(prompt) is not None:
@@ -749,6 +794,10 @@ REASON_TEXT = {
                       "or the ask was not the last sentence)",
     "repo_conflict": "the repo conflicts: the ask, a PR URL in the reply or the typed repo name different repos "
                      "or PR numbers",
+    "explicit_multi_pr": "the typed merge was followed by text naming another PR, so it is ambiguous; "
+                         "type one `merge #N in owner/repo`",
+    "explicit_bad_repo": "the typed merge named a repo that is not a clean `owner/repo`, or a second repo "
+                         "followed it, so it is ambiguous; type `merge #N in owner/repo`",
     "repo_unresolved": "no repo could be resolved (no checkout and the reply names none); name it: "
                        "`merge #N in owner/repo`",
 }
@@ -795,6 +844,8 @@ def decide(payload, now, cfg=None, env=None, out=None):
         return refuse("injected")
     if not kind:
         return None
+    if kind == "explicit" and explicit_problem(prompt):
+        return refuse(explicit_problem(prompt))
     reply, ask_cwd, why = (scan_reply(payload["transcript_path"], prompt)
                            if payload.get("transcript_path") else (None, None, None))
     if kind == "affirm":
@@ -810,7 +861,7 @@ def decide(payload, now, cfg=None, env=None, out=None):
         return refuse("repo_conflict", n)
     if out is not None:
         out["named"] = named
-        out["more"] = bool(kind == "affirm" and affirm_rest(prompt))
+        out["more"] = bool(affirm_rest(prompt) if kind == "affirm" else explicit_rest(prompt))
     if repo is None:
         refuse("repo_unresolved", n)
     return {"repo": repo, "pr": n, "ts": now,
@@ -951,8 +1002,10 @@ def selftest():
               prompt("yes", session="s10c", env=cx) is None)
         rollout(started, done("All done."), {"type": "event_msg", "payload": {"type": "task_started"}})
         check("codex rollout: no PR in the last reply grants nothing", prompt("yes", session="s10d", env=cx) is None)
-        check("`merge #12 and #13` / `merge #12 now` typed: nothing",
-              prompt("merge #12 and #13", session="s11") is None and prompt("merge #12 now", session="s12") is None)
+        check("`merge #12 and #13` typed: nothing", prompt("merge #12 and #13", session="s11") is None)
+        g_ = prompt("merge #12 now", session="s12")
+        check("`merge #12 now` typed grants #12 and stores the rest (inverted, #240)",
+              g_ and g_["pr"] == 12 and g_["prompt"] == "merge #12 now", g_)
         check("first prompt of a session saying `merge #12`: nothing",
               prompt("merge #12", session="fresh", warm=False) is None)
         check("second prompt of that session grants", (prompt("merge #12", session="fresh", warm=False) or {}).get("pr") == 12)
@@ -1441,8 +1494,13 @@ def selftest():
         check("#158: from a scope root the typed repo beats the scope child's",
               (g_ or {}).get("repo") == "example/solo", g_)
         for i_, txt in enumerate(("merge #12 in a/b and c/d", "merge #12 and #13 in a/b", "don't merge #12 in a/b",
-                                  "merge #12 in a/b now", "merge #12 in a", "merge #12 in a/b/c")):
+                                  "merge #12 in a", "merge #12 in a/b/c")):
             check("#158: %r grants nothing" % txt, pd(txt, "tr3-%d" % i_) is None)
+        inf_ = {}
+        g_ = pd("merge #12 in a/b now", "tr3-g", info=inf_)
+        check("#158: `merge #12 in a/b now` grants #12 for a/b and stores the rest (inverted, #240)",
+              g_ and g_["pr"] == 12 and g_["repo"] == "a/b" and g_["prompt"] == "merge #12 in a/b now"
+              and inf_.get("more") is True, (g_, inf_))
         transcript("Ready: merge #12 in %s?" % OB)
         check("#158: typed repo equal to the ask's repo and N grants",
               (pd("merge #12 in %s" % OB, "tr4") or {}).get("repo") == OB)
@@ -1609,7 +1667,53 @@ def selftest():
         check("reply negative: a yes with no pending merge ask grants nothing", g_ is None, g_)
         transcript("Approved. merge #12?")
         g_ = pd("merge #12\nand then rebase the rest", "st1")
-        check("a multi-line `merge #12` prompt is not an explicit grant at all", g_ is None, g_)
+        check("a multi-line `merge #12` prompt grants #12 and stores the rest, like a yes plus a newline (inverted, #240)",
+              g_ and g_["pr"] == 12 and g_["prompt"] == "merge #12\nand then rebase the rest", g_)
+        # #240: `merge #N [in owner/repo]` followed by more text grants like a yes with a rest
+        g_, inf = reply("merge #333 in acme/widgets when green.", "xr1")
+        check("#240: `merge #333 in acme/widgets when green.` grants #333 for that repo, rest stored, flagged",
+              g_ and g_["pr"] == 333 and g_["repo"] == "acme/widgets"
+              and g_["prompt"] == "merge #333 in acme/widgets when green." and inf.get("more") is True, (g_, inf))
+        g_, inf = reply("merge #140 in acme/gadgets.  when is the next /nit-sweep ?", "xr2")
+        check("#240: a trailing `.` on the repo token is stripped, the question after it is the rest",
+              g_ and g_["pr"] == 140 and g_["repo"] == "acme/gadgets" and inf.get("more") is True, (g_, inf))
+        g_, inf = reply("`Merge #140 in Acme/Gadgets` when green", "xr3")
+        check("#240: case-insensitive, backticks ok, repo lowercased",
+              g_ and g_["pr"] == 140 and g_["repo"] == "acme/gadgets", (g_, inf))
+        g_, inf = reply("merge #12, after the docs build", "xr4")
+        check("#240: `merge #12, ...` (no repo) grants #12 from the cwd and flags the rest",
+              g_ and g_["pr"] == 12 and g_["repo"] == "example/proj" and inf.get("more") is True, (g_, inf))
+        g_, inf = reply("merge #12", "xr5")
+        check("#240 (control): the exact form still grants and flags nothing", g_ and g_["pr"] == 12 and inf.get("more") is False, (g_, inf))
+        for i_, txt in enumerate(("merge #140x", "merge #14O", "merge #140x in a/b", "merge #12-ish later")):
+            g_, inf = reply(txt, "xb-%d" % i_)
+            check("#240: %r grants nothing (N must end at a boundary)" % txt, g_ is None, g_)
+        for i_, txt in enumerate(("merge #140 and #141", "merge #140, then #141", "merge #140 in a/b and #141")):
+            g_, inf = reply(txt, "xm-%d" % i_)
+            check("#240: %r grants nothing for either PR and records explicit_multi_pr" % txt,
+                  g_ is None and (inf.get("refused") or {}).get("code") == "explicit_multi_pr", (g_, inf))
+        for i_, txt in enumerate(("merge #12 in a", "merge #12 in a/b/c later", "merge #12 in a/b and c/d")):
+            g_, inf = reply(txt, "xp-%d" % i_)
+            check("#240: %r grants nothing and records explicit_bad_repo" % txt,
+                  g_ is None and (inf.get("refused") or {}).get("code") == "explicit_bad_repo", (g_, inf))
+        check("#240: the same PR number repeated in the rest is not ambiguous",
+              (reply("merge #12 once #12 is green", "xs1")[0] or {}).get("pr") == 12)
+        check("#240: the retraction in the rest is left to the session, as after a yes (grants, flags)",
+              (reply("merge #12 ... actually no, don't", "xs2")[1]).get("more") is True)
+        check("#240: the more-context text for a typed rest is the shared one",
+              json.loads(more_context({"pr": 12, "repo": "example/proj"}))["hookSpecificOutput"]["additionalContext"].startswith(
+                  "Merge consent for #12 in example/proj recorded from the user's reply."))
+        long_ = "merge #12 in a/b " + "x" * 600
+        g_, inf = reply(long_, "xl1")
+        check("#240: the stored reply is capped at 500 characters", g_ and len(g_["prompt"]) == REPLY_CAP, g_)
+        for txt_, want_ in (("merge #333 in acme/widgets when green.", "merge #333 in acme/widgets"),
+                            ("`Merge #12` now", "Merge #12"), ("merge #12\nand then rebase", "merge #12")):
+            check("#240: public_reply(%r) is only the head" % txt_[:30], public_reply(txt_) == want_, public_reply(txt_))
+        rollout(started, done("Approved. merge #12?"))
+        g_, inf = reply("merge #12 in a/b when green", "xc1", env_=cx)
+        check("#240 codex: the typed rest grants and flags the same way",
+              g_ and g_["pr"] == 12 and g_["repo"] == "a/b" and inf.get("more") is True, (g_, inf))
+        transcript("Approved. merge #12?")
         g_, inf = reply("merge #12 in other-owner/other-repo", "rx1")
         check("reply: the typed explicit path stores its line and flags nothing",
               g_ and g_["repo"] == "other-owner/other-repo" and g_["prompt"] == "merge #12 in other-owner/other-repo"
