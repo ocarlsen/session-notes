@@ -562,19 +562,24 @@ home, and outside the state dir, which holds no memory.
   front of the hook. Every agent sees every file (Claude's native load cannot filter): the label
   tells a reader to skip what does not apply. `codex_save.py stage --harness codex` writes both.
 - **Session-start offer.** A session started in a configured scope that does not use the shared
-  store gets ONE line offering it (`shared_store.offer_line`, printed by `hooks/launch_warning.py`
-  for both agents). Silent unless all hold: the scope is not `shared_store = true`, does not have
-  `live = "none"`, does not set `shared_store_offer = false`, and has not been declined
-  (`shared_store.py decline --scope NAME`; `undecline` brings the offer back; the decline lives in
-  `<shared state dir>/shared-store-declines.json`, never in a memory store, and an unreadable file
-  reads as declined). The offer also needs the merged store to fit Codex's boot pack: it dry-runs
-  `build` and `codex_session_start.plan_context` in a temp dir and stays silent if a file would be
-  dropped or cut, or the build reports a problem. A scope with no memory in either store still
-  gets the offer. One case prints a different line: when the custom-store ledger is unreadable and
-  the scope has no migration record, the line names the ledger and says to fix or delete it,
-  without the fit check. The ledger is one file for every scope, so every eligible scope shows
-  that line until the file is fixed (declining silences it one scope at a time). Any other error
-  is silent.
+  store gets an offer in plain words (`shared_store.offer_line`, printed by `hooks/launch_warning.py`
+  for both agents): "just ask me to migrate NAME to the shared store", and "Not now: ask me to skip
+  it". It is a (user text, model text) pair. Claude shows the user text as `systemMessage` and gives
+  the model the same words plus the exact `plan`, `migrate`, `decline` and `settings-line` commands
+  and a pointer to [Turn on the shared store for a project](#turn-on-the-shared-store-for-a-project)
+  as `additionalContext`; Codex has only `additionalContext`, so it gets the model text. Offered only
+  when the scope is not `shared_store = true`, does not have `live = "none"`, does not set
+  `shared_store_offer = false`, and has not been declined (`shared_store.py decline --scope NAME`;
+  `undecline` brings the offer back; the decline lives in `<shared state dir>/shared-store-declines.json`,
+  never in a memory store, and an unreadable file reads as declined). An eligible scope is never
+  silent: it dry-runs `build` and `codex_session_start.plan_context` in a temp dir, and when `build`
+  reports problems (a stray `RESUME.md.bak-*` file in an old store, say) or a file would be dropped or
+  cut by Codex's boot pack, the line says what blocks it (the problem count and the first problem, or
+  the pack limit and the file that would be cut) and to ask the model to fix that and migrate. A scope
+  with no memory in either store still gets the offer. When the custom-store ledger is unreadable and
+  the scope has no migration record, the line names the ledger and says to fix or delete it, without
+  the fit check; the ledger is one file for every scope, so every eligible scope shows that line until
+  the file is fixed (declining silences it one scope at a time). Any other error is silent.
 - **Migration.** `shared_store.py plan --scope NAME` is a dry run. `migrate` (opted-in scopes
   only) merges both stores into the shared one: index and RESUME files by line (Claude's text
   kept, Codex lines it lacks appended), other files by name; a name present in both with

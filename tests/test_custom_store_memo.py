@@ -73,8 +73,8 @@ def test_record_refuse_migrate(tmp):
     hook_out = json.loads(out) if out.strip() else {}
     ctx = hook_out.get("hookSpecificOutput", {}).get("additionalContext", "")
     check("a session on a custom-store scope prints only the offer and records the folder",
-          rc == 0 and ctx.count("\n") == 0 and hook_out.get("systemMessage") == ctx
-          and ctx.startswith("This scope (pilot) keeps separate") and '--claude-store "%s"' % b.custom in ctx
+          rc == 0 and hook_out.get("systemMessage", "").count("\n") == 0 and ctx.startswith(hook_out.get("systemMessage", "?"))
+          and ctx.startswith("This project (pilot) keeps separate") and "python3" not in hook_out.get("systemMessage", "") and '--claude-store "%s"' % b.custom in ctx
           and "is not migrated yet" not in out and os.path.isfile(b.ledger), (rc, out, err))
     entry = ledger(b)[os.path.realpath(b.project)][0]
     check("the ledger entry has path, first_seen, last_seen, consumed=false",

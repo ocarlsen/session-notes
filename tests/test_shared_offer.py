@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """The SessionStart shared-store offer (hooks/launch_warning.py, shared_store.offer_line).
 
-A session in a configured scope that does not use the shared store gets ONE line offering it, for
-both agents, only when every condition holds (see shared_store.offer_line). Every case runs under a
+A session in a configured scope that does not use the shared store gets a line offering it, for
+both agents, only when every condition holds (see shared_store.offer_line): plain words for the user
+(Claude's systemMessage), the same words plus the exact commands for the model (additionalContext;
+Codex has only that). A blocked eligible scope is not silent: the line says what blocks it. Every case runs under a
 temp HOME with its own config; written paths are asserted to sit under the sandbox. No install.sh,
 no API key, no claude/codex CLI."""
 import json
@@ -20,6 +22,15 @@ from test_global_store import BIN, HOOKS, Box, check, w  # noqa: E402
 SS = os.path.join(BIN, "shared_store.py")
 HOOK = os.path.join(HOOKS, "launch_warning.py")
 MARK = "keeps separate Claude and Codex memory"
+HOWTO = "docs/tools.md#turn-on-the-shared-store-for-a-project"
+
+
+def plan_cmd(ctx):
+    """The plan command out of the model text ('Preview: <cmd>. ...'), or ''."""
+    if "Preview: " not in ctx:
+        return ""
+    rest = ctx.split("Preview: ", 1)[1]
+    return rest.split(". Migrate after", 1)[0] if ". Migrate after" in rest else rest.split(". Not now: ", 1)[0]
 AGENTS = ("claude", "codex")
 
 
@@ -68,11 +79,19 @@ def test_offer_shown(tmp):
     for agent in AGENTS:
         rc, ctx, msg, out, err = hook(b, agent)
         check("%s: the offer is shown for an eligible scope" % agent, rc == 0 and MARK in ctx and err == "", out + err)
-        check("%s: it is ONE line naming the scope, a preview command and a decline command" % agent,
-              ctx.count("\n") == 0 and "(pilot)" in ctx and "shared_store.py plan --scope pilot" in ctx
-              and "shared_store.py decline --scope pilot" in ctx and os.path.join(BIN, "shared_store.py") in ctx, ctx)
-        check("%s: systemMessage only for Claude" % agent, (msg == ctx) == (agent == "claude") and (agent == "claude" or not msg), out)
-        check("%s: no em dash in the line" % agent, chr(0x2014) not in ctx)
+        check("%s: the model text names the scope, preview, migrate and decline commands and the how-to" % agent,
+              "(pilot)" in ctx and "shared_store.py plan --scope pilot" in ctx and "shared_store.py migrate --scope pilot" in ctx
+              and "shared_store.py decline --scope pilot" in ctx and os.path.join(BIN, "shared_store.py") in ctx
+              and HOWTO in ctx, ctx)
+        if agent == "claude":
+            check("claude: systemMessage is ONE plain line, no python command, no how-to path",
+                  msg.count("\n") == 0 and MARK in msg and "(pilot)" in msg and "ask me to migrate pilot" in msg
+                  and "Not now: ask me to skip it" in msg and "python3" not in msg and "shared_store.py" not in msg
+                  and HOWTO not in msg and ctx.startswith(msg), msg)
+        else:
+            check("codex: no systemMessage; additionalContext carries the plain line AND the commands",
+                  not msg and ctx.startswith("This project (pilot) " + "keeps") and "ask me to migrate pilot" in ctx, out)
+        check("%s: no em dash in the output" % agent, chr(0x2014) not in out)
     check("the offer wrote nothing at all (no store, no state)", tg.snap(b.home) == before)
     sub = os.path.join(b.project, "docs")
     os.makedirs(sub)
@@ -146,19 +165,36 @@ def test_offer_pack_fit(tmp):
     big = "# RESUME\n\n" + "".join("- a long in-flight line number %03d %s\n" % (i, "x" * 80) for i in range(60))
     snug = scope_box(tmp, "fit", cfg_extra="[agent]\ncodex_boot_bytes = 700\n")
     w(os.path.join(snug.pold_claude, "RESUME.md"), big)
-    check("silent when the merged RESUME would be cut or dropped by a small Codex pack (both agents)",
-          all(silent(snug, a) for a in AGENTS))
+    for agent in AGENTS:
+        rc, ctx, msg, out, err = hook(snug, agent)
+        check("%s: a merged RESUME that a small Codex pack would cut: a blocked line, not silence" % agent,
+              rc == 0 and err == "" and MARK in ctx and "too big for Codex's boot pack" in ctx and "RESUME.md" in ctx
+              and "limit 700 bytes" in ctx and "Ask me to trim that and migrate pilot" in ctx
+              and "shared_store.py plan --scope pilot" in ctx and HOWTO in ctx, (out, err))
+        check("%s: the blocked line is plain for the user (Claude only)" % agent,
+              agent == "codex" or (msg.count("\n") == 0 and "python3" not in msg and "too big" in msg), msg)
     roomy = scope_box(tmp, "roomy")
     w(os.path.join(roomy.pold_claude, "RESUME.md"), big)
     check("control: the same content under the default pack is offered", all(shown(roomy, a) for a in AGENTS))
     before = tg.snap(snug.home)
-    silent(snug, "codex")
+    hook(snug, "codex")
     check("the fit check wrote nothing and created no shared store",
           tg.snap(snug.home) == before and not os.path.exists(os.path.join(os.path.dirname(snug.shared), "pilot")))
     bad = scope_box(tmp, "badsrc")
     w(os.path.join(bad.pold_claude, "subdir", "note.md"), "a subfolder is NOT MIGRATED\n")
-    check("silent when build reports a problem (a subfolder in an old store is not migratable)",
-          all(silent(bad, a) for a in AGENTS))
+    for agent in AGENTS:
+        rc, ctx, msg, out, err = hook(bad, agent)
+        check("%s: a build problem (a subfolder in an old store) gets a blocked line naming it, not silence" % agent,
+              rc == 0 and err == "" and MARK in ctx and "sharing is blocked: 1 problem" in ctx and "subdir" in ctx
+              and "not a top-level .md file" in ctx and "Ask me to fix that and migrate pilot" in ctx
+              and "shared_store.py plan --scope pilot" in ctx, (out, err))
+        check("%s: the blocked line shows no python command to the user (Claude only)" % agent,
+              agent == "codex" or (msg.count("\n") == 0 and "python3" not in msg and "subdir" in msg), msg)
+    stray = scope_box(tmp, "stray")
+    w(os.path.join(stray.pold_claude, "RESUME.md.bak-2026-12-01"), "an old backup\n")
+    ctx = hook(stray, "codex")[1]
+    check("a stray RESUME.md.bak-* file in an old store blocks with a line, not silence",
+          MARK in ctx and "RESUME.md.bak-2026-12-01" in ctx and "sharing is blocked" in ctx, ctx)
     check("everything written sits under the sandbox", all(x.under(tg.snap(x.home).keys()) for x in (snug, roomy)))
 
 
@@ -168,7 +204,7 @@ def test_offer_command_works(tmp):
     w(os.path.join(half.pold_claude, "RESUME.md"), "# RESUME\n\n- only claude ever ran here\n")
     for agent in AGENTS:
         ctx = hook(half, agent)[1]
-        cmd = ctx.split("Preview: ", 1)[1].split(". Not now: ", 1)[0] if "Preview: " in ctx else ""
+        cmd = plan_cmd(ctx)
         check("%s: the one-store offer names a plan command with a fresh --codex-store" % agent,
               " plan --scope pilot" in cmd and '--codex-store "$(mktemp -d)"' in cmd and "--claude-store" not in cmd, ctx)
         p = subprocess.run(["sh", "-c", cmd], env=dict(half.env, TMPDIR=tmp), capture_output=True, text=True, cwd=half.home)
@@ -176,14 +212,14 @@ def test_offer_command_works(tmp):
     other = scope_box(tmp, "cmd-half2", seed=False)
     w(os.path.join(other.pold_codex, "RESUME.md"), "# RESUME\n\n- only codex ever ran here\n")
     ctx = hook(other, "codex")[1]
-    cmd = ctx.split("Preview: ", 1)[1].split(". Not now: ", 1)[0] if "Preview: " in ctx else ""
+    cmd = plan_cmd(ctx)
     p = subprocess.run(["sh", "-c", cmd], env=dict(other.env, TMPDIR=tmp), capture_output=True, text=True, cwd=other.home)
     check("a Codex-only scope gets a --claude-store form that exits 0", '--claude-store "$(mktemp -d)"' in cmd and p.returncode == 0,
           (cmd, p.returncode, p.stdout, p.stderr))
     # both seeded: plain command
     both = scope_box(tmp, "cmd-both")
     ctx = hook(both, "claude")[1]
-    cmd = ctx.split("Preview: ", 1)[1].split(". Not now: ", 1)[0]
+    cmd = plan_cmd(ctx)
     p = subprocess.run(["sh", "-c", cmd], env=both.env, capture_output=True, text=True, cwd=both.home)
     check("a scope with both stores gets the plain plan command and it exits 0",
           "--claude-store" not in cmd and "--codex-store" not in cmd and p.returncode == 0, (cmd, p.stdout, p.stderr))
@@ -193,7 +229,8 @@ def test_offer_command_works(tmp):
         ctx = hook(empty, agent)[1]
         check("%s: the empty-scope offer says nothing to copy, has no plan or migrate command, keeps decline" % agent,
               "nothing to copy" in ctx and "shared_store = true" in ctx and "settings-line --scope pilot" in ctx
-              and " plan " not in ctx and " migrate " not in ctx and "decline --scope pilot" in ctx and ctx.count("\n") == 0, ctx)
+              and " plan " not in ctx and " migrate " not in ctx and "decline --scope pilot" in ctx and HOWTO in ctx
+              and "ask me to turn on the shared store for pilot" in ctx, ctx)
     cmd = ctx.split("run: ", 1)[1].split(". Not now", 1)[0]
     before = open(empty.cfg).read()
     p0 = subprocess.run(["sh", "-c", cmd], env=empty.env, capture_output=True, text=True, cwd=empty.home)
@@ -217,7 +254,7 @@ def test_offer_custom_store(tmp):
     b = custom_box("cust", "# RESUME\n\n- the custom store line\n")
     for agent in AGENTS:
         ctx = hook(b, agent)[1]
-        cmd = ctx.split("Preview: ", 1)[1].split(". Not now: ", 1)[0] if "Preview: " in ctx else ""
+        cmd = plan_cmd(ctx)
         check("%s: a custom-store scope is NOT told its stores are empty" % agent, MARK in ctx and "empty" not in ctx, ctx)
         check("%s: the offered plan command pre-fills --claude-store with the custom folder" % agent,
               ' plan --scope pilot' in cmd and '--claude-store "%s"' % b.custom in cmd and "dropping" in ctx, ctx)
@@ -226,8 +263,11 @@ def test_offer_custom_store(tmp):
               p.returncode == 0 and "source claude: %s (1 files)" % b.custom in p.stdout, (cmd, p.stdout, p.stderr))
     big = "# RESUME\n\n" + "".join("- a long in-flight line number %03d %s\n" % (i, "x" * 80) for i in range(60))
     snug = custom_box("cust-fit", big, extra="[agent]\ncodex_boot_bytes = 700\n")
-    check("silent when the CUSTOM store's RESUME would be cut by a small Codex pack (both agents)",
-          all(silent(snug, a) for a in AGENTS))
+    for agent in AGENTS:
+        ctx = hook(snug, agent)[1]
+        check("%s: the CUSTOM store's RESUME cut by a small Codex pack: a blocked line, not silence" % agent,
+              MARK in ctx and "too big for Codex's boot pack" in ctx and "RESUME.md" in ctx
+              and '--claude-store "%s"' % snug.custom in ctx, ctx)
     roomy = custom_box("cust-roomy", big)
     check("control: the same custom store under the default pack is offered", all(shown(roomy, a) for a in AGENTS))
     empty = custom_box("cust-empty", None)
@@ -239,7 +279,7 @@ def test_offer_custom_store(tmp):
     w(os.path.join(gone.pold_codex, "RESUME.md"), "# RESUME\n\n- codex line\n")
     for agent in AGENTS:
         ctx = hook(gone, agent)[1]
-        cmd = ctx.split("Preview: ", 1)[1].split(". Not now: ", 1)[0] if "Preview: " in ctx else ""
+        cmd = plan_cmd(ctx)
         p = subprocess.run(["sh", "-c", cmd], env=dict(gone.env, TMPDIR=tmp), capture_output=True, text=True, cwd=gone.home)
         check("%s: a missing custom folder with Codex memory: offer shown, command exits 0" % agent,
               MARK in ctx and cmd and p.returncode == 0, (ctx, p.returncode, p.stdout, p.stderr))
@@ -291,8 +331,7 @@ def test_offer_dropped_store_key(tmp):
         w(b.cfg, open(b.cfg).read().replace('store = "%s"\n' % cust, ""))
         return b
 
-    def cmd_of(ctx):
-        return ctx.split("Preview: ", 1)[1].split(". Not now: ", 1)[0] if "Preview: " in ctx else ""
+    cmd_of = plan_cmd
 
     one = dropped_box("drop-one")
     for agent in AGENTS:
@@ -393,8 +432,12 @@ def test_offer_with_warning(tmp):
     for agent in AGENTS:
         rc, ctx, msg, out, err = hook(b, agent, os.path.join(nested, "sub"))
         lines = ctx.split("\n")
-        check("%s: a nested checkout under an eligible scope prints the warning and the offer, two lines" % agent,
-              rc == 0 and len(lines) == 2 and "may not load here" in lines[0] and MARK in lines[1], (out, err))
+        check("%s: a nested checkout under an eligible scope prints the warning, then the offer (model text first line)" % agent,
+              rc == 0 and len(lines) >= 2 and "may not load here" in lines[0] and MARK in lines[1], (out, err))
+        if agent == "claude":
+            ul = msg.split("\n")
+            check("claude: the user sees exactly two lines, the warning and the plain offer",
+                  len(ul) == 2 and "may not load here" in ul[0] and MARK in ul[1] and "python3" not in msg, msg)
     check("everything written sits under the sandbox", b.under(tg.snap(b.home).keys()))
 
 
