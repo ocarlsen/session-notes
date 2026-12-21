@@ -48,7 +48,8 @@ be an older version without the Codex code. If neither works, stop and say so.
    - Write every `review.py` call with the absolute checkout path the first step printed, never
      `$SESSION_NOTES` or `cd`, and keep `SESSION_NOTES_AGENT=codex` in front. Codex asks for
      approval on `review.py prepare` and `review.py post`; answer `y` (Yes, proceed), never `p`.
-   - Run the repo checks as `python3 <absolute checkout>/bin/make_check.py` (no prefix, no arguments; it
+   - For a fork PR (Step 1's `isCrossRepository` check prints `true`), run no checks at all.
+     Otherwise run the repo checks as `python3 <absolute checkout>/bin/make_check.py` (no prefix, no arguments; it
      runs `make -C <repo> check` and refuses anything else). Unless the user opted in to the
      `make_check.py` rule, its first run fails inside the sandbox (a self-test opens a loopback
      socket) and Codex asks to rerun it outside: that first failure is not a check failure. Do not run `git ls-remote` or

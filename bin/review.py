@@ -106,6 +106,8 @@ BINDIR = HERE                # where on_verdict_posted looks for live.py
 DIFF_INLINE_CAP = 200 * 1024
 LIST_CAP = 100               # gh returns at most this many files; a full list may be truncated
 FIX_ROUND_LIMIT = 2          # the contract allows at most this many fix rounds
+# The sentence a fork PR's verdict must carry; `post` refuses a fork verdict without it.
+FORK_LINE = "Suite not run: this is a fork PR, so its code was not executed."
 _BODY_VERDICT = re.compile(r"^VERDICT: (%s|%s)$" % (wt.APPROVE, wt.CHANGES))
 
 INSTRUCTIONS = """\
@@ -133,6 +135,19 @@ List every non-blocking finding under the exact heading `## Non-blocking`, numbe
 (each still quotes its code like any finding). Write `none` under that heading when there are
 none. On a fix round, repeat any nit from the earlier verdict that is still open, with its number.
 """
+
+
+def fork_section(orp, num):
+    """The prompt section for a PR from a fork (gh's isCrossRepository): read, never run."""
+    return ("## Fork PR: do not run its code\n\n"
+            "This PR comes from a fork (isCrossRepository is true). Its code is unreviewed and "
+            "from outside the repo, and running it would execute a stranger's code on this "
+            "machine. Do not execute any of it: no tests, no conftest.py or anything it imports, "
+            "no make targets, scripts, builds, installs or imports. Read the PR and its diff only "
+            "(`git show` at the head sha is reading). Take test results from the PR's CI checks "
+            "(`gh pr checks %s -R %s`); if it has none, say there are no test results at all.\n\n"
+            "Include this exact line in your reply, before the final VERDICT line, or the "
+            "verdict cannot be posted:\n\n%s\n" % (num, orp, FORK_LINE))
 
 
 def _now():
@@ -626,9 +641,11 @@ def findings_section(prior):
 
 
 def build_prompt(check_output, contract, title, body, repo_path, sha, diff, diff_path,
-                 findings=None):
+                 findings=None, fork=None):
     parts = ["# Review request\n"]
     parts.append("## Edits to tests, fixtures and guards (look at these first)\n\n%s\n" % check_output)
+    if fork:
+        parts.append(fork)
     if findings:
         parts.append(findings)
     parts.append("## The review contract\n\n%s\n" % contract.rstrip())
@@ -709,6 +726,7 @@ def cmd_prepare(args, cfg):
     # Choose first: a refusal (no tier left) must not touch the review directory.
     tier, reason, model, effort, agent, fix_from, fallback_from = reviewer_choice(
         cfg, view.get("files"), diff, fix=(prior, main, num, sha), unavailable=unavail)
+    is_fork = view.get("isCrossRepository") is True
     os.makedirs(d, exist_ok=True)
     diff_path = None
     if len(diff.encode("utf-8")) > DIFF_INLINE_CAP:
@@ -717,13 +735,14 @@ def cmd_prepare(args, cfg):
             fh.write(diff)
     prompt = build_prompt(check_output, contract, view.get("title") or "", view.get("body"),
                           main, sha, diff, diff_path,
-                          findings=findings_section(prior) if fix_from else None)
+                          findings=findings_section(prior) if fix_from else None,
+                          fork=fork_section(orp, num) if is_fork else None)
     prompt_path = os.path.join(d, "prompt.md")
     with open(prompt_path, "w", encoding="utf-8") as fh:
         fh.write(prompt)
     meta = {"owner_repo": orp, "pr": str(num), "head_sha": sha, "prepared_at": _now(),
             "tier": tier, "model": model, "effort": effort, "fix_round_from": fix_from,
-            "fallback_from": fallback_from}
+            "fallback_from": fallback_from, "fork": is_fork}
     with open(os.path.join(d, "meta.json"), "w", encoding="utf-8") as fh:
         json.dump(meta, fh, indent=2)
         fh.write("\n")
@@ -732,6 +751,9 @@ def cmd_prepare(args, cfg):
     print("prompt: %s" % prompt_path)
     print("head: %s" % sha)
     print("review round %d" % (total + 1))
+    if is_fork:
+        print("fork PR: do not run its code (tests, scripts, make targets); test results come "
+              "from its CI checks (`gh pr checks %s -R %s`)" % (num, orp))
     notice = round_notice(changes)
     if notice:
         print(notice)
@@ -805,6 +827,10 @@ def cmd_post(args, cfg):
     body = strip_body_verdict(raw, args.verdict)
     if not body:
         raise wt.Die(1, "the review body is empty; post the reviewer's findings, not a bare verdict")
+    if view.get("isCrossRepository") is True and FORK_LINE not in [ln.strip() for ln in body.split("\n")]:
+        raise wt.Die(1, "PR #%s comes from a fork and the review body lacks the line %r, so the "
+                        "reviewer may have run the PR's code. Nothing was posted; stop and tell "
+                        "the user" % (num, FORK_LINE))
     first = body.split("\n", 1)[0]
     have_meta = isinstance(meta, dict) and all(
         isinstance(meta.get(k), str) and meta[k] for k in ("tier", "model", "effort"))
@@ -1398,6 +1424,39 @@ def selftest():
         meta = json.load(open(os.path.join(sdir, "meta.json")))
         check("meta.json", meta["head_sha"] == sha1 and meta["owner_repo"] == "example/proj"
               and meta["pr"] == "7" and meta["prepared_at"].endswith("Z"), meta)
+        check("a same-repo PR gets no fork section, no fork line and meta fork false",
+              "## Fork PR" not in prompt and "fork PR:" not in out and meta.get("fork") is False,
+              (out, meta.get("fork")))
+        # ---- a fork PR (isCrossRepository): read only, and post needs the fork line
+        put("pr_view.json", {"number": 7, "headRefOid": sha1, "state": "OPEN",
+                             "isCrossRepository": True, "headRefName": "main",
+                             "url": "https://github.com/example/proj/pull/7",
+                             "title": "Add widget", "body": "Spec: the widget must frob."})
+        rc, out, err = run("prepare", "7")
+        fprompt = open(os.path.join(sdir, "prompt.md")).read() if rc == 0 else ""
+        fmeta = json.load(open(os.path.join(sdir, "meta.json"))) if rc == 0 else {}
+        i_fork = fprompt.find("## Fork PR: do not run its code")
+        check("a fork PR prompt forbids running its code, after the test-edit output and "
+              "before the contract",
+              rc == 0 and fprompt.find("tests/test_x.py: ") < i_fork < fprompt.find("# Review contract")
+              and "no conftest.py" in fprompt and FORK_LINE in fprompt
+              and "gh pr checks 7 -R example/proj" in fprompt, (rc, err, fprompt[:600]))
+        check("prepare prints the fork line and records fork in meta.json",
+              "fork PR: do not run its code" in out and fmeta.get("fork") is True, (out, fmeta))
+        fbody = os.path.join(T, "fork-body.md")
+        with open(fbody, "w") as fh:
+            fh.write("Ran 512 tests, all passed.\nVERDICT: APPROVE\n")
+        before = len(gh_calls())
+        rc, out, err = run("post", "7", wt.APPROVE, "--body-file", fbody)
+        check("post refuses a fork verdict without the fork line and posts nothing",
+              rc == 1 and FORK_LINE in err
+              and not any("comment" in c for c in gh_calls()[before:]), (rc, err))
+        with open(fbody, "w") as fh:
+            fh.write("Read the diff only.\n  %s\nVERDICT: APPROVE\n" % FORK_LINE)
+        rc, out, err = run("post", "7", wt.APPROVE, "--body-file", fbody, "--dry-run")
+        check("post accepts a fork verdict that carries the fork line", rc == 0 and FORK_LINE in out,
+              (rc, err))
+        view(sha1)
         # an extra glob from config marks data/x.json as a test-shaped file
         put("diff.patch", "diff --git a/data/x.json b/data/x.json\n--- a/data/x.json\n"
                           "+++ b/data/x.json\n@@ -1,1 +1,1 @@\n-1\n+2\n")
