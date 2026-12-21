@@ -18,7 +18,15 @@ through modified tooling is not the contract review.
 
 ## Step 1: checks pass, and the branch is rebased
 
-Run the repo's checks (`make check`, or the repo's equivalent) and get them green. Rebase the
+First run `gh pr view <PR> --json isCrossRepository -q .isCrossRepository`. If it prints `true`,
+the PR comes from a fork: do not run its code. That means no tests, no `conftest.py` or anything it
+imports, no make targets, scripts, builds or installs, because each one executes a stranger's
+unreviewed code on this machine. Read the PR and its diff only, take the test results from its CI
+(`gh pr checks <PR>`), and if it has no CI, tell the user there are no test results at all. Skip the
+rest of this step and go to Step 2: `prepare` tells the reviewer the same, and `post` refuses a fork
+verdict that does not say the suite was not run.
+
+Otherwise, run the repo's checks (`make check`, or the repo's equivalent) and get them green. Rebase the
 branch onto the default branch first and push, so the sha that gets approved is the sha that
 merges. Do not start a review with failing checks.
 

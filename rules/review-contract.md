@@ -4,7 +4,11 @@ How a change gets reviewed before it merges. The flow is: a cheap builder writes
 session runs its own checks, then an expensive reviewer with fresh context tries to break it.
 
 ## Before the reviewer starts
-1. The session runs the repo's checks (tests, leak scan, linters) and they pass.
+1. The session runs the repo's checks (tests, leak scan, linters) and they pass. For a PR from a
+   fork (`isCrossRepository`), neither the session nor the reviewer runs the PR's code: tests,
+   `conftest.py`, make targets and scripts would all execute a stranger's code on the maintainer's
+   machine. The test results come from the PR's CI, and the verdict states that the suite was not
+   run because it is a fork PR.
 2. The session runs the test-edit check (a scan of the diff for edits to tests, fixtures and
    guard files) on the PR diff and puts its output FIRST in the
    reviewer's prompt. A change that edits the tests, fixtures or guards that would catch it is the
