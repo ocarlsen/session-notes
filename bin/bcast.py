@@ -691,6 +691,28 @@ def selftest():
     assert not input_box_empty(perm_screen), "permission screen must be refused"
     assert input_box_empty(empty_screen), "real empty screen must be accepted (positive control)"
 
+    # Raw capture-pane -e rows through the same renderer peek uses: a suggestion
+    # (grey or dim) leaves the box empty, anything typed or unsure does not.
+    ru = "\x1b[38;5;244m" + "─" * 40 + "\x1b[39m"
+    idle = "\x1b[39m❯\xa0"
+
+    def empty(*rows):
+        return input_box_empty(session_peers.render_captured([ru] + list(rows) + [ru]))
+
+    for on in ("38;5;240", "90", "2"):
+        assert empty(idle + '\x1b[%smTry "tidy it"\x1b[0m' % on), "suggestion %s: empty box" % on
+    assert empty("\x1b[38;5;240m❯\xa0Press up to edit queued messages\x1b[39m"), "busy placeholder"
+    assert not empty(idle + "hello typed words"), "typed text, idle"
+    assert not empty("\x1b[38;5;240m❯\xa0\x1b[39mhello typed words"), "typed text, turn running"
+    for on in ("38;5;240", "2"):
+        assert not empty(idle + "go \x1b[%sm[name]\x1b[0m" % on), "typed text plus a %s tail" % on
+    assert not empty(idle + "\x1b[38;5;240mab\x1b[39mcd"), "grey switched off mid-line"
+    for on in ("38;5;241", "38;2;88;88;88", "48;5;240"):
+        assert not empty(idle + "\x1b[%smwords\x1b[0m" % on), "unknown style %s refused" % on
+    assert not empty("\x1b[38;5;240m❯ queued words\x1b[39m"), "queued row is not an empty box"
+    assert not input_box_empty(session_peers.render_captured(
+        [idle + "\x1b[38;5;240mwords\x1b[39m"])), "grey with no box"
+
     guard_panes = [
         session_peers.parse_pane_line(mk("✳ menu", "%21")),
         session_peers.parse_pane_line(mk("✳ perm", "%22")),

@@ -29,10 +29,12 @@ These are the reasons behind choices that look odd at first.
   attribution marker and logs every send. `bus_nudge` types a single fixed
   string (never message content) into idle panes with unread mail, only when
   the input box is empty, and at most ten times per session per hour.
-- **Ghost text is not typed text.** Claude Code shows a dimmed suggestion in
-  the input box. A plain `capture-pane` drops styling, so the suggestion
-  reads like a half-typed reply. `peek` keeps the escapes, labels the dim
-  tail as a suggestion, then strips styling.
+- **Ghost text is not typed text.** Claude Code shows a suggestion in the
+  input box, dim or grey depending on version and theme. A plain
+  `capture-pane` drops styling, so it reads like a half-typed reply. `peek`
+  keeps the escapes, labels the suggestion tail, then strips styling. Grey
+  counts only inside the input box, because queued messages the user typed
+  are the same grey. Anything unrecognised reads as typed.
 - **A session name is not an identity.** tmux session numbers restart at 0
   with the server, so bus state is keyed on (name, creation time).
 - **Prevent, don't just report.** Index lines grow as corrections get

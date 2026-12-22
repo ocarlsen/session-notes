@@ -524,67 +524,91 @@ def find_pane(panes, target):
 
 
 # ---------------------------------------------------------------- peek
-# capture-pane without -e drops all styling, and then Claude Code's dimmed
-# autocomplete suggestion on the prompt line reads exactly like text the
-# human typed. So peek captures WITH escapes, tracks the SGR "dim" attribute
-# per character, labels a dim tail on the prompt line, then strips styling.
+# capture-pane without -e drops all styling, and then Claude Code's prompt
+# suggestion reads exactly like text the human typed. So peek captures WITH
+# escapes, tracks two SGR styles per character, labels a suggestion-styled tail
+# on the prompt line, then strips styling. The styles: "dim" (any prompt line),
+# and the grey Claude Code 2.1.354 uses in light themes (38;5;240 or 90), which
+# counts only in the input box itself (❯ then a no-break space, a rule row
+# directly above and below): a queued message the user typed is the same grey.
+# A grey suggestion wrapped to a second row stays "typed" (no rule below it).
 _ESC_RE = re.compile(
     r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?"   # OSC (hyperlinks etc.)
     r"|\x1b\[([0-?]*)[ -/]*([@-~])"         # CSI, group 1 = params, 2 = final
     r"|\x1b.?", re.S)                        # anything else
 
 
-def _dim_after(params, dim):
-    """Apply one SGR parameter list to the dim flag. 38/48/58 consume their
-    colour arguments so a '2' inside '38;2;r;g;b' is not read as dim-on."""
+def _sgr(params, dim, grey):
+    """Apply one SGR parameter list to the (dim, grey foreground) flags. 38/48/58
+    consume their colour arguments so a '2' inside '38;2;r;g;b' is not read as
+    dim-on. Any foreground but the two suggestion greys ends grey."""
     codes = params.split(";") if params else [""]
     i = 0
     while i < len(codes):
         c = codes[i]
         if c in ("38", "48", "58"):
             mode = codes[i + 1] if i + 1 < len(codes) else ""
+            if c == "38":
+                grey = codes[i + 1:i + 3] == ["5", "240"]
             i += {"5": 3, "2": 5}.get(mode, 1)
             continue
         if c == "2":
             dim = True
         elif c in ("", "0", "22"):
             dim = False
+        if c == "90":
+            grey = True
+        elif c in ("", "0", "39") or c.startswith("38:") or (
+                len(c) == 2 and c[0] in "39" and c[1] in "01234567"):
+            grey = False
         i += 1
-    return dim
+    return dim, grey
+
+
+def _styles(line):
+    """[(char, is_dim, is_grey)] for one captured line, escapes removed. Style
+    is not carried over from the row above."""
+    out, dim, grey, pos = [], False, False, 0
+    for m in _ESC_RE.finditer(line):
+        out.extend((ch, dim, grey) for ch in line[pos:m.start()])
+        params, final = m.group(1), m.group(2)
+        if final == "m" and params is not None and params[:1] not in "<=>?":
+            dim, grey = _sgr(params, dim, grey)
+        elif final == "m" and params == "":
+            grey = False  # bare reset; the test above skips it, and dim is left as it was
+        pos = m.end()
+    out.extend((ch, dim, grey) for ch in line[pos:])
+    return out
 
 
 def _styled_chars(line):
     """[(char, is_dim)] for one captured line, escapes removed."""
-    out, dim, pos = [], False, 0
-    for m in _ESC_RE.finditer(line):
-        out.extend((ch, dim) for ch in line[pos:m.start()])
-        params, final = m.group(1), m.group(2)
-        if final == "m" and params is not None and params[:1] not in "<=>?":
-            dim = _dim_after(params, dim)
-        pos = m.end()
-    out.extend((ch, dim) for ch in line[pos:])
-    return out
+    return [(c, d) for c, d, _ in _styles(line)]
 
 
-def render_line(line):
-    chars = _styled_chars(line)
-    plain = "".join(c for c, _ in chars)
+def render_line(line, in_box=False):
+    """One captured line as plain text, a suggestion labelled. `in_box` says the
+    rows directly above and below are rules; without it grey is typed text."""
+    styles = _styles(line)
+    plain = "".join(c for c, _, _ in styles)
     lead = len(plain) - len(plain.lstrip())
     if not plain[lead:].startswith(PROMPT):
         return plain
+    take_grey = in_box and plain[lead + 1:lead + 2] == "\xa0"
+    chars = [(c, d or (g and take_grey)) for c, d, g in styles]
     body = [(c, d) for c, d in chars[lead + 1:] if c not in (" ", "\xa0")]
     if not body or not any(d for _, d in body):
         return plain
-    first_dim = next(i for i, (_, d) in enumerate(body) if d)
-    if not all(d for _, d in body[first_dim:]):
-        return plain  # dim switches on and off: not the suggestion pattern
-    if first_dim == 0:
+    first = next(i for i, (_, d) in enumerate(body) if d)
+    if not all(d for _, d in body[first:]):
+        return plain  # the style switches on and off: not the suggestion pattern
+    if first == 0:
         return "%s %s" % (PROMPT, GHOST)
-    # Typed prefix: everything after the prompt up to the first dim char.
+    # Typed prefix: everything after the prompt up to the first suggestion char.
     typed, seen = [], 0
     for c, d in chars[lead + 1:]:
         if c not in (" ", "\xa0"):
-            if seen == first_dim:
+            if seen == first:
                 break
             seen += 1
         typed.append(c)
@@ -592,7 +616,10 @@ def render_line(line):
 
 
 def render_captured(lines):
-    return [render_line(l) for l in lines]
+    lines = list(lines)
+    rules = [False] + ["".join(c for c, _ in _styled_chars(l)).strip().startswith("─")
+                       for l in lines] + [False]
+    return [render_line(l, rules[i] and rules[i + 2]) for i, l in enumerate(lines)]
 
 
 def peek(pane, lines=0):
@@ -1166,6 +1193,57 @@ def selftest():
     check("sibling with home as prefix left alone", short_path("/h/meow", "/h/me") == "/h/meow")
     check("osc link stripped",
           render_line("\x1b]8;;http://x\x07link\x1b]8;;\x07") == "link")
+
+    # ---- grey suggestions (2.1.354 light themes): only in the input box
+    rl = E + "38;5;244m" + "─" * 40 + E + "39m"
+    NB = "\xa0"
+    box = lambda row: render_captured([rl, row, rl])[1]
+    idle = E + "39m" + PROMPT + NB
+    busy = E + "38;5;240m" + PROMPT + NB + E + "39m"
+    for name, on, off in (("240", "38;5;240", "39"), ("90", "90", "39"), ("dim", "2", "0")):
+        check("box: %s suggestion labelled" % name,
+              box(idle + E + on + 'mTry "tidy it"' + E + off + "m") == PROMPT + " " + GHOST)
+    check("box: typed text idle", box(idle + "hello typed words") == PROMPT + NB + "hello typed words")
+    check("box: typed text while a turn runs",
+          box(busy + "hello typed words") == PROMPT + NB + "hello typed words")
+    for name, on in (("grey", "38;5;240"), ("dim", "2")):
+        check("box: typed then %s tail" % name,
+              box(idle + E + "38;5;63m/model" + E + "39m  " + E + on + "m[name]" + E + "0m")
+              == PROMPT + " /model " + GHOST_TAIL)
+    for off in ("39", "0", "", "37", "97", "38;5;63"):
+        check("box: grey ended by %r is plain" % off,
+              box(idle + E + "38;5;240mab" + E + off + "mcd") == PROMPT + NB + "abcd")
+    for other in ("38;5;241", "38;2;88;88;88", "38:5:240", "48;5;240", "38;5;90", "58;5;240"):
+        check("box: %s is not suggestion grey" % other,
+              box(idle + E + other + "mwords") == PROMPT + NB + "words")
+    check("box: other colour after grey ends it",
+          box(idle + E + "38;5;240m" + E + "38;2;9;9;9mwords") == PROMPT + NB + "words")
+    check("box: grey survives a background change",
+          box(idle + E + "38;5;240mab" + E + "48;5;255mcd") == PROMPT + " " + GHOST)
+    check("box: busy placeholder",
+          box(E + "38;5;240m" + PROMPT + NB + "Press up to edit queued messages" + E + "39m")
+          == PROMPT + " " + GHOST)
+    q1 = E + "38;5;240m" + E + "48;5;255m" + PROMPT + " first queued words" + E + "39m"
+    q2 = E + "38;5;240m" + PROMPT + " second queued words" + E + "39m"
+    full = ["reply", q1, q2, rl, idle + E + '38;5;240mTry "tidy it"' + E + "39m", rl, "  /path"]
+    shot = render_captured(full)
+    check("queued rows stay plain", shot[1] == PROMPT + " first queued words"
+          and shot[2] == PROMPT + " second queued words")
+    check("empty box below queued rows labelled", shot[4] == PROMPT + " " + GHOST)
+    # nbsp alone: a plain-space grey row that does sit between rules
+    check("plain space after the glyph is not the box row", box(q2) == PROMPT + " second queued words")
+    # rules alone: a no-break-space grey row outside a box
+    gr = idle + E + "38;5;240mwords" + E + "39m"
+    for name, rows in (("no rules", ["x", gr, "x"]), ("rule above only", [rl, gr, "x"]),
+                       ("rule below only", ["x", gr, rl]), ("first row", [gr, rl]),
+                       ("last row", [rl, gr])):
+        check("grey outside a box is plain: " + name,
+              PROMPT + NB + "words" in render_captured(rows))
+    check("render_line alone refuses grey", render_line(gr) == PROMPT + NB + "words")
+    wrapped = render_captured([rl, gr, E + "38;5;240m  more" + E + "39m", rl])
+    check("wrapped grey stays typed", wrapped[1] == PROMPT + NB + "words")
+    check("codex: grey is not dim",
+          not codex_input_box_empty([rl, E + "1m›" + E + "0m " + E + "38;5;240mwords" + E + "39m", rl]))
 
     # ---- hook state over title state (no files: read and parents are stubbed)
     def hs(title, pane_id, pid):

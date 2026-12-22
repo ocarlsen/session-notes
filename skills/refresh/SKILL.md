@@ -80,9 +80,9 @@ invisible to it.
 **How to read a peek:** text on the input line at the bottom of the pane is **NOT evidence of
 intent or a pending action**. It is either the user's typed-but-UNSENT input OR, just as often,
 **GHOST AUTO-SUGGESTION**: the TUI's greyed autocomplete of a likely command that nobody typed and
-nobody has pressed enter on. `--peek` labels a dim (SGR 2) prompt tail as ghost; a raw
+nobody has pressed enter on. `--peek` labels a dim or grey suggestion tail as ghost; a raw
 `tmux capture-pane` without `-e` strips that styling and cannot tell, so peek via the helper. Even
-an unlabelled line may still be ghost (wrapped or non-dim), so **never attribute prompt-line
+an unlabelled line may still be ghost (wrapped or another style), so **never attribute prompt-line
 text to the user or treat it as "about to run"**: a `finish the reflect` or a queued `/rnr` at the
 prompt has NOT executed and may be pure autosuggestion. A sibling is only actually mid-`/reflect`
 if its *scrollback* shows reflect activity IN PROGRESS (skill launch, memory/RESUME edits); that is
