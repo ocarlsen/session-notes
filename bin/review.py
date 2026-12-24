@@ -49,7 +49,9 @@ here, never restated.
         fixed` or `<PR> N<k> dropped <reason>` (`<PR> all fixed|dropped <reason>` for a verdict
         with no numbered nits). Refuses the whole file on a malformed line, an unknown PR or
         undisposed nit; else posts one marker comment per source PR and `not carried (sweep PR)`
-        on the sweep PR. The merge gate ignores markers. --dry-run prints them instead.
+        on the sweep PR. An empty FILE (every nit came from the tracking issue) marks only the
+        sweep PR, and is refused while any other PR is unswept. The merge gate ignores markers.
+        --dry-run prints them instead.
     review.py --selftest
 
 TIERS. The tier is computed from the PR's FILE LIST (`gh pr view --json files`), never from
@@ -1141,7 +1143,7 @@ def cmd_nits_list(args, cfg, gh=None, git=None):
 
 def parse_dispositions(text):
     """{pr: {"all": (status, reason) or None, "nits": {id: (status, reason)}}}. Refuses (Die) the
-    whole file on any malformed line or a conflicting repeat."""
+    whole file on any malformed line or a conflicting repeat. {} for a file with no lines."""
     out = {}
     for n, raw in enumerate(text.splitlines(), 1):
         if not raw.strip():
@@ -1165,8 +1167,6 @@ def parse_dispositions(text):
                 raise wt.Die(1, "dispositions line %d: PR %s %s is listed twice or mixes `all` with "
                                 "numbered nits" % (n, pr, which))
             e["nits"][which] = (status, reason)
-    if not out:
-        raise wt.Die(1, "the dispositions file has no lines")
     return out
 
 
@@ -1239,6 +1239,14 @@ def cmd_nits_mark(args, cfg, gh=None):
         raise wt.Die(1, "PR #%s is titled %r, not %r: check the number (marking the wrong PR hides "
                         "its nits for good)" % (sweep, view.get("title"), SWEEP_TITLE))
     _, _, items, _, _ = _nits_gather(gh, main, _check_since(args.since))
+    if not disp:  # a sweep whose nits all came from the tracking issue
+        others = sorted(it["number"] for it in items if it["number"] != sweep)
+        if others:
+            raise wt.Die(1, "the dispositions file has no lines, but these PRs are still unswept: %s"
+                            % " ".join("#%s" % n for n in others))
+        if not items:
+            raise wt.Die(1, "the dispositions file has no lines and sweep PR #%s is not in the unswept "
+                            "list (already marked, or it left no nits): nothing to mark" % sweep)
     plan = plan_marks(disp, items, sweep)
     plan[sweep] = wt.NITS_SWEEP_LINE + "\n"
     for num, body in plan.items():
@@ -2720,11 +2728,12 @@ def selftest():
               rc == 0 and "4 unswept PRs, 7 nits, 1 tracking lines" in o.getvalue() and "## PR #10: PR 10" in md
               and "No `## Non-blocking` heading" in md and "- [ ] one" in md, (rc, o.getvalue(), e.getvalue()))
         # nits mark
-        def mark(lines, sweep=99, state="MERGED", dry=False, title="Nit sweep: 12/16"):
+        def mark(lines, sweep=99, state="MERGED", dry=False, title="Nit sweep: 12/16", comments=cs,
+                 prs=range(10, 19)):
             f = os.path.join(T, "disp.txt")
             with open(f, "w") as fh:
                 fh.write(lines)
-            g = FakeGh(cs, [mpr(n) for n in range(10, 19)], sweep_state=state)
+            g = FakeGh(comments, [mpr(n) for n in prs], sweep_state=state)
             g.sweep_title = title
             o, e = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(o), contextlib.redirect_stderr(e):
@@ -2772,6 +2781,25 @@ def selftest():
               rc == 0 and sorted(posted) == [10, 16, 99]
               and posted[10].splitlines()[0] == "Review nits: swept in #99"
               and posted[99].strip() == wt.NITS_SWEEP_LINE, (rc, g.posted, e))
+        # an empty file: every nit of the sweep came from the tracking issue
+        own = [ap(90, 99, nb2)]
+        rc, o, e, g = mark("\n", comments=own, prs=[99])
+        check("nits mark: an empty file marks only the sweep PR",
+              rc == 0 and [(int(n), b.strip()) for n, b in g.posted] == [(99, wt.NITS_SWEEP_LINE)], (rc, g.posted, e))
+        rc, o, e, g = mark("", comments=own, prs=[99], dry=True)
+        check("nits mark: an empty file, dry run posts nothing",
+              rc == 0 and not g.posted and "#99" in o and wt.NITS_SWEEP_LINE in o, (rc, o, e))
+        rc, o, e, g = mark("", comments=cs + own, prs=list(range(10, 19)) + [99])
+        check("nits mark: an empty file is refused while other PRs are unswept, naming them",
+              rc == 1 and "still unswept" in e and "#10" in e and "#16" in e and "#99" not in e and not g.posted, (rc, e))
+        marked = own + [nc(91, 99, "reviewer-bot", wt.NITS_SWEEP_LINE + "\n")]
+        rc, o, e, g = mark("", comments=marked, prs=[99])
+        check("nits mark: an empty file never marks the sweep PR twice",
+              rc == 1 and "nothing to mark" in e and not g.posted, (rc, e))
+        rc, o, e, g = mark("", comments=own, prs=[99], state="OPEN")
+        check("nits mark: an empty file still needs a merged sweep PR", rc == 1 and "not merged" in e and not g.posted, (rc, e))
+        rc, o, e, g = mark("", comments=own, prs=[99], title="Fix the widget")
+        check("nits mark: an empty file still needs the sweep title", rc == 1 and "Nit sweep" in e and not g.posted, (rc, e))
 
     BINDIR = saved_bindir
     os.chdir(saved_cwd)
