@@ -115,6 +115,8 @@ nit sweep fixes or drops them in one batch, when the user asks for one:
    gone is dropped with the reason.
 3. One worktree and one PR titled `Nit sweep`. Its body lists every nit verbatim with its
    disposition (`fixed` or `dropped <reason>`): the body is the reviewer's spec.
+   When the sweep is large, split the fixes across parallel builders by file, no file going to two
+   builders. It is still one worktree and one PR.
 4. The normal review (Steps 1 to 6). Blocking findings on the sweep PR get the usual 2 fix rounds.
 5. After the user's yes and `wt merge`, write the dispositions file (one line per nit: `<PR> N<k>
    fixed` or `<PR> N<k> dropped <reason>`; `<PR> all fixed|dropped <reason>` for a verdict with no
