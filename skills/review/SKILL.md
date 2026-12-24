@@ -122,5 +122,6 @@ nit sweep fixes or drops them in one batch, when the user asks for one:
    fixed` or `<PR> N<k> dropped <reason>`; `<PR> all fixed|dropped <reason>` for a verdict with no
    numbered nits) and run `review.py nits mark <sweepPR> --dispositions FILE` (`--dry-run` first
    shows the comments). It refuses unless the sweep PR is merged and every nit of every listed PR
-   is disposed, then posts one marker comment per source PR and one on the sweep PR. The merge gate
+   is disposed, then posts one marker comment per source PR and one on the sweep PR. When every nit
+   came from the tracking issue, pass an empty file: it marks only the sweep PR. The merge gate
    ignores these comments.
