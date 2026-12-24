@@ -9,6 +9,7 @@ temp HOME with its own config; written paths are asserted to sit under the sandb
 no API key, no claude/codex CLI."""
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -32,6 +33,12 @@ def plan_cmd(ctx):
     rest = ctx.split("Preview: ", 1)[1]
     return rest.split(". Migrate after", 1)[0] if ". Migrate after" in rest else rest.split(". Not now: ", 1)[0]
 AGENTS = ("claude", "codex")
+
+
+def says_empty(ctx):
+    """True when the offer's words say "empty". File paths are left out: the text names the checkout
+    and the sandbox, and either folder can have the word in its name (#347)."""
+    return "empty" in re.sub(r"""'/[^']*'|"/[^"]*"|/\S+""", "", ctx)
 
 
 def scope_box(tmp, name, scope_extra="", cfg_extra="", seed=True, scope="pilot", claude=True, codex=True):
@@ -97,6 +104,12 @@ def test_offer_shown(tmp):
     os.makedirs(sub)
     check("a subfolder of the scope gets the offer too", all(shown(b, a, sub) for a in AGENTS))
     check("everything written sits under the sandbox", b.under(tg.snap(b.home).keys()))
+
+
+def test_says_empty(tmp):
+    check("says_empty: the offer's own wording counts", says_empty("both are empty, so there is nothing to copy"), "")
+    check("says_empty: a path with the word does not (bare, double and single quoted)",
+          not says_empty("""python3 /w/x-empty/bin/a.py plan --claude-store "/t/my empty/s" '/w/an empty b/c' now"""), "")
 
 
 def test_offer_empty_stores(tmp):
@@ -255,7 +268,7 @@ def test_offer_custom_store(tmp):
     for agent in AGENTS:
         ctx = hook(b, agent)[1]
         cmd = plan_cmd(ctx)
-        check("%s: a custom-store scope is NOT told its stores are empty" % agent, MARK in ctx and "empty" not in ctx, ctx)
+        check("%s: a custom-store scope is NOT told its stores are empty" % agent, MARK in ctx and not says_empty(ctx), ctx)
         check("%s: the offered plan command pre-fills --claude-store with the custom folder" % agent,
               ' plan --scope pilot' in cmd and '--claude-store "%s"' % b.custom in cmd and "dropping" in ctx, ctx)
         p = subprocess.run(["sh", "-c", cmd], env=dict(b.env, TMPDIR=tmp), capture_output=True, text=True, cwd=b.home)
@@ -338,7 +351,7 @@ def test_offer_dropped_store_key(tmp):
         rc, ctx, msg, out, err = hook(one, agent)
         cmd = cmd_of(ctx)
         check("%s: recorded store with content, `store` dropped: never 'empty', no placeholder" % agent,
-              rc == 0 and err == "" and "empty" not in ctx and "nothing to copy" not in ctx
+              rc == 0 and err == "" and not says_empty(ctx) and "nothing to copy" not in ctx
               and "<the one folder" not in ctx and (out.strip() == "" or cmd), (out, err))
         p = subprocess.run(["sh", "-c", cmd], env=dict(one.env, TMPDIR=tmp), capture_output=True, text=True, cwd=one.home) if cmd else None
         check("%s: the offered plan command exits 0 and reads the recorded store" % agent,
@@ -467,7 +480,7 @@ def main():
     tmp = os.path.realpath(tempfile.mkdtemp(prefix="sn-shared-offer-"))
     real_home = os.environ.get("HOME")
     try:
-        for fn in (test_offer_shown, test_offer_empty_stores, test_offer_silent_cases, test_offer_decline,
+        for fn in (test_says_empty, test_offer_shown, test_offer_empty_stores, test_offer_silent_cases, test_offer_decline,
                    test_offer_pack_fit, test_offer_command_works, test_offer_custom_store,
                    test_offer_dropped_store_key, test_offer_ledger_corrupt, test_offer_ledger_warn_quiet, test_offer_single_agent, test_offer_with_warning, test_offer_config):
             fn(tmp)
