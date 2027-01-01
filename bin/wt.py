@@ -32,6 +32,12 @@ that is the base of another open PR (GitHub would close those PRs), and never de
 `feat/*` branch except the head of the final PR into the default branch. `wt feature-pr`
 opens that final PR and lists the merged sub-PRs and any commit no sub-PR covers.
 
+FORK PRS (gh's isCrossRepository). `wt merge <N>` needs no worktree, local branch or origin ref:
+the fork's owner picks the head branch name, so it never selects anything local. The head is the
+PR's head sha, cross-checked with `git ls-remote origin refs/pull/<N>/head` (nothing from the fork
+is fetched, checked out or run), and the same verdict, CI and consent steps apply. The fork's branch
+is kept. Merge a fork PR by number, not by worktree name. `wt sync` refuses a fork PR.
+
 THE VERDICT GATE (the safety property of `merge`). A review is a PR comment whose FIRST line
 is exactly `Review verdict: APPROVE <40-hex head sha>` or `Review verdict: CHANGES <sha>`.
 Only comments written by the token's own GitHub login count (a stranger commenting on a
@@ -764,7 +770,7 @@ def _owner_repo(url):
     return m.group(1), m.group(2)
 
 
-PR_FIELDS = "number,headRefName,headRefOid,state,url,title,baseRefName"
+PR_FIELDS = "number,headRefName,headRefOid,state,url,title,baseRefName,isCrossRepository"
 
 
 def _pr_number(name):
@@ -779,10 +785,37 @@ def _on_no_remote_branch(path):
     return r.returncode != 0 or not r.stdout.strip()
 
 
+def is_fork(view):
+    return view.get("isCrossRepository") is True
+
+
+def fork_by_name_refusal(view):
+    return Die(1, "PR #%s comes from a fork, so a local worktree or branch is not its head; nothing was "
+                  "merged. Merge it by number: wt merge %s" % (view.get("number"), view.get("number")))
+
+
+def pull_head(main, number, oid):
+    """A fork PR's head sha, accepted only when origin's refs/pull/<N>/head agrees with gh. ls-remote,
+    not fetch: nothing from the fork lands in this repo."""
+    if not _SHA.match(oid):
+        raise Die(4, "PR #%s: gh reports no usable head sha (%r); refusing" % (number, oid))
+    ref = "refs/pull/%s/head" % number
+    r = git(main, "ls-remote", "origin", ref, check=False)
+    if r.returncode != 0:
+        raise Die(4, "PR #%s: git ls-remote origin %s failed (%s), so gh's head %s cannot be "
+                     "cross-checked; refusing" % (number, ref, r.stderr.strip(), oid))
+    found = "".join(l.split("\t")[0] for l in r.stdout.splitlines() if l.split("\t")[-1] == ref)
+    if found != oid:
+        raise Die(4, "PR #%s: origin's %s is %s but gh reports head %s; refusing (retry if the PR was "
+                     "just pushed)" % (number, ref, found or "missing", oid))
+    return oid
+
+
 def resolve_target(gh, main, name, allow_feature=True):
     """(path, branch, view). A worktree name or branch first, then a feat/ branch (merge only), then a
     PR number (`77` or `#77`): the PR's head branch and the worktree on it (same branch name, else same
-    HEAD commit). `branch` is the LOCAL branch; the PR's own head name is view['headRefName']."""
+    HEAD commit). `branch` is the LOCAL branch; the PR's own head name is view['headRefName'].
+    A fork PR found by number has no path, and `branch` is its head name on the fork."""
     try:
         w = find_worktree(main, name)
         return w["path"], w["branch"], None
@@ -798,6 +831,9 @@ def resolve_target(gh, main, name, allow_feature=True):
     except GhError as exc:
         raise Die(1, "gh failed: %s" % exc)
     ref, oid = view.get("headRefName") or "", view.get("headRefOid") or ""
+    if is_fork(view):
+        # Before any match by name or commit: the fork's owner picks the head branch name.
+        return None, ref, view
     wts = [w for w in list_worktrees(main) if not w["main"]]
     for w in wts:
         if ref and w["branch"] == ref:
@@ -840,29 +876,37 @@ def cmd_merge(args, cfg):
     default = default_branch(main)
     gh = Gh(cfg)
     path, branch, view = resolve_target(gh, main, args.name)
-    if not branch or branch == default:
+    fork = view is not None and is_fork(view)   # by number; by name it is refused below
+    if not fork and (not branch or branch == default):
         raise Die(1, "%s is not on a non-default branch" % (path or branch))
     r = git(main, "fetch", "origin", check=False)
     if r.returncode != 0:
         print("warning: git fetch origin failed (%s)" % r.stderr.strip(), file=sys.stderr)
     if path and is_dirty(path):
         raise Die(4, "%s has uncommitted changes; commit and push, then retry" % path)
-    head = gout(path, "rev-parse", "HEAD") if path else \
-        git(main, "rev-parse", "--verify", "-q", "refs/remotes/origin/" + branch, check=False).stdout.strip()
-    if not head:
-        raise Die(4, "origin/%s not found; nothing to merge" % branch)
-    remote = git(main, "rev-parse", "--verify", "-q", "refs/remotes/origin/" + branch, check=False).stdout.strip()
+    if fork:
+        head = remote = pull_head(main, view["number"], view.get("headRefOid") or "")
+    else:
+        head = gout(path, "rev-parse", "HEAD") if path else \
+            git(main, "rev-parse", "--verify", "-q", "refs/remotes/origin/" + branch, check=False).stdout.strip()
+        if not head:
+            raise Die(4, "origin/%s not found; nothing to merge" % branch)
+        remote = git(main, "rev-parse", "--verify", "-q", "refs/remotes/origin/" + branch,
+                     check=False).stdout.strip()
     if remote != head:
         # The PR's head branch may have another name on GitHub; its exact sha is compared below. Here
         # only the certain case is refused without asking gh: no origin branch points at HEAD at all.
         onorigin = git(main, "for-each-ref", "--points-at", head, "--format=%(refname)",
                        "refs/remotes/origin", check=False).stdout.strip()
         if not onorigin:
-            raise Die(4, "local HEAD %s is not origin/%s (%s); push first" % (
+            raise Die(4, "local HEAD %s is not origin/%s (%s); push first (a PR from a fork is not "
+                         "pushed: merge it by number, wt merge <N>)" % (
                 head[:10], branch, remote[:10] or "branch not on origin"))
     try:
         if view is None:
             view = gh.json(["pr", "view", branch, "--json", PR_FIELDS], main)
+            if is_fork(view):
+                raise fork_by_name_refusal(view)
         owner, repo = _owner_repo(view.get("url"))
         login = gh.run(["api", "user", "--jq", ".login"], main).strip()
         comments = gh.json(["api", "--paginate",
@@ -922,7 +966,11 @@ def cmd_merge(args, cfg):
     else:
         print(no_yes_line(view["number"], orp, no_yes))
     base = view.get("baseRefName") or (recorded_base(main, branch) if path else None) or default
-    delete, why = may_delete_head(head_ref, base, default, open_prs_targeting(gh, main, head_ref))
+    if fork:
+        # No open-PR lookup: an origin branch of the same name is unrelated.
+        delete, why = False, "it belongs to the contributor's fork"
+    else:
+        delete, why = may_delete_head(head_ref, base, default, open_prs_targeting(gh, main, head_ref))
     merge = ["gh", "pr", "merge", str(view["number"]), "--squash"] + (["--delete-branch"] if delete else []) + [
         "--match-head-commit", head, "-R", "%s/%s" % (owner, repo)]
     print("PR #%s merges %s into %s" % (view["number"], head_ref, base))
@@ -1078,6 +1126,11 @@ def cmd_sync(args, cfg):
             view = {}
     if not isinstance(view, dict):
         view = {}
+    if is_fork(view):
+        raise Die(1, "PR #%s comes from a fork; not syncing. Its branch lives on the contributor's fork, "
+                     "so a push to origin would create or move a branch in this repo. The contributor "
+                     "updates it (or uses GitHub's \"Update branch\" button), and the new head needs a "
+                     "fresh review." % view.get("number"))
     if view and view.get("state") not in (None, "OPEN"):
         raise Die(1, "PR #%s is %s, not OPEN; not syncing (a push would re-create a deleted branch)"
                   % (view.get("number"), view.get("state")))
@@ -3139,6 +3192,128 @@ def selftest():
         check("merge by number (#192 F2): a pushed worktree stacked on the PR head is not called unpushed",
               rc == 1 and "has no worktree here" in err and "not pushed" not in err and "push them" not in err
               and "stacked on the PR's head" in err and "stackedn" in err, (rc, out, err))
+
+        # fork PRs (#339): the head is on no origin branch, only on refs/pull/<N>/head
+        FK = mkrepo("forkrepo")
+        FKO = os.path.join(T, "forkrepo.git")
+        FKC = os.path.join(T, "forkclone")   # stands in for the contributor
+        g(T, "clone", "-q", FKO, FKC)
+        commit(FKC, "fork.txt", "fork\n", "from a fork")
+        fk_sha = g(FKC, "rev-parse", "HEAD")
+        g(FKC, "push", "-q", "origin", "HEAD:refs/pull/90/head")
+
+        def fork_view(name="fix/judge", oid=fk_sha, number=90, state="OPEN"):
+            return dict(view, number=number, headRefName=name, headRefOid=oid, baseRefName="main",
+                        state=state, isCrossRepository=True,
+                        url="https://github.com/example/proj/pull/%d" % number)
+
+        def merges():
+            return [e["argv"] for e in log() if e["argv"][:2] == ["pr", "merge"]]
+
+        def local_state():
+            return (g(FK, "for-each-ref"), g(FK, "worktree", "list", "--porcelain"))
+
+        def origin_refs():
+            return g(T, "--git-dir", FKO, "for-each-ref")
+
+        merge_ready(fork_view(), fk_sha)
+        before = local_state()
+        rc, out, err = wt(FK, "merge", "90", "--dry-run")
+        check("fork merge --dry-run: gates pass, no --delete-branch, nothing merged",
+              rc == 0 and "verdict gate passed" in out and "CI gate passed" in out
+              and "contributor's fork" in out and "--delete-branch" not in out and not merges(), (rc, out, err))
+        rc, out, err = wt(FK, "merge", "90")
+        mc = merges()
+        check("fork merge by number: no worktree and no origin ref needed, pinned to the head",
+              rc == 0 and len(mc) == 1 and mc[0][2] == "90" and "--delete-branch" not in mc[0]
+              and mc[0][mc[0].index("--match-head-commit") + 1] == fk_sha, (rc, out, err, mc))
+        check("fork merge: no local branch, worktree or remote ref appears, and the fork commit is not fetched",
+              local_state() == before and sh(["git", "cat-file", "-e", fk_sha], FK)[0] != 0,
+              (before, local_state()))
+        check("fork merge: gh pr view asks for isCrossRepository, and no open-PR lookup for the fork's name",
+              any(e["argv"][:2] == ["pr", "view"]
+                  and "isCrossRepository" in e["argv"][e["argv"].index("--json") + 1].split(",") for e in log())
+              and not any(e["argv"][:2] == ["pr", "list"] for e in log()), log())
+
+        for name in ("feat/suite-timeout", "main"):
+            merge_ready(fork_view(name), fk_sha)
+            rc, out, err = wt(FK, "merge", "90")
+            check("fork merge: a head branch named %s on the fork merges" % name,
+                  rc == 0 and len(merges()) == 1 and "--delete-branch" not in merges()[0]
+                  and local_state() == before, (rc, out, err))
+
+        wt(FK, "new", "samename")
+        SN = os.path.join(FK, ".worktrees", "samename")
+        for label, sn_sha in (("another commit", fk_sha), ("the same commit", None)):
+            if sn_sha is None:
+                commit(SN, "sn.txt", "sn\n")
+                sn_sha = g(SN, "rev-parse", "HEAD")
+                g(SN, "push", "-q", "origin", "HEAD:refs/pull/91/head")
+                number = 91
+            else:
+                number = 90
+            merge_ready(fork_view("samename", sn_sha, number), sn_sha)
+            had = local_state()
+            rc, out, err = wt(FK, "merge", str(number))
+            check("fork merge: a local worktree of the same name at %s survives untouched" % label,
+                  rc == 0 and len(merges()) == 1 and "--delete-branch" not in merges()[0]
+                  and os.path.isdir(SN) and local_state() == had, (rc, out, err))
+
+        other = "d" * 40
+        good = [cm("me", verdict_line(APPROVE, fk_sha), "2026-01-02T00:00:00Z", 2)]
+        bad_ci = {"total_count": 1, "check_runs": [{"name": "t", "status": "completed", "conclusion": "failure"}]}
+        wait_ci = {"total_count": 1, "check_runs": [{"name": "t", "status": "in_progress", "conclusion": None}]}
+        for label, code, word, v, comments, runs in (
+                ("no verdict", 6, "no review verdict", fork_view(), [], None),
+                ("CHANGES", 6, "CHANGES", fork_view(),
+                 [cm("me", verdict_line(CHANGES, fk_sha), "2026-01-02T00:00:00Z", 2)], None),
+                ("APPROVE at a stale sha", 6, "approved sha", fork_view(),
+                 [cm("me", verdict_line(APPROVE, other), "2026-01-02T00:00:00Z", 2)], None),
+                ("APPROVE by another login", 6, "other authors", fork_view(),
+                 [cm("stranger", verdict_line(APPROVE, fk_sha), "2026-01-02T00:00:00Z", 2)], None),
+                ("failing CI", 8, "CI gate refused", fork_view(), good, bad_ci),
+                ("pending CI", 8, "CI gate refused", fork_view(), good, wait_ci),
+                ("state not OPEN", 1, "not OPEN", fork_view(state="CLOSED"), good, None),
+                ("ls-remote sha mismatch", 4, fk_sha, fork_view(oid=other),
+                 [cm("me", verdict_line(APPROVE, other), "2026-01-02T00:00:00Z", 2)], None),
+                ("missing pull ref", 4, "missing", fork_view(number=92), good, None),
+                ("unusable head sha", 4, "no usable head sha", fork_view(oid="abc"), good, None)):
+            setup_gate(comments, v=v)
+            if runs:
+                canned("check_runs.json", runs)
+            rc, out, err = wt(FK, "merge", str(v["number"]))
+            check("fork merge refuses: %s (%d), no pr merge" % (label, code),
+                  rc == code and word in err and not merges(), (rc, out, err))
+
+        # by worktree name: refused whether or not the local HEAD is on origin
+        wt(FK, "new", "byname")
+        merge_ready(fork_view(), fk_sha)
+        rc, out, err = wt(FK, "merge", "byname")
+        check("fork merge by worktree name (HEAD on origin) refuses and names the number",
+              rc == 1 and "wt merge 90" in err and "verdict gate" not in out + err and not merges()
+              and not any(e["argv"][0] == "api" and e["argv"][-1].endswith("/comments") for e in log()),
+              (rc, out, err))
+        BN = os.path.join(FK, ".worktrees", "byname")
+        commit(BN, "byname.txt", "b\n")
+        merge_ready(fork_view(), fk_sha)
+        reset_stub()
+        rc, out, err = wt(FK, "merge", "byname")
+        check("fork merge by worktree name (HEAD not on origin) points at merge by number, without asking gh",
+              rc == 4 and "merge it by number" in err and not log(), (rc, out, err))
+
+        # sync refuses a fork PR; main has moved, so a sync that ran would merge and push
+        commit(FK, "moved.txt", "m\n", "main moves")
+        g(FK, "push", "-q", "origin", "main")
+        bn_head = g(BN, "rev-parse", "HEAD")
+        for label, cwd_args in (("by number", ("90",)), ("by number --dry-run", ("90", "--dry-run")),
+                                ("by worktree name", ("byname",)),
+                                ("by worktree name --dry-run", ("byname", "--dry-run"))):
+            merge_ready(fork_view("byname"), fk_sha)
+            refs, had = origin_refs(), local_state()
+            rc, out, err = wt(FK, "sync", *cwd_args)
+            check("sync %s refuses a fork PR and touches no ref" % label,
+                  rc == 1 and "comes from a fork; not syncing" in err and "dry run" not in out and origin_refs() == refs
+                  and local_state() == had and g(BN, "rev-parse", "HEAD") == bn_head, (rc, out, err))
 
     print("%d failed" % len(fails) if fails else "all ok")
     return 1 if fails else 0
