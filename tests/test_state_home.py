@@ -256,7 +256,7 @@ def test_fresh(tmp):
           and cx["live"]["path"] == os.path.join(b.sh, "live", "live-context.md"), nout[-300:])
     rc, out = b.run("roots")
     check("fresh install: the two Codex roots are codex/ and live/, never shared/",
-          out.split() == [os.path.join(b.sh, "codex"), os.path.join(b.sh, "live")], out)
+          out.splitlines() == [os.path.join(b.sh, "codex"), os.path.join(b.sh, "live")], out)
 
 
 def refusal(tmp, name, setup, expect, teardown=None):
@@ -498,7 +498,7 @@ def test_explicit_state_dir(tmp):
           rc == 0 and "set explicitly" in out and digest(b.root) == d0, out)
     rc, out = b.run("roots")
     check("explicit custom state_dir: the Codex root is the resolved codex state dir, not <home>/codex",
-          out.split()[0] == os.path.join(b.codex, "session-notes", "state"), out)
+          out.splitlines()[0] == os.path.join(b.codex, "session-notes", "state"), out)
     codex_cfg(b, ["/u", os.path.join(b.codex, "session-notes")])
     rc, out = b.run("codex-roots", "--codex-dir", b.codex, "--apply")
     roots_now, _ = read_roots(os.path.join(b.codex, "config.toml"))
@@ -645,7 +645,7 @@ def test_owner_shaped_roots(tmp):
           rc == 0 and os.path.join(b2.sh, "codex") in roots2 and os.path.join(b2.codex, "session-notes", "state") not in roots2, out + str(roots2))
     rc, rout = b2.run("roots")
     check("owner roots: `roots` prints the post-migration roots",
-          rout.split() == [os.path.join(b2.sh, "codex"), os.path.join(b2.sh, "live")], rout)
+          rout.splitlines() == [os.path.join(b2.sh, "codex"), os.path.join(b2.sh, "live")], rout)
     rc, out = b2.run("migrate")
     roots_now, sd, shared, sd_in, shared_in = end_state(b2, ct2)
     check("owner roots: codex-roots first, then migrate, still ends right (no stale root kept)",
