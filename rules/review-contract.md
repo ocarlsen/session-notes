@@ -63,7 +63,7 @@ the branch moves, rerun `wt feature-pr` to refresh it.
 
 ## Merging
 Bring the branch up to date with the default branch using `wt sync` (it merges the base and pushes
-without a force-push; a rebase also works) and run the checks BEFORE asking for review, so the
+without a force-push; a rebase also works; a fork PR is updated by its contributor instead) and run the checks BEFORE asking for review, so the
 approved sha is the one that merges. On that APPROVE the session ends its
 reply with a question naming exactly one PR and its repo, `merge #N in owner/repo?`, and runs `wt merge` only after the user
 answers yes (or types `merge #N in owner/repo`); anything after the yes is an instruction the session follows before merging, and a retraction cancels the merge. Merge only after the user says yes in this session; a request to review is never an order to
