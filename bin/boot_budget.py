@@ -2314,7 +2314,9 @@ def selftest():
             inline_target = tmp_home / "inline_target.md"
             _write(inline_target, "i" * 30)
             home_claude = tmp_home / "CLAUDE.md"
-            _write(home_claude, f"# home\nSee @{inline_target} for details.\nmail " + "a" + "@" + "b.com\n")
+            # Relative on purpose: an unescaped space ends an inline import (as in Claude Code), so an
+            # absolute path would break this row whenever TMPDIR contains one.
+            _write(home_claude, f"# home\nSee @{inline_target.name} for details.\nmail " + "a" + "@" + "b.com\n")
             home_files = boot_files_for_scope(str(widget_root))
             check(str(home_claude) in home_files,
                   "~/CLAUDE.md is part of every scope's boot set")
